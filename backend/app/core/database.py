@@ -94,3 +94,53 @@ def check_database_health(db: Session) -> dict[str, Any]:
         "postgis_enabled": postgis_version is not None,
         "postgis_version": postgis_version,
     }
+
+
+def inspect_live_database_identity(db: Session) -> dict[str, Any]:
+    """Return safe, credential-free diagnostics for the live DB connection backing this session."""
+    bind = db.get_bind()
+    dialect = bind.dialect.name if bind is not None else "unknown"
+    raw_url = str(bind.url) if bind is not None and hasattr(bind, "url") else ""
+    info: dict[str, Any] = {
+        "redacted_url": redact_database_url(raw_url) if raw_url else "<unknown>",
+        "dialect": dialect,
+        "database": None,
+        "user": None,
+        "server_addr": None,
+        "server_port": None,
+        "search_path": None,
+        "alembic_version": None,
+        "video_detection_jobs_regclass": None,
+        "cctv_cameras_regclass": None,
+    }
+
+    if dialect == "postgresql":
+        try:
+            with db.begin_nested():
+                row = db.execute(
+                    text(
+                        "SELECT current_database(), current_user, "
+                        "inet_server_addr()::text, inet_server_port(), "
+                        "current_setting('search_path'), "
+                        "to_regclass('public.video_detection_jobs')::text, "
+                        "to_regclass('public.cctv_cameras')::text"
+                    )
+                ).one()
+                info["database"] = row[0]
+                info["user"] = row[1]
+                info["server_addr"] = row[2]
+                info["server_port"] = row[3]
+                info["search_path"] = row[4]
+                info["video_detection_jobs_regclass"] = row[5]
+                info["cctv_cameras_regclass"] = row[6]
+        except Exception:
+            pass
+
+    try:
+        with db.begin_nested():
+            rev = db.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            info["alembic_version"] = str(rev) if rev is not None else None
+    except Exception:
+        info["alembic_version"] = None
+
+    return info

@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
-from app.models.base import GUID, TimestampMixin
+from app.models.base import GUID, TimestampMixin, utc_now
 
 
 class VideoDetectionJob(TimestampMixin, Base):
@@ -175,7 +175,7 @@ class VideoDetectionEvent(Base):
     bbox: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     is_track_first_seen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=datetime.utcnow
+        DateTime(timezone=True), nullable=False, default=utc_now
     )
 
     job: Mapped[VideoDetectionJob] = relationship("VideoDetectionJob", back_populates="events")

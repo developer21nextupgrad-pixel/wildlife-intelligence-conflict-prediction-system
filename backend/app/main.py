@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import api_router
 from app.core.config import Settings, get_settings
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, inspect_live_database_identity
 from app.core.exceptions import register_exception_handlers
 from app.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from app.core.security import bootstrap_admin_from_env
@@ -27,6 +27,31 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         try:
             with SessionLocal() as db:
+                db_ident = inspect_live_database_identity(db)
+                if db_ident.get("dialect") == "postgresql":
+                    logger.info(
+                        "Startup DB identity: url=%s db=%s user=%s server=%s:%s "
+                        "search_path=%s alembic_version=%s video_detection_jobs=%s cctv_cameras=%s",
+                        db_ident["redacted_url"],
+                        db_ident["database"],
+                        db_ident["user"],
+                        db_ident["server_addr"],
+                        db_ident["server_port"],
+                        db_ident["search_path"],
+                        db_ident["alembic_version"],
+                        db_ident["video_detection_jobs_regclass"],
+                        db_ident["cctv_cameras_regclass"],
+                    )
+                    if db_ident["video_detection_jobs_regclass"] is None:
+                        logger.warning(
+                            "Startup schema warning: table 'public.video_detection_jobs' is NOT present "
+                            "on connected PostgreSQL server %s:%s (db=%s, alembic_version=%s). "
+                            "Check for a conflicting PostgreSQL instance on localhost/::1 or a shell DATABASE_URL override.",
+                            db_ident["server_addr"],
+                            db_ident["server_port"],
+                            db_ident["database"],
+                            db_ident["alembic_version"],
+                        )
                 bootstrap_admin_from_env(db, settings)
                 if settings.auto_seed_demo_data:
                     seed_demo_data(db)
