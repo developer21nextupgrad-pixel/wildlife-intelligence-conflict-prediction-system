@@ -6,6 +6,7 @@ from app.api.routes import (
     assistant,
     auth,
     cameras,
+    cctv,
     detections,
     gis,
     health,
@@ -14,6 +15,7 @@ from app.api.routes import (
     iot,
     patrols,
     sightings,
+    video_detections,
     villages,
 )
 
@@ -28,7 +30,9 @@ api_router.include_router(alerts.router)
 api_router.include_router(patrols.router)
 api_router.include_router(gis.router)
 api_router.include_router(cameras.router)
+api_router.include_router(cctv.router)
 api_router.include_router(ingest.router)
+api_router.include_router(video_detections.router)
 api_router.include_router(detections.router)
 api_router.include_router(animal_intelligence.router)
 api_router.include_router(iot.router)

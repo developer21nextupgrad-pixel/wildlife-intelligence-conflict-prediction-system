@@ -13,6 +13,7 @@ from app.models.animal_intelligence import (
     ReidMatch,
 )
 from app.models.camera import Camera
+from app.models.cctv import CctvCamera, CctvDetectionEvent
 from app.models.incident import Incident
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
@@ -20,6 +21,7 @@ from app.models.sighting import Sighting
 from app.models.telemetry import TelemetryRecord
 from app.models.thermal_frame import ThermalFrame
 from app.models.user import PasswordResetToken, UserAccount
+from app.models.video_detection import VideoDetectionEvent, VideoDetectionJob
 from app.models.village import Village
 
 __all__ = [
@@ -32,8 +34,12 @@ __all__ = [
     "Patrol",
     "TelemetryRecord",
     "Camera",
+    "CctvCamera",
+    "CctvDetectionEvent",
     "ThermalFrame",
     "AnimalDetection",
+    "VideoDetectionJob",
+    "VideoDetectionEvent",
     "AnimalCodeSequence",
     "AnimalIdentity",
     "AnimalEmbedding",

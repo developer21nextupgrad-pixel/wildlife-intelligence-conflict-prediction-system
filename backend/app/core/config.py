@@ -129,6 +129,41 @@ class Settings(BaseSettings):
     speciesnet_max_detections_per_image: int = 25
     speciesnet_preload_on_startup: bool = False
 
+    # Phase 1 Uploaded Video Animal Detection & ByteTrack Tracking
+    video_detection_max_upload_mb: int = 100
+    video_detection_default_sample_fps: float = 2.0
+    video_detection_max_sample_fps: float = 5.0
+    video_detection_max_duration_seconds: float = 180.0
+    video_detection_max_sampled_frames: int = 180
+    video_detection_batch_size: int = 4
+    video_detection_output_max_width: int = 1280
+    video_detection_output_max_fps: float = 24.0
+    video_detection_max_workers: int = 1
+    video_detection_upload_rate_limit_requests: int = 12
+    video_detection_upload_rate_limit_window_seconds: int = 300
+    video_tracker_high_conf_threshold: float = 0.45
+    video_tracker_low_conf_threshold: float = 0.20
+    video_tracker_iou_threshold: float = 0.25
+    video_tracker_max_lost_seconds: float = 2.5
+
+    # Phase 2: Real-Time Live CCTV Wildlife Detection & Multi-Camera Workers
+    cctv_worker_mode: str = "embedded"  # "embedded" | "external"
+    cctv_credentials_encryption_key: str | None = None
+    cctv_allowed_hosts: str = ""
+    cctv_allowed_cidrs: str = ""
+    cctv_max_active_cameras: int = 4
+    cctv_default_confidence_threshold: float = 0.45
+    cctv_default_frame_interval_seconds: float = 1.5
+    cctv_default_input_width: int = 640
+    cctv_default_detection_cooldown_seconds: int = 45
+    cctv_default_reconnect_interval_seconds: int = 10
+    cctv_max_reconnect_backoff_seconds: int = 60
+    cctv_frame_queue_size: int = 2
+    cctv_rtsp_connect_timeout_seconds: float = 8.0
+    cctv_rtsp_read_timeout_seconds: float = 8.0
+    cctv_preview_jpeg_quality: int = 75
+    cctv_worker_sync_interval_seconds: float = 5.0
+
     # Phase 2: Individual Animal Re-Identification (BVRA MegaDescriptor + pgvector)
     megadescriptor_enabled: bool = True
     megadescriptor_model: str = "hf-hub:BVRA/MegaDescriptor-T-224"
@@ -152,7 +187,13 @@ class Settings(BaseSettings):
             return data
         # Preserve explicit empty values for allowlist fields whose empty string has semantic meaning
         # (e.g. production validation must reject empty CORS_ORIGINS).
-        preserve_empty_keys = {"cors_origins", "cors_origin_regex", "rtsp_allowed_hosts"}
+        preserve_empty_keys = {
+            "cors_origins",
+            "cors_origin_regex",
+            "rtsp_allowed_hosts",
+            "cctv_allowed_hosts",
+            "cctv_allowed_cidrs",
+        }
         cleaned: dict[str, Any] = {}
         for key, value in data.items():
             if (
@@ -186,6 +227,7 @@ class Settings(BaseSettings):
         "smtp_password",
         "frontend_url",
         "gemini_api_key",
+        "cctv_credentials_encryption_key",
         mode="before",
     )
     @classmethod
@@ -291,6 +333,16 @@ class Settings(BaseSettings):
     @property
     def rtsp_allowed_hosts_set(self) -> set[str]:
         return {h.strip().lower() for h in self.rtsp_allowed_hosts.split(",") if h.strip()}
+
+    @property
+    def cctv_allowed_hosts_set(self) -> set[str]:
+        combined = set(self.rtsp_allowed_hosts_set)
+        combined.update(h.strip().lower() for h in self.cctv_allowed_hosts.split(",") if h.strip())
+        return combined
+
+    @property
+    def cctv_allowed_cidrs_list(self) -> list[str]:
+        return [c.strip() for c in self.cctv_allowed_cidrs.split(",") if c.strip()]
 
     def validate_production_requirements(self) -> None:
         if not self.is_production:

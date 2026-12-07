@@ -20,17 +20,21 @@ import {
 import { AnimalRegistryTab } from './AnimalRegistryTab';
 import { ReidReviewQueueTab } from './ReidReviewQueueTab';
 import { AlertsOfficersIotTab } from './AlertsOfficersIotTab';
+import { VideoDetectionTab } from './VideoDetectionTab';
+import { LiveCctvTab } from './LiveCctvTab';
 import { AuthImage } from './AuthImage';
 import { AuthenticatedUserProfile } from '../utils/authStorage';
 import {
   AlertTriangle,
   BellRing,
+  Cctv,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
   FileImage,
+  Film,
   Fingerprint,
   HelpCircle,
   Info,
@@ -142,7 +146,7 @@ function getStatusBadgeProps(status: AnimalDetectionRecord['processingStatus']):
   }
 }
 
-type IntelligenceSubTab = 'upload' | 'registry' | 'review' | 'intelligence';
+type IntelligenceSubTab = 'upload' | 'video' | 'cctv' | 'registry' | 'review' | 'intelligence';
 
 interface AnimalDetectionViewProps {
   currentUser?: AuthenticatedUserProfile | null;
@@ -575,7 +579,35 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           }`}
         >
           <ScanSearch className="w-3.5 h-3.5" />
-          <span>Image Analysis & Upload</span>
+          <span>Photo Detection</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'video'}
+          onClick={() => setActiveSubTab('video')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition ${
+            activeSubTab === 'video'
+              ? 'bg-emerald-600 text-white shadow'
+              : 'text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          <Film className="w-3.5 h-3.5" />
+          <span>Video Detection</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSubTab === 'cctv'}
+          onClick={() => setActiveSubTab('cctv')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition ${
+            activeSubTab === 'cctv'
+              ? 'bg-emerald-600 text-white shadow'
+              : 'text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          <Cctv className="w-3.5 h-3.5" />
+          <span>Live CCTV Monitoring</span>
         </button>
         <button
           type="button"
@@ -621,6 +653,20 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
         </button>
       </div>
 
+      {activeSubTab === 'video' && (
+        <VideoDetectionTab
+          currentUser={currentUser}
+          villages={villages}
+          cameras={cameras}
+        />
+      )}
+      {activeSubTab === 'cctv' && (
+        <LiveCctvTab
+          currentUser={currentUser}
+          villages={villages}
+          onDataIntegrated={onDataIntegrated}
+        />
+      )}
       {activeSubTab === 'registry' && <AnimalRegistryTab />}
       {activeSubTab === 'review' && (
         <ReidReviewQueueTab

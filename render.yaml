@@ -24,6 +24,22 @@ services:
         value: "true"
       - key: MEGADESCRIPTOR_PRELOAD_ON_STARTUP
         value: "true"
+      - key: VIDEO_DETECTION_MAX_WORKERS
+        value: "1"
+      - key: VIDEO_DETECTION_BATCH_SIZE
+        value: "4"
+      - key: VIDEO_DETECTION_MAX_SAMPLED_FRAMES
+        value: "180"
+      - key: CCTV_WORKER_MODE
+        value: external
+      - key: CCTV_MAX_ACTIVE_CAMERAS
+        value: "4"
+      - key: CCTV_CREDENTIALS_ENCRYPTION_KEY
+        sync: false
+      - key: CCTV_ALLOWED_HOSTS
+        sync: false
+      - key: CCTV_ALLOWED_CIDRS
+        sync: false
       - key: CORS_ORIGIN_REGEX
         value: ""
       - key: DATABASE_URL
@@ -46,3 +62,55 @@ services:
         sync: false
       - key: S3_SECRET_ACCESS_KEY
         sync: false
+
+  # Dedicated persistent background worker for continuous multi-camera RTSP CCTV processing.
+  # Keeps long-lived RTSP streams, frame decoding, and ML inference isolated from wicps-api HTTP requests.
+  - type: worker
+    name: wicps-cctv-worker
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    dockerCommand: python -m app.workers.cctv_worker_main
+    plan: standard # >= 2 GB RAM, 1+ vCPU recommended for 2-4 simultaneous RTSP cameras at 0.5-1.0 FPS
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: API_V1_PREFIX
+        value: /api/v1
+      - key: STORAGE_BACKEND
+        value: s3
+      - key: S3_USE_SSL
+        value: "true"
+      - key: SPECIESNET_PRELOAD_ON_STARTUP
+        value: "true"
+      - key: CCTV_WORKER_MODE
+        value: external
+      - key: CCTV_MAX_ACTIVE_CAMERAS
+        value: "4"
+      - key: CCTV_DEFAULT_FRAME_INTERVAL_SECONDS
+        value: "1.5"
+      - key: CCTV_DEFAULT_INPUT_WIDTH
+        value: "640"
+      - key: CCTV_WORKER_SYNC_INTERVAL_SECONDS
+        value: "5.0"
+      - key: DATABASE_URL
+        sync: false
+      - key: AUTH_JWT_SECRET
+        sync: false
+      - key: CCTV_CREDENTIALS_ENCRYPTION_KEY
+        sync: false
+      - key: CCTV_ALLOWED_HOSTS
+        sync: false
+      - key: CCTV_ALLOWED_CIDRS
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+

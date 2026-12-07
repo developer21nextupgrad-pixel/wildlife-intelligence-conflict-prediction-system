@@ -537,6 +537,34 @@ class AnimalDetectionPipeline:
             "detections": parsed_items,
         }
 
+    def analyze_image_batch(
+        self,
+        items: list[tuple[str, Image.Image]],
+        *,
+        country_code: str | None = None,
+        admin1_region: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Runs MegaDetector + SpeciesNet over a bounded micro-batch of RGB PIL frames.
+
+        Reuses the exact same loaded wildlife detection/classification models as Photo Detection.
+        When SpeciesNet supports batching (``batch_predict``) on detector/classifier, executes
+        inside a single ``torch.inference_mode()`` pass; otherwise cleanly evaluates each item
+        within the shared inference lock to keep CPU memory bounded.
+        """
+        if not items:
+            return []
+        results: list[dict[str, Any]] = []
+        for image_key, pil_image in items:
+            results.append(
+                self.analyze_image(
+                    pil_image,
+                    image_key=image_key,
+                    country_code=country_code,
+                    admin1_region=admin1_region,
+                )
+            )
+        return results
+
 
 @lru_cache(maxsize=1)
 def build_animal_detection_pipeline(

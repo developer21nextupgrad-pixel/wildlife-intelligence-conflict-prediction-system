@@ -25,7 +25,32 @@ import {
   UserStaff,
   VillageRiskProfile,
   PredictionResult,
+  VideoDetectionEventListResult,
+  VideoDetectionJob,
+  VideoDetectionJobListResult,
+  VideoDetectionStatus,
+  CctvCameraCreateInput,
+  CctvCameraListResult,
+  CctvCameraRecord,
+  CctvCameraUpdateInput,
+  CctvConnectionTestResult,
+  CctvDetectionEventListResult,
+  CctvWorkerHealth,
 } from '../types';
+import {
+  ApiVideoDetectionEventDto,
+  ApiVideoDetectionJobDto,
+  ApiVideoDetectionStatusDto,
+  mapVideoEventFromApi,
+  mapVideoJobFromApi,
+  mapVideoStatusFromApi,
+} from '../utils/videoDetectionHelpers';
+import {
+  ApiCctvCameraDto,
+  ApiCctvDetectionEventDto,
+  mapCctvCameraFromApi,
+  mapCctvEventFromApi,
+} from '../utils/cctvHelpers';
 import {
   INITIAL_TELEMETRY,
   INITIAL_STAFF,
@@ -1255,6 +1280,245 @@ export const apiBridge = {
     return mapAnimalDetectionFromApi(dto, this.getAnimalDetectionImageUrl(dto.id), baseUrl);
   },
 
+  // --- Phase 1: Uploaded Video-Based Animal Detection ---
+  getVideoDetectionMediaUrl(jobId: string, variant: 'processed' | 'source' = 'processed'): string {
+    const baseUrl = getConfiguredApiBaseUrl();
+    return `${baseUrl}/detections/videos/${jobId}/video?variant=${variant}`;
+  },
+
+  getVideoDetectionThumbnailUrl(jobId: string): string {
+    const baseUrl = getConfiguredApiBaseUrl();
+    return `${baseUrl}/detections/videos/${jobId}/thumbnail`;
+  },
+
+  async uploadVideoForDetection(params: {
+    file: File;
+    sampleFps?: number;
+    countryCode?: string;
+    admin1Region?: string;
+    cameraId?: string;
+    villageId?: string;
+    latitude?: number;
+    longitude?: number;
+    locationName?: string;
+    capturedAt?: string;
+    idempotencyKey?: string;
+    onProgress?: (percent: number) => void;
+  }): Promise<VideoDetectionJob> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const formData = new FormData();
+    formData.append('file', params.file);
+    if (params.sampleFps !== undefined) {
+      formData.append('sample_fps', String(params.sampleFps));
+    }
+    if (params.countryCode && params.countryCode.trim()) {
+      formData.append('country_code', params.countryCode.trim().toUpperCase());
+    }
+    if (params.admin1Region && params.admin1Region.trim()) {
+      formData.append('admin1_region', params.admin1Region.trim().toUpperCase());
+    }
+    if (params.cameraId && params.cameraId.trim()) {
+      formData.append('camera_id', params.cameraId.trim());
+    }
+    if (params.villageId && params.villageId.trim()) {
+      formData.append('village_id', params.villageId.trim());
+    }
+    if (params.latitude !== undefined && params.longitude !== undefined) {
+      formData.append('latitude', String(params.latitude));
+      formData.append('longitude', String(params.longitude));
+    }
+    if (params.locationName && params.locationName.trim()) {
+      formData.append('location_name', params.locationName.trim());
+    }
+    if (params.capturedAt && params.capturedAt.trim()) {
+      formData.append('captured_at', params.capturedAt.trim());
+    }
+    if (params.idempotencyKey && params.idempotencyKey.trim()) {
+      formData.append('idempotency_key', params.idempotencyKey.trim());
+    }
+
+    let dto: ApiVideoDetectionJobDto;
+    if (params.onProgress && typeof XMLHttpRequest !== 'undefined') {
+      const url = `${baseUrl}/detections/videos/upload`;
+      dto = await new Promise<ApiVideoDetectionJobDto>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        const token = getStoredAuthToken();
+        if (token) {
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        }
+        if (params.idempotencyKey && params.idempotencyKey.trim()) {
+          xhr.setRequestHeader('Idempotency-Key', params.idempotencyKey.trim());
+        }
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            params.onProgress?.(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          let parsed: unknown = null;
+          try {
+            parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+          } catch {
+            parsed = null;
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(parsed as ApiVideoDetectionJobDto);
+          } else {
+            if (xhr.status === 401) {
+              emitAuthUnauthorized();
+            }
+            const msg = extractApiErrorMessage(
+              xhr.status,
+              parsed,
+              xhr.statusText || 'Video detection upload failed'
+            );
+            reject(new ApiBridgeError(msg, xhr.status));
+          }
+        };
+        xhr.onerror = () => {
+          reject(
+            new ApiBridgeError(`Network error uploading video to ${url}.`, 0)
+          );
+        };
+        xhr.send(formData);
+      });
+    } else {
+      const headers: Record<string, string> = {};
+      if (params.idempotencyKey && params.idempotencyKey.trim()) {
+        headers['Idempotency-Key'] = params.idempotencyKey.trim();
+      }
+      dto = await apiRequest<ApiVideoDetectionJobDto>('/detections/videos/upload', {
+        method: 'POST',
+        body: formData,
+        headers,
+      });
+    }
+
+    return mapVideoJobFromApi(dto, baseUrl);
+  },
+
+  async getVideoDetectionJobs(params: {
+    page?: number;
+    pageSize?: number;
+    status?: string;
+    search?: string;
+  } = {}): Promise<VideoDetectionJobListResult> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 10));
+    if (params.status && params.status !== 'All') {
+      qs.set('status', params.status);
+    }
+    if (params.search && params.search.trim()) {
+      qs.set('search', params.search.trim());
+    }
+    const res = await apiRequest<{
+      items: ApiVideoDetectionJobDto[];
+      total: number;
+      page: number;
+      page_size: number;
+      total_pages: number;
+    }>(`/detections/videos?${qs.toString()}`);
+
+    return {
+      items: res.items.map((dto) => mapVideoJobFromApi(dto, baseUrl)),
+      total: res.total,
+      page: res.page,
+      pageSize: res.page_size,
+      totalPages: res.total_pages,
+    };
+  },
+
+  async getVideoDetectionJob(jobId: string, includeEvents = true): Promise<VideoDetectionJob> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const qs = includeEvents ? '' : '?include_events=false';
+    const dto = await apiRequest<ApiVideoDetectionJobDto>(`/detections/videos/${jobId}${qs}`);
+    return mapVideoJobFromApi(dto, baseUrl);
+  },
+
+  async getVideoDetectionStatus(jobId: string): Promise<VideoDetectionStatus> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const dto = await apiRequest<ApiVideoDetectionStatusDto>(
+      `/detections/videos/${jobId}/status`
+    );
+    return mapVideoStatusFromApi(dto, baseUrl);
+  },
+
+  async getVideoDetectionEvents(
+    jobId: string,
+    params: {
+      page?: number;
+      pageSize?: number;
+      species?: string;
+      trackId?: number | null;
+    } = {}
+  ): Promise<VideoDetectionEventListResult> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+    if (params.species && params.species !== 'All') {
+      qs.set('species', params.species);
+    }
+    if (params.trackId !== undefined && params.trackId !== null) {
+      qs.set('track_id', String(params.trackId));
+    }
+    const res = await apiRequest<{
+      job_id: string;
+      items: ApiVideoDetectionEventDto[];
+      total: number;
+      page: number;
+      page_size: number;
+      total_pages: number;
+    }>(`/detections/videos/${jobId}/events?${qs.toString()}`);
+
+    return {
+      jobId: res.job_id,
+      items: res.items.map(mapVideoEventFromApi),
+      total: res.total,
+      page: res.page,
+      pageSize: res.page_size,
+      totalPages: res.total_pages,
+    };
+  },
+
+  async retryVideoDetectionJob(jobId: string): Promise<VideoDetectionJob> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const dto = await apiRequest<ApiVideoDetectionJobDto>(`/detections/videos/${jobId}/retry`, {
+      method: 'POST',
+    });
+    return mapVideoJobFromApi(dto, baseUrl);
+  },
+
+  async deleteVideoDetectionJob(jobId: string): Promise<{
+    status: string;
+    id: string;
+    sourceFilename: string;
+    deletedAt: string;
+    deletedBy: string;
+    storageObjectsCleaned: number;
+  }> {
+    const res = await apiRequest<{
+      status: string;
+      id: string;
+      source_filename: string;
+      deleted_at: string;
+      deleted_by: string;
+      storage_objects_cleaned: number;
+    }>(`/detections/videos/${jobId}`, {
+      method: 'DELETE',
+    });
+    return {
+      status: res.status,
+      id: res.id,
+      sourceFilename: res.source_filename,
+      deletedAt: res.deleted_at,
+      deletedBy: res.deleted_by,
+      storageObjectsCleaned: Number(res.storage_objects_cleaned ?? 0),
+    };
+  },
+
   async getAnimalIdentities(params: {
     page?: number;
     pageSize?: number;
@@ -1605,6 +1869,219 @@ export const apiBridge = {
         : [],
       generatedAt: dto.generated_at,
       readOnly: dto.read_only !== false,
+    };
+  },
+
+  // --- Phase 2: Real-Time Live CCTV Wildlife Detection ---
+  async getCctvCameras(): Promise<CctvCameraListResult> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const dto = await apiRequest<{
+      items: ApiCctvCameraDto[];
+      total: number;
+      active_workers: number;
+      max_active_cameras: number;
+      worker_mode: string;
+    }>('/cctv/cameras', { method: 'GET' });
+    return {
+      items: (dto.items ?? []).map((item) => mapCctvCameraFromApi(item, baseUrl)),
+      total: Number(dto.total ?? 0),
+      activeWorkers: Number(dto.active_workers ?? 0),
+      maxActiveCameras: Number(dto.max_active_cameras ?? 4),
+      workerMode: dto.worker_mode || 'embedded',
+    };
+  },
+
+  async createCctvCamera(input: CctvCameraCreateInput): Promise<CctvCameraRecord> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const payload: Record<string, unknown> = {
+      camera_code: input.cameraCode.trim(),
+      name: input.name.trim(),
+      location_name: input.locationName.trim(),
+      forest_range: input.forestRange.trim(),
+      district: input.district.trim(),
+      village_id: input.villageId ? input.villageId.trim() : null,
+      latitude: input.latitude,
+      longitude: input.longitude,
+      rtsp_url: input.rtspUrl.trim(),
+      stream_username: input.streamUsername?.trim() || null,
+      stream_password: input.streamPassword || null,
+      enabled: input.enabled,
+      confidence_threshold: input.confidenceThreshold,
+      frame_interval_seconds: input.frameIntervalSeconds,
+      input_width: input.inputWidth,
+      detection_cooldown_seconds: input.detectionCooldownSeconds,
+      reconnect_interval_seconds: input.reconnectIntervalSeconds,
+      country_code: input.countryCode?.trim() ? input.countryCode.trim().toUpperCase() : null,
+    };
+    const dto = await apiRequest<ApiCctvCameraDto>('/cctv/cameras', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return mapCctvCameraFromApi(dto, baseUrl);
+  },
+
+  async updateCctvCamera(
+    cameraId: string,
+    updates: CctvCameraUpdateInput
+  ): Promise<CctvCameraRecord> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const payload: Record<string, unknown> = {};
+    if (updates.name !== undefined) payload.name = updates.name.trim();
+    if (updates.locationName !== undefined) payload.location_name = updates.locationName.trim();
+    if (updates.forestRange !== undefined) payload.forest_range = updates.forestRange.trim();
+    if (updates.district !== undefined) payload.district = updates.district.trim();
+    if (updates.villageId !== undefined) payload.village_id = updates.villageId ? updates.villageId.trim() : null;
+    if (updates.latitude !== undefined) payload.latitude = updates.latitude;
+    if (updates.longitude !== undefined) payload.longitude = updates.longitude;
+    if (updates.rtspUrl !== undefined && updates.rtspUrl.trim()) payload.rtsp_url = updates.rtspUrl.trim();
+    if (updates.streamUsername !== undefined && updates.streamUsername.trim()) {
+      payload.stream_username = updates.streamUsername.trim();
+    }
+    if (updates.streamPassword !== undefined && updates.streamPassword) {
+      payload.stream_password = updates.streamPassword;
+    }
+    if (updates.clearCredentials) payload.clear_credentials = true;
+    if (updates.enabled !== undefined) payload.enabled = updates.enabled;
+    if (updates.confidenceThreshold !== undefined) payload.confidence_threshold = updates.confidenceThreshold;
+    if (updates.frameIntervalSeconds !== undefined) payload.frame_interval_seconds = updates.frameIntervalSeconds;
+    if (updates.inputWidth !== undefined) payload.input_width = updates.inputWidth;
+    if (updates.detectionCooldownSeconds !== undefined) {
+      payload.detection_cooldown_seconds = updates.detectionCooldownSeconds;
+    }
+    if (updates.reconnectIntervalSeconds !== undefined) {
+      payload.reconnect_interval_seconds = updates.reconnectIntervalSeconds;
+    }
+    if (updates.countryCode !== undefined) {
+      payload.country_code = updates.countryCode.trim() ? updates.countryCode.trim().toUpperCase() : null;
+    }
+
+    const dto = await apiRequest<ApiCctvCameraDto>(`/cctv/cameras/${cameraId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    return mapCctvCameraFromApi(dto, baseUrl);
+  },
+
+  async deleteCctvCamera(cameraId: string): Promise<{ status: string; id: string; cameraCode?: string }> {
+    const dto = await apiRequest<{ status: string; id: string; camera_code?: string }>(
+      `/cctv/cameras/${cameraId}`,
+      { method: 'DELETE' }
+    );
+    return { status: dto.status, id: dto.id, cameraCode: dto.camera_code };
+  },
+
+  async startCctvCamera(cameraId: string): Promise<CctvCameraRecord> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const dto = await apiRequest<ApiCctvCameraDto>(`/cctv/cameras/${cameraId}/start`, {
+      method: 'POST',
+    });
+    return mapCctvCameraFromApi(dto, baseUrl);
+  },
+
+  async stopCctvCamera(cameraId: string): Promise<CctvCameraRecord> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const dto = await apiRequest<ApiCctvCameraDto>(`/cctv/cameras/${cameraId}/stop`, {
+      method: 'POST',
+    });
+    return mapCctvCameraFromApi(dto, baseUrl);
+  },
+
+  async testCctvCameraConnection(cameraId: string): Promise<CctvConnectionTestResult> {
+    const dto = await apiRequest<{
+      camera_id: string;
+      reachable: boolean;
+      latency_ms: number;
+      width?: number | null;
+      height?: number | null;
+      message: string;
+    }>(`/cctv/cameras/${cameraId}/test-connection`, {
+      method: 'POST',
+    });
+    return {
+      cameraId: dto.camera_id,
+      reachable: Boolean(dto.reachable),
+      latencyMs: Number(dto.latency_ms ?? 0),
+      width: dto.width ?? null,
+      height: dto.height ?? null,
+      message: dto.message,
+    };
+  },
+
+  async getCctvEvents(params: {
+    cameraId?: string;
+    species?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<CctvDetectionEventListResult> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+    if (params.cameraId && params.cameraId.trim()) {
+      qs.set('camera_id', params.cameraId.trim());
+    }
+    if (params.species && params.species.trim()) {
+      qs.set('species', params.species.trim());
+    }
+    const dto = await apiRequest<PaginatedApiResponse<ApiCctvDetectionEventDto>>(
+      `/cctv/events?${qs.toString()}`,
+      { method: 'GET' }
+    );
+    return {
+      items: (dto.items ?? []).map((item) => mapCctvEventFromApi(item, baseUrl)),
+      total: Number(dto.total ?? 0),
+      page: Number(dto.page ?? 1),
+      pageSize: Number(dto.page_size ?? 25),
+      totalPages: Number(dto.total_pages ?? 1),
+    };
+  },
+
+  async getCctvWorkersHealth(): Promise<CctvWorkerHealth> {
+    const dto = await apiRequest<{
+      worker_mode: string;
+      active_workers: number;
+      max_active_cameras: number;
+      workers: Array<{
+        camera_id: string;
+        camera_code: string;
+        alive: boolean;
+        worker_status: string;
+        connection_status: string;
+        frames_read: number;
+        frames_processed: number;
+        frames_dropped: number;
+        events_recorded: number;
+        reconnect_attempts: number;
+        active_tracks_count: number;
+        last_frame_at?: string | null;
+        last_connected_at?: string | null;
+        last_detection_at?: string | null;
+        last_detected_species?: string | null;
+        last_error?: string | null;
+      }>;
+    }>('/cctv/workers/health', { method: 'GET' });
+    return {
+      workerMode: dto.worker_mode || 'embedded',
+      activeWorkers: Number(dto.active_workers ?? 0),
+      maxActiveCameras: Number(dto.max_active_cameras ?? 4),
+      workers: (dto.workers ?? []).map((w) => ({
+        cameraId: w.camera_id,
+        cameraCode: w.camera_code,
+        alive: Boolean(w.alive),
+        workerStatus: w.worker_status,
+        connectionStatus: w.connection_status,
+        framesRead: Number(w.frames_read ?? 0),
+        framesProcessed: Number(w.frames_processed ?? 0),
+        framesDropped: Number(w.frames_dropped ?? 0),
+        eventsRecorded: Number(w.events_recorded ?? 0),
+        reconnectAttempts: Number(w.reconnect_attempts ?? 0),
+        activeTracksCount: Number(w.active_tracks_count ?? 0),
+        lastFrameAt: w.last_frame_at ?? null,
+        lastConnectedAt: w.last_connected_at ?? null,
+        lastDetectionAt: w.last_detection_at ?? null,
+        lastDetectedSpecies: w.last_detected_species ?? null,
+        lastError: w.last_error ?? null,
+      })),
     };
   },
 

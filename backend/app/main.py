@@ -12,6 +12,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from app.core.security import bootstrap_admin_from_env
 from app.services.animal_detection import get_animal_detection_pipeline
+from app.services.cctv_worker import get_cctv_worker_manager
 from app.services.megadescriptor import get_megadescriptor_extractor
 from app.services.seed import seed_demo_data
 
@@ -48,6 +49,12 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 logger.warning("Startup MegaDescriptor preload failed: %s", exc)
         yield
+        try:
+            stopped = get_cctv_worker_manager().stop_all(timeout=5.0)
+            if stopped:
+                logger.info("Gracefully stopped %d live CCTV worker(s) on shutdown.", stopped)
+        except Exception as exc:
+            logger.warning("Error during CCTV worker shutdown cleanup: %s", exc)
 
     application = FastAPI(
         title=settings.app_name,
@@ -116,6 +123,10 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
         f"{settings.api_v1_prefix}/assistant/chat": (
             settings.assistant_rate_limit_requests,
             settings.assistant_rate_limit_window_seconds,
+        ),
+        f"{settings.api_v1_prefix}/detections/videos/upload": (
+            settings.video_detection_upload_rate_limit_requests,
+            settings.video_detection_upload_rate_limit_window_seconds,
         ),
     }
     application.add_middleware(

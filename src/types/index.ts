@@ -630,4 +630,315 @@ export interface IotEventRecord {
   updatedAt: string;
 }
 
+export type VideoDetectionJobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+
+export interface VideoSpeciesSummary {
+  speciesLabel: string;
+  commonName?: string | null;
+  scientificName?: string | null;
+  uniqueCount: number;
+  totalAppearances: number;
+  avgConfidence: number;
+  maxConfidence: number;
+  firstSeenSeconds: number;
+  lastSeenSeconds: number;
+  trackIds: number[];
+}
+
+export interface VideoTrackSummary {
+  trackId: number;
+  category: 'animal' | 'human' | 'vehicle';
+  speciesLabel: string;
+  commonName?: string | null;
+  scientificName?: string | null;
+  firstSeenSeconds: number;
+  lastSeenSeconds: number;
+  durationSeconds: number;
+  frameCount: number;
+  avgConfidence: number;
+  maxConfidence: number;
+  needsReview: boolean;
+  bestFrameIndex: number;
+  bestTimestampSeconds: number;
+}
+
+export interface VideoDetectionEvent {
+  id: string;
+  jobId: string;
+  trackId: number;
+  frameIndex: number;
+  timestampSeconds: number;
+  category: 'animal' | 'human' | 'vehicle';
+  speciesLabel: string;
+  commonName?: string | null;
+  scientificName?: string | null;
+  detectorConfidence: number;
+  speciesConfidence: number;
+  needsReview: boolean;
+  bbox: AnimalBoundingBox;
+  isTrackFirstSeen: boolean;
+}
+
+export interface VideoDetectionStatus {
+  id: string;
+  status: VideoDetectionJobStatus;
+  progressPercent: number;
+  currentStage: string;
+  framesProcessed: number;
+  sampledFramesCount: number;
+  uniqueTracksCount: number;
+  uniqueAnimalsCount: number;
+  totalDetectionEvents: number;
+  processingDurationMs: number;
+  processedVideoReady: boolean;
+  processedVideoUrl?: string | null;
+  errorMessage?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  updatedAt: string;
+}
+
+export interface VideoDetectionJob {
+  id: string;
+  sourceFilename: string;
+  contentType: string;
+  fileSizeBytes: number;
+  storageBackend: string;
+
+  sourceVideoUrl: string;
+  processedVideoReady: boolean;
+  processedVideoUrl?: string | null;
+  processedContentType?: string | null;
+  processedFileSizeBytes?: number | null;
+  thumbnailUrl?: string | null;
+
+  durationSeconds: number;
+  sourceFps: number;
+  width: number;
+  height: number;
+  totalFrames: number;
+
+  sampleFps: number;
+  sampledFramesCount: number;
+  framesProcessed: number;
+  status: VideoDetectionJobStatus;
+  progressPercent: number;
+  currentStage: string;
+  errorMessage?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  processingDurationMs: number;
+
+  totalDetectionEvents: number;
+  uniqueTracksCount: number;
+  uniqueAnimalsCount: number;
+  primarySpecies?: string | null;
+  primaryConfidence?: number | null;
+  speciesSummary: VideoSpeciesSummary[];
+  tracksSummary: VideoTrackSummary[];
+  events: VideoDetectionEvent[];
+
+  detectorModel: string;
+  classifierModel: string;
+  trackerName: string;
+
+  countryCode?: string | null;
+  admin1Region?: string | null;
+  cameraId?: string | null;
+  villageId?: string | null;
+  capturedAt?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  locationName?: string | null;
+  idempotencyKey?: string | null;
+
+  uploadedByUserId?: string | null;
+  canDelete: boolean;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VideoDetectionJobListResult {
+  items: VideoDetectionJob[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface VideoDetectionEventListResult {
+  jobId: string;
+  items: VideoDetectionEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export type CctvConnectionStatus = 'offline' | 'connecting' | 'online' | 'reconnecting' | 'error';
+export type CctvWorkerStatus = 'stopped' | 'starting' | 'running' | 'reconnecting' | 'error';
+
+export interface CctvCameraRecord {
+  id: string;
+  cameraCode: string;
+  name: string;
+  locationName: string;
+  forestRange: string;
+  district: string;
+  villageId?: string | null;
+  latitude: number;
+  longitude: number;
+
+  streamProtocol: string;
+  maskedStreamHint: string;
+  hasCredentials: boolean;
+
+  enabled: boolean;
+  monitoringDesired: boolean;
+  connectionStatus: CctvConnectionStatus;
+  workerStatus: CctvWorkerStatus;
+  workerAlive: boolean;
+
+  confidenceThreshold: number;
+  frameIntervalSeconds: number;
+  inputWidth: number;
+  detectionCooldownSeconds: number;
+  reconnectIntervalSeconds: number;
+  countryCode?: string | null;
+
+  lastConnectedAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastDetectionAt?: string | null;
+  lastDetectedSpecies?: string | null;
+  totalDetectionsCount: number;
+  activeTracksCount: number;
+  framesProcessed: number;
+  framesDropped: number;
+  reconnectAttempts: number;
+  lastError?: string | null;
+
+  previewUrl: string;
+  streamUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvCameraCreateInput {
+  cameraCode: string;
+  name: string;
+  locationName: string;
+  forestRange: string;
+  district: string;
+  villageId?: string | null;
+  latitude: number;
+  longitude: number;
+  rtspUrl: string;
+  streamUsername?: string;
+  streamPassword?: string;
+  enabled: boolean;
+  confidenceThreshold: number;
+  frameIntervalSeconds: number;
+  inputWidth: number;
+  detectionCooldownSeconds: number;
+  reconnectIntervalSeconds: number;
+  countryCode?: string;
+}
+
+export interface CctvCameraUpdateInput {
+  name?: string;
+  locationName?: string;
+  forestRange?: string;
+  district?: string;
+  villageId?: string | null;
+  latitude?: number;
+  longitude?: number;
+  rtspUrl?: string;
+  streamUsername?: string;
+  streamPassword?: string;
+  clearCredentials?: boolean;
+  enabled?: boolean;
+  confidenceThreshold?: number;
+  frameIntervalSeconds?: number;
+  inputWidth?: number;
+  detectionCooldownSeconds?: number;
+  reconnectIntervalSeconds?: number;
+  countryCode?: string;
+}
+
+export interface CctvCameraListResult {
+  items: CctvCameraRecord[];
+  total: number;
+  activeWorkers: number;
+  maxActiveCameras: number;
+  workerMode: string;
+}
+
+export interface CctvDetectionEventRecord {
+  id: string;
+  cctvCameraId: string;
+  cameraCode?: string | null;
+  cameraName?: string | null;
+  trackId: number;
+  category: string;
+  speciesLabel: string;
+  commonName?: string | null;
+  scientificName?: string | null;
+  detectorConfidence: number;
+  speciesConfidence: number;
+  needsReview: boolean;
+  bbox: Record<string, number>;
+  detectedAt: string;
+  latitude: number;
+  longitude: number;
+  locationName: string;
+  forestRange: string;
+  villageId?: string | null;
+  snapshotUrl?: string | null;
+  generatedSightingId?: string | null;
+  generatedAlertIds: string[];
+  alertTriggered: boolean;
+  createdAt: string;
+}
+
+export interface CctvDetectionEventListResult {
+  items: CctvDetectionEventRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface CctvConnectionTestResult {
+  cameraId: string;
+  reachable: boolean;
+  latencyMs: number;
+  width?: number | null;
+  height?: number | null;
+  message: string;
+}
+
+export interface CctvWorkerHealth {
+  workerMode: string;
+  activeWorkers: number;
+  maxActiveCameras: number;
+  workers: Array<{
+    cameraId: string;
+    cameraCode: string;
+    alive: boolean;
+    workerStatus: string;
+    connectionStatus: string;
+    framesRead: number;
+    framesProcessed: number;
+    framesDropped: number;
+    eventsRecorded: number;
+    reconnectAttempts: number;
+    activeTracksCount: number;
+    lastFrameAt?: string | null;
+    lastConnectedAt?: string | null;
+    lastDetectionAt?: string | null;
+    lastDetectedSpecies?: string | null;
+    lastError?: string | null;
+  }>;
+}
 

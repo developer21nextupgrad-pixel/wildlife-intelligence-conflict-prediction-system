@@ -4,6 +4,7 @@ import ipaddress
 import logging
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -159,6 +160,24 @@ class ObjectStorageBackend(ABC):
     def delete(self, key: str) -> None:
         raise NotImplementedError
 
+    def put_file(
+        self, key: str, local_path: str | Path, content_type: str = "application/octet-stream"
+    ) -> str:
+        return self.put_bytes(key, Path(local_path).read_bytes(), content_type=content_type)
+
+    def download_to_file(self, key: str, dest_path: str | Path) -> Path:
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(self.get_bytes(key))
+        return dest
+
+    def get_size(self, key: str) -> int:
+        return len(self.get_bytes(key))
+
+    def get_byte_range(self, key: str, start: int, end: int) -> bytes:
+        data = self.get_bytes(key)
+        return data[start : end + 1]
+
     def verify_access(self) -> dict[str, Any]:
         return {"backend": self.backend_name, "reachable": True}
 
@@ -202,6 +221,43 @@ class FilesystemObjectStorage(ObjectStorageBackend):
         target = self._resolve_path(key)
         if target.is_file():
             target.unlink()
+
+    def put_file(
+        self, key: str, local_path: str | Path, content_type: str = "application/octet-stream"
+    ) -> str:
+        safe_key = validate_object_key(key)
+        target = self._resolve_path(safe_key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        with Path(local_path).open("rb") as src, tmp_path.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        tmp_path.replace(target)
+        return safe_key
+
+    def download_to_file(self, key: str, dest_path: str | Path) -> Path:
+        target = self._resolve_path(key)
+        if not target.is_file():
+            raise FileNotFoundError(f"Stored object not found: {key}")
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("rb") as src, dest.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        return dest
+
+    def get_size(self, key: str) -> int:
+        target = self._resolve_path(key)
+        if not target.is_file():
+            raise FileNotFoundError(f"Stored object not found: {key}")
+        return int(target.stat().st_size)
+
+    def get_byte_range(self, key: str, start: int, end: int) -> bytes:
+        target = self._resolve_path(key)
+        if not target.is_file():
+            raise FileNotFoundError(f"Stored object not found: {key}")
+        length = max(0, end - start + 1)
+        with target.open("rb") as handle:
+            handle.seek(start)
+            return handle.read(length)
 
     def verify_access(self) -> dict[str, Any]:
         return {
@@ -349,6 +405,87 @@ class S3ObjectStorage(ObjectStorageBackend):
             code, msg = self._log_s3_failure("delete_object", safe_key, exc)
             raise ObjectStorageError(
                 f"Failed to delete object from S3-compatible storage ({code}): {msg}"
+            ) from exc
+
+    def put_file(
+        self, key: str, local_path: str | Path, content_type: str = "application/octet-stream"
+    ) -> str:
+        safe_key = validate_object_key(key)
+        try:
+            self._client.upload_file(
+                str(local_path),
+                self.bucket,
+                safe_key,
+                ExtraArgs={"ContentType": content_type},
+            )
+            return safe_key
+        except (BotoCoreError, ClientError, OSError) as exc:
+            code, msg = self._log_s3_failure("upload_file", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to upload file to S3-compatible storage ({code}): {msg}"
+            ) from exc
+
+    def download_to_file(self, key: str, dest_path: str | Path) -> Path:
+        safe_key = validate_object_key(key)
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._client.download_file(self.bucket, safe_key, str(dest))
+            return dest
+        except ClientError as exc:
+            code, http_status, _, _ = _extract_s3_error(exc, *self._secret_values)
+            if code in {"NoSuchKey", "NotFound", "404"} or http_status == 404:
+                raise FileNotFoundError(f"Stored object not found: {safe_key}") from exc
+            code, msg = self._log_s3_failure("download_file", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to download file from S3-compatible storage ({code}): {msg}"
+            ) from exc
+        except (BotoCoreError, OSError) as exc:
+            code, msg = self._log_s3_failure("download_file", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to download file from S3-compatible storage ({code}): {msg}"
+            ) from exc
+
+    def get_size(self, key: str) -> int:
+        safe_key = validate_object_key(key)
+        try:
+            meta = self._client.head_object(Bucket=self.bucket, Key=safe_key)
+            return int(meta.get("ContentLength", 0))
+        except ClientError as exc:
+            code, http_status, _, _ = _extract_s3_error(exc, *self._secret_values)
+            if code in {"NoSuchKey", "NotFound", "404"} or http_status == 404:
+                raise FileNotFoundError(f"Stored object not found: {safe_key}") from exc
+            code, msg = self._log_s3_failure("head_object", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to stat object in S3-compatible storage ({code}): {msg}"
+            ) from exc
+        except BotoCoreError as exc:
+            code, msg = self._log_s3_failure("head_object", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to stat object in S3-compatible storage ({code}): {msg}"
+            ) from exc
+
+    def get_byte_range(self, key: str, start: int, end: int) -> bytes:
+        safe_key = validate_object_key(key)
+        try:
+            resp = self._client.get_object(
+                Bucket=self.bucket,
+                Key=safe_key,
+                Range=f"bytes={start}-{end}",
+            )
+            return resp["Body"].read()
+        except ClientError as exc:
+            code, http_status, _, _ = _extract_s3_error(exc, *self._secret_values)
+            if code in {"NoSuchKey", "NotFound", "404"} or http_status == 404:
+                raise FileNotFoundError(f"Stored object not found: {safe_key}") from exc
+            code, msg = self._log_s3_failure("get_object_range", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to read byte range from S3-compatible storage ({code}): {msg}"
+            ) from exc
+        except BotoCoreError as exc:
+            code, msg = self._log_s3_failure("get_object_range", safe_key, exc)
+            raise ObjectStorageError(
+                f"Failed to read byte range from S3-compatible storage ({code}): {msg}"
             ) from exc
 
     def verify_access(self) -> dict[str, Any]:
