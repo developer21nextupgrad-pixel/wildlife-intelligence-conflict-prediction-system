@@ -458,7 +458,7 @@ def render_annotated_video(
                 writer.write(annotated)
 
             if is_best_thumb and not thumb_written:
-                cv2.imwrite(str(thumb_path), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                cv2.imwrite(str(thumb_path), annotated)
                 thumb_written = True
             elif fallback_thumb_frame is None:
                 fallback_thumb_frame = annotated
@@ -470,7 +470,7 @@ def render_annotated_video(
         cap.release()
 
     if not thumb_written and fallback_thumb_frame is not None:
-        cv2.imwrite(str(thumb_path), fallback_thumb_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+        cv2.imwrite(str(thumb_path), fallback_thumb_frame)
         thumb_written = thumb_path.is_file()
 
     if not raw_mp4.is_file() or raw_mp4.stat().st_size == 0:
