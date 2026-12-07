@@ -23,6 +23,8 @@ def upgrade() -> None:
     is_pg = bind.dialect.name == "postgresql"
     uuid_type = postgresql.UUID(as_uuid=True) if is_pg else sa.CHAR(36)
     json_type = postgresql.JSONB(astext_type=sa.Text()) if is_pg else sa.JSON()
+    json_arr_default = sa.text("'[]'::jsonb") if is_pg else "[]"
+    json_obj_default = sa.text("'{}'::jsonb") if is_pg else "{}"
 
     op.create_table(
         "video_detection_jobs",
@@ -55,8 +57,8 @@ def upgrade() -> None:
         sa.Column("unique_animals_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("primary_species", sa.String(length=160), nullable=True),
         sa.Column("primary_confidence", sa.Float(), nullable=True),
-        sa.Column("species_summary", json_type, nullable=False, server_default="[]"),
-        sa.Column("tracks_summary", json_type, nullable=False, server_default="[]"),
+        sa.Column("species_summary", json_type, nullable=False, server_default=json_arr_default),
+        sa.Column("tracks_summary", json_type, nullable=False, server_default=json_arr_default),
         sa.Column(
             "detector_model",
             sa.String(length=160),
@@ -126,7 +128,6 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["uploaded_by_user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("idempotency_key", name="uq_video_det_jobs_idempotency_key"),
     )
     op.create_index(
         "ix_video_det_jobs_status_created",
@@ -173,7 +174,7 @@ def upgrade() -> None:
         sa.Column("detector_confidence", sa.Float(), nullable=False),
         sa.Column("species_confidence", sa.Float(), nullable=False),
         sa.Column("needs_review", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("bbox", json_type, nullable=False, server_default="{}"),
+        sa.Column("bbox", json_type, nullable=False, server_default=json_obj_default),
         sa.Column(
             "is_track_first_seen", sa.Boolean(), nullable=False, server_default=sa.text("false")
         ),

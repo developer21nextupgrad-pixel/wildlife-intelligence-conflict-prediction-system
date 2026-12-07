@@ -2,12 +2,42 @@ import logging
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.services.storage import ObjectStorageError
 
 logger = logging.getLogger("wicps.api")
+
+
+def _extract_db_sqlstate(exc: SQLAlchemyError) -> str | None:
+    """Safely extract PostgreSQL SQLSTATE (psycopg v3 `sqlstate` or psycopg2 `pgcode`)."""
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        return None
+    for attr in ("sqlstate", "pgcode"):
+        code = getattr(orig, attr, None)
+        if isinstance(code, str) and code.strip():
+            return code.strip()
+    return None
+
+
+def _is_missing_schema_object_error(exc: SQLAlchemyError, sqlstate: str | None) -> bool:
+    """Detect missing table/column schema drift (PG 42P01/42703 or SQLite no such table/column)."""
+    if sqlstate in {"42P01", "42703"}:
+        return True
+    orig = getattr(exc, "orig", None)
+    msg = str(orig or exc).lower()
+    return (
+        isinstance(exc, (ProgrammingError, OperationalError))
+        and (
+            "undefinedtable" in type(orig).__name__.lower()
+            or "undefinedcolumn" in type(orig).__name__.lower()
+            or "does not exist" in msg
+            or "no such table" in msg
+            or "no such column" in msg
+        )
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -53,7 +83,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def integrity_exception_handler(
         request: Request, exc: IntegrityError
     ) -> JSONResponse:
-        logger.warning("Database integrity error on %s: %s", request.url.path, exc)
+        sqlstate = _extract_db_sqlstate(exc)
+        logger.warning(
+            "Database integrity error on %s [type=%s sqlstate=%s]: %s",
+            request.url.path,
+            type(exc).__name__,
+            sqlstate or "unknown",
+            exc.orig if getattr(exc, "orig", None) is not None else exc,
+        )
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={
@@ -67,7 +104,62 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def sqlalchemy_exception_handler(
         request: Request, exc: SQLAlchemyError
     ) -> JSONResponse:
-        logger.error("Database error on %s: %s", request.url.path, exc)
+        sqlstate = _extract_db_sqlstate(exc)
+        orig = getattr(exc, "orig", None)
+        orig_type = type(orig).__name__ if orig is not None else "None"
+
+        if _is_missing_schema_object_error(exc, sqlstate):
+            logger.error(
+                "Database schema mismatch on %s [exc=%s orig=%s sqlstate=%s]. "
+                "Pending Alembic migrations must be applied (`alembic -c alembic.ini upgrade head`).",
+                request.url.path,
+                type(exc).__name__,
+                orig_type,
+                sqlstate or "unknown",
+            )
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "error": "database_schema_out_of_date",
+                    "detail": (
+                        "Database schema is missing required tables or columns. "
+                        "Apply pending Alembic migrations before retrying."
+                    ),
+                    "path": request.url.path,
+                },
+            )
+
+        if isinstance(exc, OperationalError):
+            auth_hint = (
+                " Verify DATABASE_URL credentials and ensure localhost/127.0.0.1 targets the intended PostgreSQL instance."
+                if sqlstate == "28P01" or "password authentication failed" in str(orig or exc).lower()
+                else ""
+            )
+            logger.error(
+                "Database operational/connectivity error on %s [exc=%s orig=%s sqlstate=%s].%s",
+                request.url.path,
+                type(exc).__name__,
+                orig_type,
+                sqlstate or "unknown",
+                auth_hint,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "error": "database_unavailable",
+                    "detail": "Database operation failed or database is temporarily unreachable.",
+                    "path": request.url.path,
+                },
+            )
+
+        logger.error(
+            "Database error on %s [exc=%s orig=%s sqlstate=%s]: %s",
+            request.url.path,
+            type(exc).__name__,
+            orig_type,
+            sqlstate or "unknown",
+            orig if orig is not None else exc,
+        )
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={

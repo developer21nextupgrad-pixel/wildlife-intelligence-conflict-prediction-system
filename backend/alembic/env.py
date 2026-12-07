@@ -5,7 +5,7 @@ import os
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from app.core.config import Settings
+from app.core.config import BACKEND_ENV_FILE, ROOT_ENV_FILE, Settings
 from app.core.database import normalize_database_url, redact_database_url
 from app.models import Base
 
@@ -15,6 +15,33 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 logger = logging.getLogger("alembic.env")
+
+
+def _env_file_defines_nonempty_key(path, key: str) -> bool:
+    if not path.is_file():
+        return False
+    prefix = f"{key}="
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.upper().startswith(prefix.upper()):
+                val = line.split("=", 1)[1].strip().strip("'\"")
+                return bool(val)
+    except OSError:
+        return False
+    return False
+
+
+def _detect_database_url_source() -> str:
+    if (os.environ.get("DATABASE_URL") or "").strip():
+        return "OS environment (DATABASE_URL)"
+    if _env_file_defines_nonempty_key(BACKEND_ENV_FILE, "DATABASE_URL"):
+        return str(BACKEND_ENV_FILE)
+    if _env_file_defines_nonempty_key(ROOT_ENV_FILE, "DATABASE_URL"):
+        return str(ROOT_ENV_FILE)
+    return "Settings default fallback"
 
 
 def resolve_migration_database_url() -> str:
@@ -45,7 +72,12 @@ def resolve_migration_database_url() -> str:
 
 
 db_url = resolve_migration_database_url()
-logger.info("Alembic target database: %s", redact_database_url(db_url))
+db_url_source = _detect_database_url_source()
+logger.info(
+    "Alembic target database: %s (source=%s)",
+    redact_database_url(db_url),
+    db_url_source,
+)
 target_metadata = Base.metadata
 
 
