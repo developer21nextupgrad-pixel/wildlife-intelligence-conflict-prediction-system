@@ -89,7 +89,15 @@ def test_engine():
 
     Base.metadata.create_all(bind=engine)
     yield engine
-    Base.metadata.drop_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                Base.metadata.drop_all(bind=conn)
+            finally:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+    else:
+        Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
 
@@ -99,10 +107,19 @@ def db_session(test_engine) -> Generator[Session, None, None]:
         bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False
     )
     # Clean all tables before each test for deterministic isolation
-    with TestingSessionLocal() as cleanup:
-        for table in reversed(Base.metadata.sorted_tables):
-            cleanup.execute(table.delete())
-        cleanup.commit()
+    if test_engine.dialect.name == "sqlite":
+        with test_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                for table in reversed(Base.metadata.sorted_tables):
+                    conn.execute(table.delete())
+            finally:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+    else:
+        with TestingSessionLocal() as cleanup:
+            for table in reversed(Base.metadata.sorted_tables):
+                cleanup.execute(table.delete())
+            cleanup.commit()
 
     session = TestingSessionLocal()
     try:

@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.core.database import is_postgres_backend
 from app.models import (
     AnimalDetection,
     AnimalEmbedding,
@@ -55,6 +56,7 @@ from app.services.reid_service import (
     resolve_animal_identity,
     run_reid_for_detection,
 )
+from app.services.spatial import make_point_geom
 from app.services.storage import FilesystemObjectStorage
 from app.services.video_detection import process_video_detection_job
 from tests.conftest import make_test_settings
@@ -69,14 +71,16 @@ def _unit_vector_with_angle(angle_rad: float, *, dim: int = EMBEDDING_DIM) -> li
 
 
 def _make_sharp_crop(color: tuple[int, int, int] = (200, 120, 40), size: tuple[int, int] = (160, 160)) -> Image.Image:
-    """Generates a high-contrast checkerboard crop guaranteed to pass blur & dimension quality gates."""
+    """Generates a high-contrast checkerboard crop guaranteed to pass blur & luminance quality gates."""
+    luminance = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+    contrast_color = (15, 15, 20) if luminance >= 120.0 else (240, 240, 245)
     arr = np.zeros((size[1], size[0], 3), dtype=np.uint8)
     for y in range(0, size[1], 16):
         for x in range(0, size[0], 16):
             if ((x // 16) + (y // 16)) % 2 == 0:
                 arr[y : y + 16, x : x + 16] = color
             else:
-                arr[y : y + 16, x : x + 16] = (255 - color[0], 255 - color[1], 255 - color[2])
+                arr[y : y + 16, x : x + 16] = contrast_color
     return Image.fromarray(arr, mode="RGB")
 
 
@@ -221,6 +225,7 @@ def _make_cctv_camera(db: Session, settings: Settings, code: str = "CAM-CORR-01"
         district="Chamarajanagar",
         latitude=11.65,
         longitude=76.63,
+        geom=make_point_geom(11.65, 76.63, is_postgres_backend(db)),
         stream_url_encrypted=encrypt_cctv_secret("rtsp://10.0.0.12:554/stream1", settings),
         stream_protocol="rtsp",
         masked_stream_hint=build_safe_stream_hint("rtsp://10.0.0.12:554/stream1", "rtsp"),
@@ -388,11 +393,15 @@ def test_cross_source_matching_image_video_and_live_cctv_share_one_profile(
         reid_extractor=DeterministicReidExtractor(default_angle=0.05),
     )
 
+    db_session.expire_all()
+
     # 3. Live CCTV detection of the SAME tiger
     cam = _make_cctv_camera(db_session, settings, code="CAM-MOYAR-01")
     cctv_ev = record_cctv_detection_event(
         db_session,
         camera=cam,
+        storage=storage,
+        settings=settings,
         track_id=7,
         category="animal",
         species_label="Bengal Tiger",
@@ -402,12 +411,10 @@ def test_cross_source_matching_image_video_and_live_cctv_share_one_profile(
         species_confidence=0.94,
         needs_review=False,
         bbox={"xmin": 0.2, "ymin": 0.2, "width": 0.3, "height": 0.4},
+        annotated_jpeg=b"\xff\xd8\xff\xd9",
         detected_at=t_cctv,
-        snapshot_jpeg=b"\xff\xd8\xff\xd9",
-        animal_crop=_make_sharp_crop((215, 138, 42)),
         dedup_key=f"cctv:{cam.id}:track:7:window:1",
-        settings=settings,
-        storage=storage,
+        animal_crop=_make_sharp_crop((215, 138, 42)),
         reid_extractor=DeterministicReidExtractor(default_angle=0.07),
     )
     db_session.commit()
@@ -451,7 +458,7 @@ def test_distinct_individuals_and_uncertain_review_and_idempotent_dedup(
     settings = make_test_settings(
         megadescriptor_enabled=True,
         reid_match_threshold=0.84,
-        reid_review_threshold=0.68,
+        reid_ambiguous_threshold=0.68,
     )
     storage = _make_storage(tmp_path)
     t0 = datetime(2026, 4, 3, 9, 0, tzinfo=timezone.utc)
@@ -550,7 +557,7 @@ def test_manual_review_syncs_video_records_and_authorized_merge_preserves_histor
     settings = make_test_settings(
         megadescriptor_enabled=True,
         reid_match_threshold=0.84,
-        reid_review_threshold=0.68,
+        reid_ambiguous_threshold=0.68,
     )
     storage = _make_storage(tmp_path)
     session_factory = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)

@@ -59,6 +59,8 @@ from app.services.storage import ObjectStorageBackend
 
 logger = logging.getLogger("wicps.reid")
 
+EMBEDDING_DIM = 768
+
 _SPECIES_FAMILY_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
     (("elephantidae", "asian elephant", "indian elephant", "elephas", "elephant"), "elephant", "ELE"),
     (("panthera tigris", "bengal tiger", "tiger"), "tiger", "TIG"),

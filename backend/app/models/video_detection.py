@@ -181,10 +181,24 @@ class VideoDetectionEvent(Base):
     )
     animal_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reid_match_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(), ForeignKey("reid_matches.id", ondelete="SET NULL"), nullable=True
+        GUID(),
+        ForeignKey(
+            "reid_matches.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_video_det_events_reid_match",
+        ),
+        nullable=True,
     )
     embedding_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(), ForeignKey("animal_embeddings.id", ondelete="SET NULL"), nullable=True
+        GUID(),
+        ForeignKey(
+            "animal_embeddings.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_video_det_events_embedding",
+        ),
+        nullable=True,
     )
     reid_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reid_similarity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
