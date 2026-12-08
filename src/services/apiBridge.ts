@@ -6,6 +6,7 @@ import {
   AnimalDetectionRecord,
   AnimalIdentityDetail,
   AnimalIdentitySummary,
+  AnimalMergeResult,
   AnimalSighting,
   DevSampleIngestResult,
   ForestOfficerRecord,
@@ -52,6 +53,10 @@ import {
   mapCctvEventFromApi,
 } from '../utils/cctvHelpers';
 import {
+  AnimalRegistryFilterState,
+  buildAnimalRegistryQueryParams,
+} from '../utils/unifiedIdentityHelpers';
+import {
   INITIAL_TELEMETRY,
   INITIAL_STAFF,
 } from './mockData';
@@ -64,6 +69,7 @@ import {
   ApiAnimalDetectionDto,
   ApiAnimalIdentityDetailDto,
   ApiAnimalIdentitySummaryDto,
+  ApiAnimalMergeResponseDto,
   ApiCameraCreateDto,
   ApiCameraDto,
   ApiDevSampleIngestDto,
@@ -90,6 +96,7 @@ import {
   mapAnimalDetectionFromApi,
   mapAnimalIdentityDetailFromApi,
   mapAnimalIdentitySummaryFromApi,
+  mapAnimalMergeResultFromApi,
   mapCameraCreateFromApi,
   mapCameraFromApi,
   mapCameraToCreatePayload,
@@ -1519,24 +1526,11 @@ export const apiBridge = {
     };
   },
 
-  async getAnimalIdentities(params: {
-    page?: number;
-    pageSize?: number;
-    species?: string;
-    status?: string;
-    verificationStatus?: string;
-    search?: string;
-  } = {}): Promise<{ items: AnimalIdentitySummary[]; total: number }> {
+  async getAnimalIdentities(
+    params: AnimalRegistryFilterState = {}
+  ): Promise<{ items: AnimalIdentitySummary[]; total: number }> {
     const baseUrl = getConfiguredApiBaseUrl();
-    const qs = new URLSearchParams();
-    qs.set('page', String(params.page ?? 1));
-    qs.set('page_size', String(params.pageSize ?? 50));
-    if (params.species && params.species !== 'All') qs.set('species', params.species);
-    if (params.status && params.status !== 'All') qs.set('status', params.status);
-    if (params.verificationStatus && params.verificationStatus !== 'All') {
-      qs.set('verification_status', params.verificationStatus);
-    }
-    if (params.search && params.search.trim()) qs.set('search', params.search.trim());
+    const qs = buildAnimalRegistryQueryParams(params);
     const res = await apiRequest<PaginatedApiResponse<ApiAnimalIdentitySummaryDto>>(
       `/animal-intelligence/animals?${qs.toString()}`
     );
@@ -1544,6 +1538,22 @@ export const apiBridge = {
       items: res.items.map((dto) => mapAnimalIdentitySummaryFromApi(dto, baseUrl)),
       total: res.total,
     };
+  },
+
+  async mergeAnimalIdentities(payload: {
+    sourceAnimalId: string;
+    targetAnimalId: string;
+    reason?: string;
+  }): Promise<AnimalMergeResult> {
+    const dto = await apiRequest<ApiAnimalMergeResponseDto>('/animal-intelligence/animals/merge', {
+      method: 'POST',
+      body: JSON.stringify({
+        source_animal_id: payload.sourceAnimalId,
+        target_animal_id: payload.targetAnimalId,
+        reason: payload.reason?.trim() || null,
+      }),
+    });
+    return mapAnimalMergeResultFromApi(dto);
   },
 
   async getAnimalIdentityDetail(animalId: string): Promise<AnimalIdentityDetail> {
@@ -1566,6 +1576,7 @@ export const apiBridge = {
     pageSize?: number;
     decision?: string;
     reviewStatus?: string;
+    sourceType?: string;
     species?: string;
     needsReviewOnly?: boolean;
   } = {}): Promise<{ items: ReidMatchRecord[]; total: number }> {
@@ -1576,6 +1587,9 @@ export const apiBridge = {
     if (params.decision && params.decision !== 'All') qs.set('decision', params.decision);
     if (params.reviewStatus && params.reviewStatus !== 'All') {
       qs.set('review_status', params.reviewStatus);
+    }
+    if (params.sourceType && params.sourceType !== 'All') {
+      qs.set('source_type', params.sourceType);
     }
     if (params.species && params.species !== 'All') qs.set('species', params.species);
     if (params.needsReviewOnly) qs.set('needs_review_only', 'true');

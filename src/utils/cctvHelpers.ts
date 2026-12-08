@@ -69,6 +69,12 @@ export interface ApiCctvDetectionEventDto {
   generated_sighting_id?: string | null;
   generated_alert_ids?: string[];
   alert_triggered?: boolean;
+  animal_identity_id?: string | null;
+  animal_code?: string | null;
+  reid_match_id?: string | null;
+  embedding_id?: string | null;
+  reid_decision?: string | null;
+  reid_similarity_score?: number | null;
   created_at: string;
 }
 
@@ -277,6 +283,15 @@ export function mapCctvEventFromApi(
     generatedSightingId: dto.generated_sighting_id ?? null,
     generatedAlertIds: Array.isArray(dto.generated_alert_ids) ? dto.generated_alert_ids : [],
     alertTriggered: Boolean(dto.alert_triggered),
+    animalIdentityId: dto.animal_identity_id ?? null,
+    animalCode: dto.animal_code ?? null,
+    reidMatchId: dto.reid_match_id ?? null,
+    embeddingId: dto.embedding_id ?? null,
+    reidDecision: dto.reid_decision ?? null,
+    reidSimilarityScore:
+      dto.reid_similarity_score !== undefined && dto.reid_similarity_score !== null
+        ? Number(dto.reid_similarity_score)
+        : null,
     createdAt: dto.created_at,
   };
 }

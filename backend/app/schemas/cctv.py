@@ -132,6 +132,12 @@ class CctvDetectionEventResponse(BaseModel):
     generated_sighting_id: uuid.UUID | None = None
     generated_alert_ids: list[str] = Field(default_factory=list)
     alert_triggered: bool = False
+    animal_identity_id: uuid.UUID | None = None
+    animal_code: str | None = None
+    reid_match_id: uuid.UUID | None = None
+    embedding_id: uuid.UUID | None = None
+    reid_decision: str | None = None
+    reid_similarity_score: float | None = None
     created_at: datetime
 
 

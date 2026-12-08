@@ -37,6 +37,7 @@ class AnimalIdentity(TimestampMixin, Base):
         Index("ix_animal_identities_species_status", "species", "status"),
         Index("ix_animal_identities_family_status", "species_family", "status"),
         Index("ix_animal_identities_last_seen_at", "last_seen_at"),
+        Index("ix_animal_identities_merged_into", "merged_into_identity_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -52,6 +53,11 @@ class AnimalIdentity(TimestampMixin, Base):
         String(32), nullable=False, default="provisional"
     )
     primary_crop_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    merged_into_identity_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(),
+        ForeignKey("animal_identities.id", ondelete="SET NULL", use_alter=True),
+        nullable=True,
+    )
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -72,13 +78,37 @@ class AnimalEmbedding(Base):
         Index("ix_animal_embeddings_family_ref", "species_family", "is_reference"),
         Index("ix_animal_embeddings_identity_id", "animal_identity_id"),
         Index("ix_animal_embeddings_detection_id", "detection_id"),
+        Index("ix_animal_embeddings_source_dedup_key", "source_dedup_key", unique=True),
+        Index("ix_animal_embeddings_source_obs", "source_type", "observed_at"),
+        Index("ix_animal_embeddings_video_job", "video_job_id"),
+        Index("ix_animal_embeddings_cctv_event", "cctv_event_id"),
+        Index("ix_animal_embeddings_identity_obs", "animal_identity_id", "observed_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
-    detection_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(), ForeignKey("animal_detections.id", ondelete="CASCADE"), nullable=False
+    detection_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_detections.id", ondelete="CASCADE"), nullable=True
     )
     detection_item_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False, default="image")
+    video_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("video_detection_jobs.id", ondelete="CASCADE"), nullable=True
+    )
+    video_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("video_detection_events.id", ondelete="SET NULL"), nullable=True
+    )
+    cctv_camera_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("cctv_cameras.id", ondelete="SET NULL"), nullable=True
+    )
+    cctv_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("cctv_detection_events.id", ondelete="CASCADE"), nullable=True
+    )
+    track_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    location_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_dedup_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     animal_identity_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("animal_identities.id", ondelete="SET NULL"), nullable=True
     )
@@ -108,16 +138,37 @@ class ReidMatch(TimestampMixin, Base):
         Index("ix_reid_matches_matched_animal_id", "matched_animal_id"),
         Index("ix_reid_matches_review_status", "review_status"),
         Index("ix_reid_matches_decision", "decision"),
+        Index("ix_reid_matches_source_dedup_key", "source_dedup_key", unique=True),
+        Index("ix_reid_matches_source_type", "source_type"),
+        Index("ix_reid_matches_video_job", "video_job_id"),
+        Index("ix_reid_matches_cctv_event", "cctv_event_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
-    detection_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(), ForeignKey("animal_detections.id", ondelete="CASCADE"), nullable=False
+    detection_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_detections.id", ondelete="CASCADE"), nullable=True
     )
     embedding_id: Mapped[uuid.UUID] = mapped_column(
         GUID(), ForeignKey("animal_embeddings.id", ondelete="CASCADE"), nullable=False
     )
     detection_item_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False, default="image")
+    video_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("video_detection_jobs.id", ondelete="CASCADE"), nullable=True
+    )
+    video_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("video_detection_events.id", ondelete="SET NULL"), nullable=True
+    )
+    cctv_camera_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("cctv_cameras.id", ondelete="SET NULL"), nullable=True
+    )
+    cctv_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("cctv_detection_events.id", ondelete="CASCADE"), nullable=True
+    )
+    track_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    location_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_dedup_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
     species: Mapped[str] = mapped_column(String(160), nullable=False)
     matched_animal_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("animal_identities.id", ondelete="SET NULL"), nullable=True
@@ -146,8 +197,8 @@ class IdentityReviewLog(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
-    match_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(), ForeignKey("reid_matches.id", ondelete="CASCADE"), nullable=False
+    match_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("reid_matches.id", ondelete="CASCADE"), nullable=True
     )
     animal_identity_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("animal_identities.id", ondelete="SET NULL"), nullable=True

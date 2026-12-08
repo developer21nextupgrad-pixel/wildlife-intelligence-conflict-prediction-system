@@ -1,22 +1,43 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AnimalIdentityDetail,
   AnimalIdentitySummary,
   AnimalSighting,
+  DetectionSourceType,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
+import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
+import {
+  filterDetectionHistoryBySource,
+  formatSourceBreakdown,
+  getDetectionSourceMeta,
+  getEligibleMergeTargets,
+  validateMergeSelection,
+} from '../utils/unifiedIdentityHelpers';
+import { formatVideoTimestamp } from '../utils/videoDetectionHelpers';
 import { AuthImage } from './AuthImage';
 import {
+  AlertTriangle,
+  Calendar,
   CheckCircle2,
   Clock,
   Fingerprint,
+  GitMerge,
+  History,
   Image as ImageIcon,
   Loader2,
   MapPin,
   RefreshCw,
   Search,
   ShieldCheck,
+  X,
 } from 'lucide-react';
+
+interface AnimalRegistryTabProps {
+  currentUser?: AuthenticatedUserProfile | null;
+  selectedAnimalId?: string | null;
+  onDataChanged?: () => void;
+}
 
 function formatDt(val?: string | null): string {
   if (!val) return '—';
@@ -32,20 +53,47 @@ function formatDt(val?: string | null): string {
   });
 }
 
-export const AnimalRegistryTab: React.FC = () => {
+export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
+  currentUser = null,
+  selectedAnimalId = null,
+  onDataChanged,
+}) => {
+  const canMerge = canReviewReid(currentUser);
+
   const [animals, setAnimals] = useState<AnimalIdentitySummary[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [search, setSearch] = useState<string>('');
   const [speciesFilter, setSpeciesFilter] = useState<string>('All');
+  const [sourceFilter, setSourceFilter] = useState<string>('All');
   const [verificationFilter, setVerificationFilter] = useState<string>('All');
+  const [locationFilter, setLocationFilter] = useState<string>('');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(selectedAnimalId);
   const [detail, setDetail] = useState<AnimalIdentityDetail | null>(null);
   const [sightings, setSightings] = useState<AnimalSighting[]>([]);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const [historySourceFilter, setHistorySourceFilter] = useState<'all' | DetectionSourceType>('all');
+
+  // Merge duplicate identity modal state
+  const [isMergeOpen, setIsMergeOpen] = useState<boolean>(false);
+  const [mergeCandidates, setMergeCandidates] = useState<AnimalIdentitySummary[]>([]);
+  const [loadingMergeCandidates, setLoadingMergeCandidates] = useState<boolean>(false);
+  const [mergeTargetId, setMergeTargetId] = useState<string>('');
+  const [mergeReason, setMergeReason] = useState<string>('');
+  const [isMerging, setIsMerging] = useState<boolean>(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedAnimalId) {
+      setSelectedId(selectedAnimalId);
+    }
+  }, [selectedAnimalId]);
 
   const loadAnimals = useCallback(async () => {
     setLoading(true);
@@ -55,13 +103,18 @@ export const AnimalRegistryTab: React.FC = () => {
         page: 1,
         pageSize: 50,
         species: speciesFilter,
+        source: sourceFilter,
         verificationStatus: verificationFilter,
+        location: locationFilter,
+        dateFrom,
+        dateTo,
         search,
       });
       setAnimals(res.items);
       setTotal(res.total);
       setSelectedId((prev) => {
         if (prev && res.items.some((a) => a.id === prev)) return prev;
+        if (selectedAnimalId && prev === selectedAnimalId) return prev;
         return res.items[0]?.id || null;
       });
     } catch (err) {
@@ -69,13 +122,40 @@ export const AnimalRegistryTab: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [search, speciesFilter, verificationFilter]);
+  }, [
+    search,
+    speciesFilter,
+    sourceFilter,
+    verificationFilter,
+    locationFilter,
+    dateFrom,
+    dateTo,
+    selectedAnimalId,
+  ]);
 
   useEffect(() => {
     loadAnimals();
   }, [loadAnimals]);
 
+  const loadSelectedDetail = useCallback(async (id: string) => {
+    setLoadingDetail(true);
+    try {
+      const [d, s] = await Promise.all([
+        apiBridge.getAnimalIdentityDetail(id),
+        apiBridge.getAnimalIdentitySightings(id),
+      ]);
+      setDetail(d);
+      setSightings(s);
+    } catch {
+      setDetail(null);
+      setSightings([]);
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, []);
+
   useEffect(() => {
+    setHistorySourceFilter('all');
     if (!selectedId) {
       setDetail(null);
       setSightings([]);
@@ -107,56 +187,234 @@ export const AnimalRegistryTab: React.FC = () => {
     };
   }, [selectedId]);
 
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      speciesFilter !== 'All' ||
+      sourceFilter !== 'All' ||
+      verificationFilter !== 'All' ||
+      locationFilter.trim() ||
+      dateFrom ||
+      dateTo
+  );
+
+  const resetFilters = () => {
+    setSearch('');
+    setSpeciesFilter('All');
+    setSourceFilter('All');
+    setVerificationFilter('All');
+    setLocationFilter('');
+    setDateFrom('');
+    setDateTo('');
+  };
+
+  const filteredHistory = useMemo(() => {
+    if (!detail) return [];
+    return filterDetectionHistoryBySource(detail.detectionHistory, historySourceFilter);
+  }, [detail, historySourceFilter]);
+
+  const historyCounts = useMemo(() => {
+    const counts = { all: 0, image: 0, video: 0, cctv: 0 };
+    if (!detail) return counts;
+    counts.all = detail.detectionHistory.length;
+    for (const item of detail.detectionHistory) {
+      if (item.sourceType === 'image') counts.image += 1;
+      else if (item.sourceType === 'video') counts.video += 1;
+      else if (item.sourceType === 'cctv') counts.cctv += 1;
+    }
+    return counts;
+  }, [detail]);
+
+  const openMergeModal = async () => {
+    if (!detail || !canMerge) return;
+    setIsMergeOpen(true);
+    setMergeError(null);
+    setMergeReason('');
+    setMergeTargetId('');
+    setLoadingMergeCandidates(true);
+    try {
+      const res = await apiBridge.getAnimalIdentities({
+        page: 1,
+        pageSize: 100,
+        species: detail.species,
+      });
+      const eligible = getEligibleMergeTargets(detail, res.items);
+      setMergeCandidates(eligible);
+      if (eligible.length > 0) {
+        setMergeTargetId(eligible[0].id);
+      }
+    } catch (err) {
+      const fallbackEligible = getEligibleMergeTargets(detail, animals);
+      setMergeCandidates(fallbackEligible);
+      if (fallbackEligible.length > 0) {
+        setMergeTargetId(fallbackEligible[0].id);
+      } else {
+        setMergeError(
+          err instanceof Error ? err.message : 'Unable to load eligible merge targets.'
+        );
+      }
+    } finally {
+      setLoadingMergeCandidates(false);
+    }
+  };
+
+  const handleConfirmMerge = async () => {
+    if (!detail) return;
+    const targetAnimal = mergeCandidates.find((c) => c.id === mergeTargetId) || null;
+    const validation = validateMergeSelection(detail, targetAnimal);
+    if (!validation.valid) {
+      setMergeError(validation.error);
+      return;
+    }
+
+    setIsMerging(true);
+    setMergeError(null);
+    try {
+      const result = await apiBridge.mergeAnimalIdentities({
+        sourceAnimalId: detail.id,
+        targetAnimalId: targetAnimal!.id,
+        reason: mergeReason.trim() || undefined,
+      });
+      setIsMergeOpen(false);
+      setNotice(
+        `Merged ${result.sourceAnimalCode} into canonical profile ${result.targetAnimalCode}. All historical detections, embeddings, and sightings have been preserved.`
+      );
+      setSelectedId(result.targetAnimalId);
+      await loadAnimals();
+      await loadSelectedDetail(result.targetAnimalId);
+      onDataChanged?.();
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : 'Failed to merge animal identities.');
+    } finally {
+      setIsMerging(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+      {/* Unified Multi-Source Filter Bar */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search ID (TIG-001, ELE-001) or species..."
+                aria-label="Search animal registry"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <select
+              value={speciesFilter}
+              onChange={(e) => setSpeciesFilter(e.target.value)}
+              aria-label="Filter registry by species"
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            >
+              <option value="All">All Species</option>
+              <option value="Asian Elephant">Asian Elephant</option>
+              <option value="Bengal Tiger">Bengal Tiger</option>
+              <option value="Indian Leopard">Indian Leopard</option>
+              <option value="Sloth Bear">Sloth Bear</option>
+              <option value="Wild Boar">Wild Boar</option>
+              <option value="Gaur">Gaur</option>
+            </select>
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              aria-label="Filter registry by detection source"
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            >
+              <option value="All">All Sources</option>
+              <option value="image">Photo Detection</option>
+              <option value="video">Uploaded Video</option>
+              <option value="cctv">Live CCTV</option>
+            </select>
+            <select
+              value={verificationFilter}
+              onChange={(e) => setVerificationFilter(e.target.value)}
+              aria-label="Filter registry by verification status"
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            >
+              <option value="All">All Verification States</option>
+              <option value="provisional">Provisional (Auto)</option>
+              <option value="confirmed">Human Confirmed</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            onClick={loadAnimals}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition self-start md:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh ({total})</span>
+          </button>
+        </div>
+
+        {/* Secondary Filters: Location & Date Range */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-800/80">
+          <div className="relative flex-1 min-w-[180px] max-w-xs">
+            <MapPin className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search ID (ELE-001) or species..."
-              aria-label="Search animal registry"
+              value={locationFilter}
+              onChange={(e) => setLocationFilter(e.target.value)}
+              placeholder="Filter by location or camera..."
+              aria-label="Filter registry by location"
               className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
             />
           </div>
-          <select
-            value={speciesFilter}
-            onChange={(e) => setSpeciesFilter(e.target.value)}
-            aria-label="Filter registry by species"
-            className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-          >
-            <option value="All">All Species</option>
-            <option value="Asian Elephant">Asian Elephant</option>
-            <option value="Bengal Tiger">Bengal Tiger</option>
-            <option value="Indian Leopard">Indian Leopard</option>
-            <option value="Sloth Bear">Sloth Bear</option>
-            <option value="Wild Boar">Wild Boar</option>
-            <option value="Gaur">Gaur</option>
-          </select>
-          <select
-            value={verificationFilter}
-            onChange={(e) => setVerificationFilter(e.target.value)}
-            aria-label="Filter registry by verification status"
-            className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-          >
-            <option value="All">All Verification States</option>
-            <option value="provisional">Provisional (Auto)</option>
-            <option value="confirmed">Human Confirmed</option>
-          </select>
+          <div className="flex items-center gap-1.5 text-xs text-slate-400">
+            <Calendar className="w-3.5 h-3.5 text-slate-500" />
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              aria-label="Filter last seen from date"
+              className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            />
+            <span>to</span>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+              aria-label="Filter last seen to date"
+              className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 transition"
+            >
+              Reset Filters
+            </button>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={loadAnimals}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition self-start md:self-auto"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh ({total})</span>
-        </button>
       </div>
+
+      {notice && (
+        <div
+          role="status"
+          className="bg-emerald-950/60 border border-emerald-800 rounded-xl p-3 text-xs text-emerald-200 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss status notice"
+            className="text-emerald-300 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="bg-red-950/60 border border-red-800 rounded-xl p-3 text-xs text-red-200">
@@ -166,10 +424,15 @@ export const AnimalRegistryTab: React.FC = () => {
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-5 bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2">
-            <Fingerprint className="w-4 h-4 text-sky-400" />
-            <span>Tracked Individual Animals ({total})</span>
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <Fingerprint className="w-4 h-4 text-sky-400" />
+              <span>Unified Animal Registry ({total})</span>
+            </h2>
+            <span className="text-[10px] font-mono text-slate-400">
+              Image · Video · CCTV
+            </span>
+          </div>
 
           {loading ? (
             <div className="py-10 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
@@ -178,12 +441,13 @@ export const AnimalRegistryTab: React.FC = () => {
             </div>
           ) : animals.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-400 bg-slate-950/50 rounded-xl border border-slate-800 px-4">
-              No individual animal identities registered yet. Upload an animal photo to assign the first ID.
+              No individual animal identities match the active filters. Upload an animal photo, analyze a video, or start a live CCTV camera to assign identities.
             </div>
           ) : (
-            <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1" data-testid="animal-registry-list">
+            <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1" data-testid="animal-registry-list">
               {animals.map((a) => {
                 const active = selectedId === a.id;
+                const eventCount = Math.max(a.totalDetectionEvents || 0, a.totalSightings || 0);
                 return (
                   <button
                     key={a.id}
@@ -223,9 +487,28 @@ export const AnimalRegistryTab: React.FC = () => {
                         </span>
                       </div>
                       <div className="text-xs font-semibold text-white truncate">{a.species}</div>
-                      <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                        <span>{a.totalSightings} sightings • {a.referenceImageCount} refs</span>
-                        <span>{formatDt(a.lastSeenAt)}</span>
+                      {a.detectionSources.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {a.detectionSources.map((src) => {
+                            const meta = getDetectionSourceMeta(src);
+                            return (
+                              <span
+                                key={src}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] font-mono ${meta.badgeClasses}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClasses}`} />
+                                {meta.shortLabel}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 gap-2">
+                        <span className="truncate">
+                          {eventCount} events • {a.referenceImageCount} refs
+                          {a.lastLocation ? ` • ${a.lastLocation}` : ''}
+                        </span>
+                        <span className="shrink-0">{formatDt(a.lastSeenAt)}</span>
                       </div>
                     </div>
                   </button>
@@ -243,13 +526,13 @@ export const AnimalRegistryTab: React.FC = () => {
             </div>
           ) : !detail ? (
             <div className="py-16 text-center text-xs text-slate-400">
-              Select an animal identity from the registry to inspect its reference crops, sightings, and review logs.
+              Select an animal identity from the registry to inspect its unified cross-source history, reference crops, sightings, and review logs.
             </div>
           ) : (
             <div className="space-y-5" data-testid="animal-identity-detail">
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4">
-                <div>
-                  <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-800 pb-4">
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-lg font-black font-mono text-sky-300">
                       {detail.animalCode}
                     </span>
@@ -264,8 +547,13 @@ export const AnimalRegistryTab: React.FC = () => {
                         ? 'Human Confirmed'
                         : 'Provisional (Probabilistic Match)'}
                     </span>
+                    {detail.status === 'merged' && (
+                      <span className="text-[11px] px-2 py-0.5 rounded font-mono border bg-slate-800 text-slate-300 border-slate-600">
+                        Merged
+                      </span>
+                    )}
                   </div>
-                  <div className="text-sm font-bold text-white mt-0.5">
+                  <div className="text-sm font-bold text-white">
                     {detail.species}
                     {detail.scientificName ? (
                       <span className="text-xs font-normal italic text-slate-400 ml-2">
@@ -273,31 +561,222 @@ export const AnimalRegistryTab: React.FC = () => {
                       </span>
                     ) : null}
                   </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {detail.detectionSources.map((src) => {
+                      const meta = getDetectionSourceMeta(src);
+                      return (
+                        <span
+                          key={src}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono ${meta.badgeClasses}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClasses}`} />
+                          {meta.label}
+                        </span>
+                      );
+                    })}
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {formatSourceBreakdown(detail.sourceCounts)}
+                    </span>
+                  </div>
+                  {detail.mergedFromCodes.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10px] font-mono text-slate-400">
+                      <GitMerge className="w-3 h-3 text-sky-400" />
+                      <span>Consolidated duplicates:</span>
+                      {detail.mergedFromCodes.map((code) => (
+                        <span
+                          key={code}
+                          className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-300"
+                        >
+                          {code}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="text-right text-[11px] font-mono text-slate-400 space-y-0.5">
-                  <div>First Seen: {formatDt(detail.firstSeenAt)}</div>
-                  <div>Last Seen: {formatDt(detail.lastSeenAt)}</div>
+
+                <div className="flex flex-col items-start sm:items-end gap-2 shrink-0">
+                  <div className="text-left sm:text-right text-[11px] font-mono text-slate-400 space-y-0.5">
+                    <div>First Seen: {formatDt(detail.firstSeenAt)}</div>
+                    <div>Last Seen: {formatDt(detail.lastSeenAt)}</div>
+                    {detail.lastLocation && (
+                      <div className="text-slate-300">Last Location: {detail.lastLocation}</div>
+                    )}
+                  </div>
+                  {canMerge && detail.status !== 'merged' && (
+                    <button
+                      type="button"
+                      onClick={openMergeModal}
+                      data-testid="open-merge-modal-btn"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-sky-950/60 border border-slate-700 hover:border-sky-600 text-xs font-semibold text-sky-300 transition"
+                    >
+                      <GitMerge className="w-3.5 h-3.5" />
+                      <span>Merge Duplicate</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
               {/* Metrics */}
-              <div className="grid grid-cols-3 gap-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                  <div className="text-[10px] font-mono text-slate-400 uppercase">Total Sightings</div>
-                  <div className="text-lg font-black text-white font-mono mt-0.5">{detail.totalSightings}</div>
+                  <div className="text-[10px] font-mono text-slate-400 uppercase">Total Detections</div>
+                  <div className="text-lg font-black text-white font-mono mt-0.5">
+                    {Math.max(detail.totalDetectionEvents || 0, detail.detectionHistory.length)}
+                  </div>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                  <div className="text-[10px] font-mono text-slate-400 uppercase">GIS Sightings</div>
+                  <div className="text-lg font-black text-emerald-300 font-mono mt-0.5">
+                    {detail.totalSightings}
+                  </div>
                 </div>
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                   <div className="text-[10px] font-mono text-slate-400 uppercase">Reference Crops</div>
-                  <div className="text-lg font-black text-emerald-300 font-mono mt-0.5">
+                  <div className="text-lg font-black text-sky-300 font-mono mt-0.5">
                     {detail.referenceImageCount}
                   </div>
                 </div>
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                   <div className="text-[10px] font-mono text-slate-400 uppercase">Audit Reviews</div>
-                  <div className="text-lg font-black text-sky-300 font-mono mt-0.5">
+                  <div className="text-lg font-black text-amber-300 font-mono mt-0.5">
                     {detail.reviewLogs.length}
                   </div>
                 </div>
+              </div>
+
+              {/* Unified Chronological Detection History (Image + Video + CCTV) */}
+              <div className="space-y-2.5" data-testid="unified-detection-history">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 font-mono flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Unified Detection History ({filteredHistory.length})</span>
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(['all', 'image', 'video', 'cctv'] as const).map((src) => {
+                      const active = historySourceFilter === src;
+                      const label =
+                        src === 'all'
+                          ? `All (${historyCounts.all})`
+                          : `${getDetectionSourceMeta(src).shortLabel} (${historyCounts[src]})`;
+                      return (
+                        <button
+                          key={src}
+                          type="button"
+                          onClick={() => setHistorySourceFilter(src)}
+                          className={`px-2 py-0.5 rounded-lg text-[10px] font-mono border transition ${
+                            active
+                              ? 'bg-emerald-950/70 border-emerald-600 text-emerald-200 font-bold'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {filteredHistory.length === 0 ? (
+                  <div className="text-xs text-slate-400 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+                    No observations recorded for this source filter yet.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
+                    {filteredHistory.map((item) => {
+                      const meta = getDetectionSourceMeta(item.sourceType);
+                      const thumbUrl = item.cropImageUrl || item.thumbnailUrl;
+                      return (
+                        <div
+                          key={item.id}
+                          className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-start gap-3 text-xs"
+                        >
+                          {thumbUrl ? (
+                            <AuthImage
+                              src={thumbUrl}
+                              alt={`${detail.animalCode} ${meta.shortLabel} observation`}
+                              className="w-14 h-12 rounded-lg object-cover border border-slate-800 bg-slate-900 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-14 h-12 rounded-lg border border-slate-800 bg-slate-900 flex items-center justify-center shrink-0">
+                              <ImageIcon className="w-4 h-4 text-slate-600" />
+                            </div>
+                          )}
+
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono ${meta.badgeClasses}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClasses}`} />
+                                  {meta.label}
+                                </span>
+                                {item.trackId != null && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300">
+                                    Track #{item.trackId}
+                                  </span>
+                                )}
+                                {item.videoTimestampSeconds != null && (
+                                  <span className="text-[10px] font-mono text-violet-300">
+                                    @ {formatVideoTimestamp(item.videoTimestampSeconds)}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
+                                <Clock className="w-3 h-3" />
+                                {formatDt(item.observedAt)}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                              {item.cameraName && <span>Camera: {item.cameraName}</span>}
+                              {item.videoFilename && (
+                                <span className="truncate max-w-[240px]" title={item.videoFilename}>
+                                  Video: {item.videoFilename}
+                                </span>
+                              )}
+                              {item.locationName && (
+                                <span className="inline-flex items-center gap-1 text-slate-400">
+                                  <MapPin className="w-3 h-3 text-emerald-400" />
+                                  {item.locationName}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-400">
+                              {item.confidence != null && (
+                                <span>
+                                  Species Conf:{' '}
+                                  <strong className="text-emerald-300">
+                                    {Math.round(item.confidence * 100)}%
+                                  </strong>
+                                </span>
+                              )}
+                              {item.reidDecision && (
+                                <span>
+                                  Re-ID: <strong className="text-sky-300">{item.reidDecision}</strong>
+                                </span>
+                              )}
+                              {item.similarityScore != null && (
+                                <span>
+                                  Sim:{' '}
+                                  <strong className="text-sky-300">
+                                    {(item.similarityScore * 100).toFixed(1)}%
+                                  </strong>
+                                </span>
+                              )}
+                              {item.latitude != null && item.longitude != null && (
+                                <span>
+                                  GPS ({item.latitude.toFixed(4)}, {item.longitude.toFixed(4)})
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Crop Gallery */}
@@ -306,27 +785,32 @@ export const AnimalRegistryTab: React.FC = () => {
                   Reference Crop Gallery ({detail.images.length})
                 </h3>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {detail.images.map((img) => (
-                    <div
-                      key={img.id}
-                      className="bg-slate-950 border border-slate-800 rounded-xl p-2 space-y-1.5"
-                    >
-                      <AuthImage
-                        src={img.cropImageUrl}
-                        alt={`${detail.animalCode} crop ${img.detectionItemIndex}`}
-                        className="w-full h-28 object-cover rounded-lg border border-slate-800"
-                      />
-                      <div className="text-[10px] font-mono text-slate-300 flex justify-between">
-                        <span>{img.cropWidth}×{img.cropHeight}px</span>
-                        <span className={img.isReference ? 'text-emerald-400' : 'text-slate-500'}>
-                          {img.isReference ? 'Ref Vec' : 'Non-Ref'}
-                        </span>
+                  {detail.images.map((img) => {
+                    const srcMeta = getDetectionSourceMeta(img.sourceType);
+                    return (
+                      <div
+                        key={img.id}
+                        className="bg-slate-950 border border-slate-800 rounded-xl p-2 space-y-1.5"
+                      >
+                        <AuthImage
+                          src={img.cropImageUrl}
+                          alt={`${detail.animalCode} crop ${img.detectionItemIndex}`}
+                          className="w-full h-28 object-cover rounded-lg border border-slate-800"
+                        />
+                        <div className="text-[10px] font-mono text-slate-300 flex items-center justify-between gap-1">
+                          <span className={`px-1.5 py-0.5 rounded border text-[9px] ${srcMeta.badgeClasses}`}>
+                            {srcMeta.shortLabel}
+                          </span>
+                          <span className={img.isReference ? 'text-emerald-400' : 'text-slate-500'}>
+                            {img.isReference ? 'Ref Vec' : 'Non-Ref'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono truncate">
+                          {img.cropWidth}×{img.cropHeight}px • Blur {img.blurScore.toFixed(1)}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-slate-400 font-mono truncate">
-                        Blur var: {img.blurScore.toFixed(1)}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -379,7 +863,11 @@ export const AnimalRegistryTab: React.FC = () => {
                         className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-[11px] flex flex-wrap justify-between gap-2"
                       >
                         <div className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          {log.action === 'merge' ? (
+                            <GitMerge className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          )}
                           <span className="font-mono font-bold text-white uppercase">{log.action}</span>
                           <span className="text-slate-300">by {log.reviewedBy}</span>
                           {log.reason && <span className="text-slate-400">— {log.reason}</span>}
@@ -394,6 +882,123 @@ export const AnimalRegistryTab: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Authorized Merge Duplicate Identity Modal */}
+      {isMergeOpen && detail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="merge-identity-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-sky-950/80 border border-sky-700/70 flex items-center justify-center text-sky-400 shrink-0">
+                  <GitMerge className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="merge-identity-title" className="text-sm font-bold text-white">
+                    Merge Duplicate Profile {detail.animalCode}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Reassigns all image, uploaded video, live CCTV detections, reference embeddings, and sightings from{' '}
+                    <strong className="text-sky-300">{detail.animalCode}</strong> into a canonical same-species profile. No historical detections are deleted.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMergeOpen(false)}
+                aria-label="Close merge dialog"
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {mergeError && (
+              <div role="alert" className="bg-red-950/60 border border-red-800 rounded-xl p-2.5 text-xs text-red-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                <span>{mergeError}</span>
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="merge-target-select"
+                  className="block text-[11px] font-mono text-slate-400 mb-1"
+                >
+                  Target Canonical Animal ID ({detail.species})
+                </label>
+                {loadingMergeCandidates ? (
+                  <div className="text-xs text-slate-400 py-2 flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                    <span>Loading eligible same-species profiles...</span>
+                  </div>
+                ) : mergeCandidates.length === 0 ? (
+                  <div className="text-xs text-amber-200 bg-amber-950/50 border border-amber-800/70 rounded-xl p-2.5">
+                    No other active {detail.species} profiles are available to merge into.
+                  </div>
+                ) : (
+                  <select
+                    id="merge-target-select"
+                    value={mergeTargetId}
+                    onChange={(e) => setMergeTargetId(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  >
+                    {mergeCandidates.map((cand) => (
+                      <option key={cand.id} value={cand.id}>
+                        {cand.animalCode} — {cand.species} ({Math.max(cand.totalDetectionEvents, cand.totalSightings)} events, {cand.verificationStatus})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="merge-reason-input"
+                  className="block text-[11px] font-mono text-slate-400 mb-1"
+                >
+                  Audit Reason (Recommended)
+                </label>
+                <input
+                  id="merge-reason-input"
+                  type="text"
+                  value={mergeReason}
+                  onChange={(e) => setMergeReason(e.target.value)}
+                  placeholder="e.g., Confirmed same left-flank stripe pattern across CCTV and trail video"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={isMerging}
+                onClick={() => setIsMergeOpen(false)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isMerging || loadingMergeCandidates || mergeCandidates.length === 0 || !mergeTargetId}
+                onClick={handleConfirmMerge}
+                data-testid="confirm-merge-btn"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-bold text-white transition"
+              >
+                {isMerging && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm Merge</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+

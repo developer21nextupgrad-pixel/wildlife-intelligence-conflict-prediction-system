@@ -107,6 +107,8 @@ class CctvDetectionEvent(TimestampMixin, Base):
         Index("ix_cctv_events_camera_detected", "cctv_camera_id", "detected_at"),
         Index("ix_cctv_events_species_detected", "species_label", "detected_at"),
         Index("ix_cctv_events_camera_track", "cctv_camera_id", "track_id"),
+        Index("ix_cctv_events_identity", "animal_identity_id"),
+        Index("ix_cctv_events_animal_code", "animal_code"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -135,6 +137,20 @@ class CctvDetectionEvent(TimestampMixin, Base):
 
     # Annotated snapshot stored in ObjectStorageBackend (never binary blobs in PostgreSQL)
     snapshot_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # Unified Animal Identity & Re-Identification links (shared Animal Registry)
+    animal_identity_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_identities.id", ondelete="SET NULL"), nullable=True
+    )
+    animal_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reid_match_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("reid_matches.id", ondelete="SET NULL"), nullable=True
+    )
+    embedding_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_embeddings.id", ondelete="SET NULL"), nullable=True
+    )
+    reid_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reid_similarity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # WICPS Integration links (Sightings & configurable AlertRules; never auto-verified Incidents)
     generated_sighting_id: Mapped[uuid.UUID | None] = mapped_column(

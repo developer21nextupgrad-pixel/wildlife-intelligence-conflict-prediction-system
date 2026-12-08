@@ -177,7 +177,13 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeSubTab, setActiveSubTab] = useState<IntelligenceSubTab>('upload');
+  const [selectedRegistryAnimalId, setSelectedRegistryAnimalId] = useState<string | null>(null);
   const [cameras, setCameras] = useState<ThermalCamera[]>([]);
+
+  const handleOpenAnimalProfile = useCallback((animalId: string) => {
+    setSelectedRegistryAnimalId(animalId);
+    setActiveSubTab('registry');
+  }, []);
 
   const [history, setHistory] = useState<AnimalDetectionRecord[]>([]);
   const [totalRecords, setTotalRecords] = useState<number>(0);
@@ -658,6 +664,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           currentUser={currentUser}
           villages={villages}
           cameras={cameras}
+          onOpenAnimalProfile={handleOpenAnimalProfile}
         />
       )}
       {activeSubTab === 'cctv' && (
@@ -665,12 +672,23 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           currentUser={currentUser}
           villages={villages}
           onDataIntegrated={onDataIntegrated}
+          onOpenAnimalProfile={handleOpenAnimalProfile}
         />
       )}
-      {activeSubTab === 'registry' && <AnimalRegistryTab />}
+      {activeSubTab === 'registry' && (
+        <AnimalRegistryTab
+          currentUser={currentUser}
+          selectedAnimalId={selectedRegistryAnimalId}
+          onDataChanged={() => {
+            fetchDetections(false);
+            onDataIntegrated?.();
+          }}
+        />
+      )}
       {activeSubTab === 'review' && (
         <ReidReviewQueueTab
           currentUser={currentUser}
+          onOpenAnimalProfile={handleOpenAnimalProfile}
           onReviewCompleted={() => {
             fetchDetections(false);
             onDataIntegrated?.();
@@ -1606,6 +1624,15 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                                               <span className="font-mono text-sky-300 text-[10px]">
                                                 {reidBadge.similarityText}
                                               </span>
+                                            )}
+                                            {det.animalIdentityId && (
+                                              <button
+                                                type="button"
+                                                onClick={() => handleOpenAnimalProfile(det.animalIdentityId!)}
+                                                className="px-2 py-0.5 rounded border border-sky-700/70 bg-sky-950/60 hover:bg-sky-900/70 text-[10px] font-semibold text-sky-200 transition"
+                                              >
+                                                Open Profile
+                                              </button>
                                             )}
                                           </div>
                                           {det.reidReviewReason && (

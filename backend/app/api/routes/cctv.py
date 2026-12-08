@@ -146,6 +146,12 @@ def _event_to_response(
         generated_sighting_id=ev.generated_sighting_id,
         generated_alert_ids=list(ev.generated_alert_ids or []),
         alert_triggered=bool(ev.alert_triggered),
+        animal_identity_id=ev.animal_identity_id,
+        animal_code=ev.animal_code,
+        reid_match_id=ev.reid_match_id,
+        embedding_id=ev.embedding_id,
+        reid_decision=ev.reid_decision,
+        reid_similarity_score=ev.reid_similarity_score,
         created_at=ev.created_at,
     )
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import shutil
@@ -33,13 +33,16 @@ import uuid
 import cv2
 import numpy as np
 from PIL import Image
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.database import SessionLocal
+from app.models.animal_intelligence import AnimalEmbedding, ReidMatch
 from app.models.video_detection import VideoDetectionEvent, VideoDetectionJob
 from app.services.animal_detection import AnimalDetectionPipeline, get_animal_detection_pipeline
+from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
+from app.services.reid_service import ResolvedIdentityOutcome, resolve_animal_identity
 from app.services.storage import ObjectStorageBackend, get_storage_backend
 from app.services.video_tracker import ByteTrackWildlifeTracker, TrackedDetectionEvent
 
@@ -253,8 +256,9 @@ def draw_detections_on_frame(
     *,
     timestamp_seconds: float,
     unique_animals_so_far: int,
+    track_animal_codes: dict[int, str] | None = None,
 ) -> np.ndarray:
-    """Draws bounding boxes, stable track IDs, species labels, and HUD banner on a BGR frame."""
+    """Draws bounding boxes, stable track IDs, permanent Animal IDs (when matched), species labels, and HUD."""
     annotated = frame_bgr.copy()
     h, w = annotated.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -296,7 +300,11 @@ def draw_detections_on_frame(
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, max(2, thickness))
 
         conf_pct = int(round(ev.species_confidence * 100))
-        label = f"#{ev.track_id} {ev.species_label} {conf_pct}%"
+        animal_code = track_animal_codes.get(ev.track_id) if track_animal_codes else None
+        if animal_code:
+            label = f"{animal_code} (T#{ev.track_id}) {ev.species_label} {conf_pct}%"
+        else:
+            label = f"#{ev.track_id} {ev.species_label} {conf_pct}%"
         (tw, th), baseline = cv2.getTextSize(label, font, scale, max(1, thickness - 1))
         label_y1 = max(hud_h + 2, y1 - th - baseline - 8)
         label_y2 = min(h - 1, label_y1 + th + baseline + 8)
@@ -366,6 +374,7 @@ def render_annotated_video(
     best_frame_index: int | None,
     output_max_width: int = 1280,
     output_max_fps: float = 24.0,
+    track_animal_codes: dict[int, str] | None = None,
 ) -> tuple[Path, str, Path | None]:
     """Streams the source video frame-by-frame (O(1) RAM), draws tracked boxes, writes MP4 + thumbnail."""
     cap = cv2.VideoCapture(str(source_video_path))
@@ -452,6 +461,7 @@ def render_annotated_video(
                 current_events,
                 timestamp_seconds=ts,
                 unique_animals_so_far=len(seen_animal_track_ids),
+                track_animal_codes=track_animal_codes,
             )
 
             if should_write:
@@ -486,6 +496,25 @@ def render_annotated_video(
     return raw_mp4, "video/mp4", (thumb_path if thumb_written else None)
 
 
+def _crop_pil_from_bbox(pil_img: Image.Image, bbox: dict[str, Any]) -> Image.Image:
+    w, h = pil_img.size
+    if "pixel_width" in bbox and "pixel_height" in bbox and int(bbox.get("pixel_width") or 0) > 0:
+        x0 = max(0, int(bbox.get("pixel_xmin", 0)))
+        y0 = max(0, int(bbox.get("pixel_ymin", 0)))
+        x1 = min(w, x0 + max(1, int(bbox.get("pixel_width", w - x0))))
+        y1 = min(h, y0 + max(1, int(bbox.get("pixel_height", h - y0))))
+    else:
+        x0 = max(0, int(round(float(bbox.get("xmin", 0.0)) * w)))
+        y0 = max(0, int(round(float(bbox.get("ymin", 0.0)) * h)))
+        bw = max(1, int(round(float(bbox.get("width", 1.0)) * w)))
+        bh = max(1, int(round(float(bbox.get("height", 1.0)) * h)))
+        x1 = min(w, x0 + bw)
+        y1 = min(h, y0 + bh)
+    if x1 <= x0 or y1 <= y0:
+        return pil_img.copy()
+    return pil_img.crop((x0, y0, x1, y1)).copy()
+
+
 def process_video_detection_job(
     job_id: uuid.UUID,
     *,
@@ -493,8 +522,9 @@ def process_video_detection_job(
     settings: Settings | None = None,
     storage: ObjectStorageBackend | None = None,
     pipeline: AnimalDetectionPipeline | None = None,
+    reid_extractor: MegaDescriptorExtractor | None = None,
 ) -> None:
-    """Executes the full video detection, ByteTrack tracking, DB persistence, and rendering workflow.
+    """Executes the full video detection, ByteTrack tracking, unified Animal Re-ID, DB persistence, and rendering workflow.
 
     Designed to run safely in a background worker thread with isolated DB session & temp workspace.
     """
@@ -532,6 +562,8 @@ def process_video_detection_job(
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix=f"wicps_vid_{job_id.hex[:8]}_")
     tmp_dir = Path(tmp_dir_obj.name)
+    # O(unique_tracks) RAM cache: stores only 1 highest-quality animal crop per ByteTrack track_id
+    best_track_crops: dict[int, tuple[float, Image.Image, int, float]] = {}
 
     try:
         with session_factory() as db:
@@ -545,6 +577,12 @@ def process_video_detection_job(
             total_frames = int(job.total_frames or 0)
             country_code = job.country_code
             admin1_region = job.admin1_region
+            base_observed_at = job.captured_at or job.created_at or datetime.now(timezone.utc)
+            if base_observed_at.tzinfo is None:
+                base_observed_at = base_observed_at.replace(tzinfo=timezone.utc)
+            job_location_name = job.location_name
+            job_latitude = job.latitude
+            job_longitude = job.longitude
 
             job.status = "processing"
             job.current_stage = "loading_video"
@@ -552,7 +590,7 @@ def process_video_detection_job(
             job.error_message = None
             job.started_at = datetime.now(timezone.utc)
             job.frames_processed = 0
-            # Clear prior events if this is a retry
+            # Clear prior events if this is a retry (existing Re-ID embeddings/matches stay deduplicated via source_dedup_key)
             db.execute(delete(VideoDetectionEvent).where(VideoDetectionEvent.job_id == job_id))
             db.commit()
 
@@ -621,25 +659,49 @@ def process_video_detection_job(
                 ]
 
             for (f_idx, ts, pil_img), analysis in zip(batch_items, batch_outputs):
-                pil_img.close()
-                if analysis.get("detector_model"):
-                    detector_model_name = str(analysis["detector_model"])
-                if analysis.get("classifier_model"):
-                    classifier_model_name = str(analysis["classifier_model"])
+                try:
+                    if analysis.get("detector_model"):
+                        detector_model_name = str(analysis["detector_model"])
+                    if analysis.get("classifier_model"):
+                        classifier_model_name = str(analysis["classifier_model"])
 
-                frame_events = tracker.update(
-                    frame_index=f_idx,
-                    timestamp_seconds=ts,
-                    detections=analysis.get("detections") or [],
-                )
-                events_by_frame[f_idx] = frame_events
-                all_events.extend(frame_events)
-                processed_count += 1
+                    frame_events = tracker.update(
+                        frame_index=f_idx,
+                        timestamp_seconds=ts,
+                        detections=analysis.get("detections") or [],
+                    )
+                    events_by_frame[f_idx] = frame_events
+                    all_events.extend(frame_events)
 
-            # Map inference progress smoothly to 15% .. 75%
-            pct = 15 + int(round((processed_count / total_sampled) * 60))
+                    # Track-level best crop selection: retain strictly 1 best crop per track_id in memory
+                    for ev in frame_events:
+                        if ev.category != "animal":
+                            continue
+                        bbox = ev.bbox or {}
+                        area_ratio = float(bbox.get("width", 0.0)) * float(bbox.get("height", 0.0))
+                        crop_score = (
+                            float(ev.species_confidence or 0.0) * 0.60
+                            + float(ev.detector_confidence or 0.0) * 0.30
+                            + min(0.10, area_ratio * 0.40)
+                        )
+                        prev_entry = best_track_crops.get(ev.track_id)
+                        if prev_entry is None or crop_score > prev_entry[0]:
+                            crop_pil = _crop_pil_from_bbox(pil_img, bbox)
+                            if prev_entry is not None:
+                                try:
+                                    prev_entry[1].close()
+                                except Exception:
+                                    pass
+                            best_track_crops[ev.track_id] = (crop_score, crop_pil, f_idx, ts)
+
+                    processed_count += 1
+                finally:
+                    pil_img.close()
+
+            # Map inference progress smoothly to 15% .. 70%
+            pct = 15 + int(round((processed_count / total_sampled) * 55))
             _update_job_progress(
-                progress=min(75, pct),
+                progress=min(70, pct),
                 stage="running_detection_and_tracking",
                 frames_processed=processed_count,
             )
@@ -677,6 +739,93 @@ def process_video_detection_job(
             cap.release()
 
         tracks_summary, species_summary = tracker.finalize()
+
+        # Track-level Unified Animal Identity Resolution (1 Re-ID resolution per unique animal track)
+        track_identity_map: dict[int, ResolvedIdentityOutcome] = {}
+        track_animal_codes: dict[int, str] = {}
+        date_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        if cfg.megadescriptor_enabled and tracks_summary:
+            _update_job_progress(progress=74, stage="matching_animal_identities")
+            extractor = reid_extractor
+            if extractor is None:
+                try:
+                    extractor = get_megadescriptor_extractor(cfg)
+                except Exception as exc:
+                    logger.warning(
+                        "MegaDescriptor unavailable for video job=%s; skipping individual Re-ID: %s",
+                        job_id,
+                        exc,
+                    )
+                    extractor = None
+
+            if extractor is not None:
+                with session_factory() as reid_db:
+                    for track in tracks_summary:
+                        if track.get("category") != "animal":
+                            continue
+                        tid = int(track["track_id"])
+                        crop_entry = best_track_crops.get(tid)
+                        if crop_entry is None:
+                            continue
+                        _score, crop_img, _best_fidx, best_ts = crop_entry
+                        try:
+                            outcome = resolve_animal_identity(
+                                reid_db,
+                                source_type="video",
+                                crop_image=crop_img,
+                                species_label=str(
+                                    track.get("common_name")
+                                    or track.get("species_label")
+                                    or "Unknown Wildlife"
+                                ),
+                                scientific_name=track.get("scientific_name"),
+                                needs_review=bool(track.get("needs_review")),
+                                observed_at=base_observed_at + timedelta(seconds=float(best_ts)),
+                                storage=store,
+                                extractor=extractor,
+                                settings=cfg,
+                                crop_storage_key=(
+                                    f"animal-crops/{date_prefix}/video_{job_id}_track_{tid}.jpg"
+                                ),
+                                source_dedup_key=f"video:{job_id}:track:{tid}",
+                                video_job_id=job_id,
+                                track_id=tid,
+                                location_name=job_location_name,
+                                latitude=job_latitude,
+                                longitude=job_longitude,
+                            )
+                            track_identity_map[tid] = outcome
+                            if outcome.animal_code:
+                                track_animal_codes[tid] = outcome.animal_code
+                        except Exception as exc:
+                            logger.warning(
+                                "Unified Re-ID skipped for video job=%s track=%d: %s",
+                                job_id,
+                                tid,
+                                exc,
+                            )
+                    reid_db.commit()
+
+        # Enrich tracks_summary with permanent Animal Identity & Re-ID decision metadata
+        enriched_tracks_summary: list[dict[str, Any]] = []
+        for track in tracks_summary:
+            t_copy = dict(track)
+            tid = int(t_copy["track_id"])
+            outcome = track_identity_map.get(tid)
+            if outcome is not None:
+                t_copy["animal_identity_id"] = (
+                    str(outcome.animal_identity_id) if outcome.animal_identity_id else None
+                )
+                t_copy["animal_code"] = outcome.animal_code
+                t_copy["reid_match_id"] = str(outcome.reid_match_id)
+                t_copy["embedding_id"] = str(outcome.embedding_id)
+                t_copy["reid_decision"] = outcome.decision
+                t_copy["reid_review_status"] = outcome.review_status
+                t_copy["reid_similarity_score"] = outcome.similarity_score
+                t_copy["crop_image_url"] = outcome.crop_image_url
+            enriched_tracks_summary.append(t_copy)
+        tracks_summary = enriched_tracks_summary
 
         # Reconcile consensus species labels onto stored events so timeline matches track summary
         track_consensus_map: dict[int, dict[str, Any]] = {
@@ -722,11 +871,11 @@ def process_video_detection_job(
             best_frame_index=best_frame_idx,
             output_max_width=cfg.video_detection_output_max_width,
             output_max_fps=cfg.video_detection_output_max_fps,
+            track_animal_codes=track_animal_codes,
         )
 
         _update_job_progress(progress=90, stage="uploading_processed_video")
 
-        date_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         processed_key = store.put_file(
             f"video-detections/{date_prefix}/{job_id}_annotated.mp4",
             processed_file_path,
@@ -752,29 +901,56 @@ def process_video_detection_job(
             if not job:
                 return
 
+            representative_event_by_track: dict[int, VideoDetectionEvent] = {}
             if reconciled_events:
-                db.add_all(
-                    [
-                        VideoDetectionEvent(
-                            job_id=job_id,
-                            track_id=ev.track_id,
-                            frame_index=ev.frame_index,
-                            timestamp_seconds=ev.timestamp_seconds,
-                            category=ev.category,
-                            species_label=ev.species_label[:160],
-                            common_name=ev.common_name[:160] if ev.common_name else None,
-                            scientific_name=(
-                                ev.scientific_name[:160] if ev.scientific_name else None
-                            ),
-                            detector_confidence=ev.detector_confidence,
-                            species_confidence=ev.species_confidence,
-                            needs_review=ev.needs_review,
-                            bbox=ev.bbox,
-                            is_track_first_seen=ev.is_track_first_seen,
-                        )
-                        for ev in reconciled_events
-                    ]
-                )
+                event_rows: list[VideoDetectionEvent] = []
+                for ev in reconciled_events:
+                    outcome = track_identity_map.get(ev.track_id)
+                    ev_row = VideoDetectionEvent(
+                        job_id=job_id,
+                        track_id=ev.track_id,
+                        frame_index=ev.frame_index,
+                        timestamp_seconds=ev.timestamp_seconds,
+                        category=ev.category,
+                        species_label=ev.species_label[:160],
+                        common_name=ev.common_name[:160] if ev.common_name else None,
+                        scientific_name=(
+                            ev.scientific_name[:160] if ev.scientific_name else None
+                        ),
+                        detector_confidence=ev.detector_confidence,
+                        species_confidence=ev.species_confidence,
+                        needs_review=ev.needs_review,
+                        bbox=ev.bbox,
+                        is_track_first_seen=ev.is_track_first_seen,
+                        animal_identity_id=outcome.animal_identity_id if outcome else None,
+                        animal_code=outcome.animal_code if outcome else None,
+                        reid_match_id=outcome.reid_match_id if outcome else None,
+                        embedding_id=outcome.embedding_id if outcome else None,
+                        reid_decision=outcome.decision if outcome else None,
+                        reid_similarity_score=outcome.similarity_score if outcome else None,
+                    )
+                    event_rows.append(ev_row)
+                    best_fidx_for_track = (
+                        best_track_crops[ev.track_id][2] if ev.track_id in best_track_crops else None
+                    )
+                    if ev.track_id not in representative_event_by_track or (
+                        best_fidx_for_track is not None and ev.frame_index == best_fidx_for_track
+                    ):
+                        representative_event_by_track[ev.track_id] = ev_row
+                db.add_all(event_rows)
+                db.flush()
+
+                # Back-link representative VideoDetectionEvent IDs onto AnimalEmbedding & ReidMatch
+                for tid, outcome in track_identity_map.items():
+                    rep_ev = representative_event_by_track.get(tid)
+                    if rep_ev is None:
+                        continue
+                    emb_row = db.get(AnimalEmbedding, outcome.embedding_id)
+                    if emb_row is not None:
+                        emb_row.video_event_id = rep_ev.id
+                    match_row = db.get(ReidMatch, outcome.reid_match_id)
+                    if match_row is not None:
+                        match_row.video_event_id = rep_ev.id
 
             job.processed_video_object_key = processed_key
             job.processed_content_type = processed_ct
@@ -801,11 +977,12 @@ def process_video_detection_job(
             db.commit()
 
         logger.info(
-            "Completed video detection job=%s frames=%d events=%d unique_animals=%d primary=%s duration_ms=%d",
+            "Completed video detection job=%s frames=%d events=%d unique_animals=%d reid_resolved=%d primary=%s duration_ms=%d",
             job_id,
             processed_count,
             len(reconciled_events),
             unique_animals_count,
+            len(track_identity_map),
             primary_species,
             duration_ms,
         )
@@ -827,6 +1004,12 @@ def process_video_detection_job(
         except Exception:
             logger.exception("Failed to persist failure status for video job=%s", job_id)
     finally:
+        for _score, crop_img, _fidx, _ts in best_track_crops.values():
+            try:
+                crop_img.close()
+            except Exception:
+                pass
+        best_track_crops.clear()
         tmp_dir_obj.cleanup()
 
 
@@ -855,6 +1038,7 @@ class VideoDetectionWorkerManager:
         settings: Settings | None = None,
         storage: ObjectStorageBackend | None = None,
         pipeline: AnimalDetectionPipeline | None = None,
+        reid_extractor: MegaDescriptorExtractor | None = None,
     ) -> Future:
         return self._get_executor().submit(
             process_video_detection_job,
@@ -863,6 +1047,7 @@ class VideoDetectionWorkerManager:
             settings=settings,
             storage=storage,
             pipeline=pipeline,
+            reid_extractor=reid_extractor,
         )
 
     def shutdown(self, wait: bool = False) -> None:

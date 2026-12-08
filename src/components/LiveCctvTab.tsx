@@ -23,6 +23,8 @@ import {
   ChevronRight,
   Clock,
   Edit3,
+  ExternalLink,
+  Fingerprint,
   Loader2,
   MapPin,
   Play,
@@ -42,6 +44,7 @@ interface LiveCctvTabProps {
   currentUser?: AuthenticatedUserProfile | null;
   villages: VillageRiskProfile[];
   onDataIntegrated?: () => Promise<void> | void;
+  onOpenAnimalProfile?: (animalId: string) => void;
 }
 
 function formatDateTime(value?: string | null): string {
@@ -62,6 +65,7 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
   currentUser = null,
   villages,
   onDataIntegrated,
+  onOpenAnimalProfile,
 }) => {
   const isAdmin = currentUser?.role === 'admin';
   const canOperate = currentUser?.role === 'admin' || currentUser?.role === 'operator';
@@ -707,9 +711,15 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                    <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
                       Track #{ev.trackId}
                     </span>
+                    {ev.animalCode && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-700/80 text-sky-200 font-bold">
+                        <Fingerprint className="w-2.5 h-2.5 text-sky-400" />
+                        {ev.animalCode}
+                      </span>
+                    )}
                     <span className="truncate">{ev.cameraCode || ev.locationName}</span>
                   </div>
 
@@ -719,6 +729,19 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {ev.animalIdentityId && onOpenAnimalProfile && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAnimalProfile(ev.animalIdentityId!);
+                        }}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/70 hover:bg-sky-900 border border-sky-700/70 text-[10px] font-semibold text-sky-200 transition"
+                      >
+                        <ExternalLink className="w-2.5 h-2.5" />
+                        Profile
+                      </button>
+                    )}
                     {ev.generatedSightingId && (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-[10px] text-emerald-300">
                         <ShieldCheck className="w-2.5 h-2.5" />
@@ -839,22 +862,55 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
-              <div>
-                <h3 id="cctv-event-detail-title" className="text-sm font-bold text-white">
-                  {selectedEvent.speciesLabel} — Track #{selectedEvent.trackId}
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  {selectedEvent.cameraCode} ({selectedEvent.locationName}) · {formatDateTime(selectedEvent.detectedAt)}
-                </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 id="cctv-event-detail-title" className="text-sm font-bold text-white">
+                      {selectedEvent.speciesLabel} — Track #{selectedEvent.trackId}
+                    </h3>
+                    {selectedEvent.animalCode && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-950 border border-sky-700 text-[11px] font-mono font-black text-sky-200">
+                        <Fingerprint className="w-3 h-3 text-sky-400" />
+                        {selectedEvent.animalCode}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {selectedEvent.cameraCode} ({selectedEvent.locationName}) · {formatDateTime(selectedEvent.detectedAt)}
+                    {selectedEvent.reidDecision
+                      ? ` · Re-ID: ${selectedEvent.reidDecision}${
+                          selectedEvent.reidSimilarityScore != null
+                            ? ` (${(selectedEvent.reidSimilarityScore * 100).toFixed(1)}%)`
+                            : ''
+                        }`
+                      : ''}
+                  </p>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedEvent(null)}
-                aria-label="Close event preview"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {selectedEvent.animalIdentityId && onOpenAnimalProfile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = selectedEvent.animalIdentityId!;
+                      setSelectedEvent(null);
+                      onOpenAnimalProfile(targetId);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white transition"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Profile</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedEvent(null)}
+                  aria-label="Close event preview"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="p-4 space-y-3">
               {selectedEvent.snapshotUrl && (

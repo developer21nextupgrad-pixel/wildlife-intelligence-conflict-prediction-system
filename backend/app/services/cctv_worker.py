@@ -405,6 +405,12 @@ class CctvCameraWorker:
             self._emitted_track_times = {
                 tid: ts for tid, ts in self._emitted_track_times.items() if ts >= cutoff
             }
+            if hasattr(self, "_track_identity_cache"):
+                self._track_identity_cache = {
+                    tid: val
+                    for tid, val in self._track_identity_cache.items()
+                    if tid in self._emitted_track_times
+                }
 
         last_track_ts = self._emitted_track_times.get(track_id)
         if last_track_ts is not None and (now_mono - last_track_ts) < cooldown:
@@ -480,7 +486,14 @@ class CctvCameraWorker:
                 if len(tracker.finished_tracks) > 256:
                     tracker.finished_tracks.clear()
 
-                # Draw annotated boxes & stable track IDs reusing Phase 1 renderer
+                # Draw annotated boxes, stable track IDs, and known permanent Animal IDs
+                if not hasattr(self, "_track_identity_cache"):
+                    self._track_identity_cache: dict[int, dict[str, Any]] = {}
+                known_track_codes = {
+                    tid: str(info["animal_code"])
+                    for tid, info in self._track_identity_cache.items()
+                    if info.get("animal_code")
+                }
                 annotated_bgr = draw_detections_on_frame(
                     resized,
                     tracked_items,
@@ -489,6 +502,7 @@ class CctvCameraWorker:
                         len(tracker.active_tracks),
                         self._metrics.events_recorded,
                     ),
+                    track_animal_codes=known_track_codes,
                 )
                 annotated_jpeg = _encode_bgr_jpeg(
                     annotated_bgr, quality=self.settings.cctv_preview_jpeg_quality
@@ -512,7 +526,8 @@ class CctvCameraWorker:
                         )
                         self._update_db_status(preview_object_key=key, heartbeat_now=True)
 
-                # Persist deduplicated wildlife detection events + WICPS integration
+                # Persist deduplicated wildlife detection events + shared Animal Re-ID + WICPS integration
+                img_w, img_h = pil_rgb.size
                 for item in tracked_items:
                     tid = int(item.track_id)
                     sp_label = str(item.species_label or "Wildlife")
@@ -527,12 +542,23 @@ class CctvCameraWorker:
                     ):
                         continue
 
+                    bbox_dict = item.bbox or {}
+                    cx0 = max(0, int(round(float(bbox_dict.get("xmin", 0.0)) * img_w)))
+                    cy0 = max(0, int(round(float(bbox_dict.get("ymin", 0.0)) * img_h)))
+                    cbw = max(1, int(round(float(bbox_dict.get("width", 1.0)) * img_w)))
+                    cbh = max(1, int(round(float(bbox_dict.get("height", 1.0)) * img_h)))
+                    cx1 = min(img_w, cx0 + cbw)
+                    cy1 = min(img_h, cy0 + cbh)
+                    animal_crop = (
+                        pil_rgb.crop((cx0, cy0, cx1, cy1)) if (cx1 > cx0 and cy1 > cy0) else pil_rgb
+                    )
+
                     detected_at = datetime.now(timezone.utc)
                     with self.session_factory() as db:
                         cam = db.get(CctvCamera, self.config.camera_id)
                         if cam is None:
                             break
-                        record_cctv_detection_event(
+                        recorded_ev = record_cctv_detection_event(
                             db,
                             camera=cam,
                             storage=self.storage,
@@ -545,11 +571,19 @@ class CctvCameraWorker:
                             detector_confidence=det_conf,
                             species_confidence=sp_conf,
                             needs_review=bool(item.needs_review),
-                            bbox=item.bbox or {},
+                            bbox=bbox_dict,
                             annotated_jpeg=annotated_jpeg,
                             detected_at=detected_at,
                             dedup_key=f"{self.config.camera_id}:t{tid}:{int(now_mono)}",
+                            animal_crop=animal_crop,
+                            cached_track_identity=self._track_identity_cache.get(tid),
                         )
+                        if recorded_ev.animal_identity_id and recorded_ev.animal_code:
+                            self._track_identity_cache[tid] = {
+                                "animal_identity_id": str(recorded_ev.animal_identity_id),
+                                "animal_code": recorded_ev.animal_code,
+                                "reid_similarity_score": recorded_ev.reid_similarity_score,
+                            }
                         db.commit()
 
                     with self._metrics_lock:

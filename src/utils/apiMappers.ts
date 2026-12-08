@@ -10,10 +10,12 @@ import {
   AnimalEmbeddingImage,
   AnimalIdentityDetail,
   AnimalIdentitySummary,
+  AnimalMergeResult,
   AnimalSighting,
   CameraProtocol,
   CameraStatus,
   CameraZoneType,
+  DetectionSourceType,
   DevSampleIngestResult,
   ForestOfficerRecord,
   IdentityReviewLog,
@@ -33,6 +35,7 @@ import {
   ThermalCameraCreateResult,
   ThermalFrameQcMetrics,
   ThermalFrameRecord,
+  UnifiedDetectionHistoryItem,
   VillageRiskProfile,
 } from '../types';
 
@@ -1278,6 +1281,33 @@ export function formatDetectionSpeciesDisplay(item: AnimalDetectionItem): {
 
 // --- Phase 2 & Phase 3: Animal Registry, Matches, Alert Rules, Officers, Deliveries, IoT ---
 
+export interface ApiUnifiedDetectionHistoryItemDto {
+  id: string;
+  source_type?: string;
+  observed_at: string;
+  species: string;
+  confidence?: number | null;
+  location_name?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  camera_name?: string | null;
+  video_filename?: string | null;
+  track_id?: number | null;
+  video_timestamp_seconds?: number | null;
+  detection_id?: string | null;
+  video_job_id?: string | null;
+  video_event_id?: string | null;
+  cctv_camera_id?: string | null;
+  cctv_event_id?: string | null;
+  reid_match_id?: string | null;
+  reid_decision?: string | null;
+  review_status?: string | null;
+  similarity_score?: number | null;
+  crop_image_url?: string | null;
+  source_media_url?: string | null;
+  thumbnail_url?: string | null;
+}
+
 export interface ApiAnimalIdentitySummaryDto {
   id: string;
   animal_code: string;
@@ -1286,11 +1316,16 @@ export interface ApiAnimalIdentitySummaryDto {
   species_prefix: string;
   status: string;
   verification_status: string;
+  merged_into_identity_id?: string | null;
   primary_crop_url?: string | null;
   first_seen_at: string;
   last_seen_at: string;
   total_sightings: number;
   reference_image_count: number;
+  detection_sources?: string[];
+  source_counts?: Record<string, number>;
+  total_detection_events?: number;
+  last_location?: string | null;
   notes?: string | null;
   created_at: string;
   updated_at: string;
@@ -1298,11 +1333,19 @@ export interface ApiAnimalIdentitySummaryDto {
 
 export interface ApiAnimalEmbeddingImageDto {
   id: string;
-  detection_id: string;
+  source_type?: string;
+  detection_id?: string | null;
+  video_job_id?: string | null;
+  video_event_id?: string | null;
+  cctv_camera_id?: string | null;
+  cctv_event_id?: string | null;
+  track_id?: number | null;
+  observed_at?: string | null;
+  location_name?: string | null;
   detection_item_index: number;
   animal_identity_id?: string | null;
   crop_image_url: string;
-  source_image_url: string;
+  source_image_url?: string | null;
   species: string;
   model_name: string;
   model_version: string;
@@ -1317,7 +1360,7 @@ export interface ApiAnimalEmbeddingImageDto {
 
 export interface ApiIdentityReviewLogDto {
   id: string;
-  match_id: string;
+  match_id?: string | null;
   animal_identity_id?: string | null;
   previous_animal_id?: string | null;
   action: string;
@@ -1328,7 +1371,15 @@ export interface ApiIdentityReviewLogDto {
 
 export interface ApiReidMatchDto {
   id: string;
-  detection_id: string;
+  source_type?: string;
+  detection_id?: string | null;
+  video_job_id?: string | null;
+  video_event_id?: string | null;
+  cctv_camera_id?: string | null;
+  cctv_event_id?: string | null;
+  track_id?: number | null;
+  observed_at?: string | null;
+  location_name?: string | null;
   embedding_id: string;
   detection_item_index: number;
   species: string;
@@ -1342,7 +1393,7 @@ export interface ApiReidMatchDto {
   review_reason?: string | null;
   top_candidates?: ApiReidCandidateDto[];
   crop_image_url: string;
-  source_image_url: string;
+  source_image_url?: string | null;
   model_version: string;
   thresholds_snapshot?: Record<string, unknown>;
   created_at: string;
@@ -1353,6 +1404,17 @@ export interface ApiAnimalIdentityDetailDto extends ApiAnimalIdentitySummaryDto 
   images: ApiAnimalEmbeddingImageDto[];
   matches: ApiReidMatchDto[];
   review_logs: ApiIdentityReviewLogDto[];
+  detection_history?: ApiUnifiedDetectionHistoryItemDto[];
+  merged_from_codes?: string[];
+}
+
+export interface ApiAnimalMergeResponseDto {
+  source_animal_id: string;
+  source_animal_code: string;
+  target_animal_id: string;
+  target_animal_code: string;
+  reassigned_counts?: Record<string, number>;
+  merged_at: string;
 }
 
 export interface ApiAlertRuleDto {
@@ -1427,10 +1489,52 @@ export interface ApiIotEventDto {
   updated_at: string;
 }
 
+function normalizeSourceTypeValue(raw?: string | null): DetectionSourceType {
+  const clean = (raw || 'image').trim().toLowerCase();
+  if (clean === 'video') return 'video';
+  if (clean === 'cctv') return 'cctv';
+  return 'image';
+}
+
+export function mapUnifiedDetectionHistoryItemFromApi(
+  dto: ApiUnifiedDetectionHistoryItemDto,
+  apiBaseUrl?: string
+): UnifiedDetectionHistoryItem {
+  return {
+    id: dto.id,
+    sourceType: normalizeSourceTypeValue(dto.source_type),
+    observedAt: dto.observed_at,
+    species: dto.species,
+    confidence: dto.confidence ?? null,
+    locationName: dto.location_name ?? null,
+    latitude: dto.latitude ?? null,
+    longitude: dto.longitude ?? null,
+    cameraName: dto.camera_name ?? null,
+    videoFilename: dto.video_filename ?? null,
+    trackId: dto.track_id ?? null,
+    videoTimestampSeconds: dto.video_timestamp_seconds ?? null,
+    detectionId: dto.detection_id ?? null,
+    videoJobId: dto.video_job_id ?? null,
+    videoEventId: dto.video_event_id ?? null,
+    cctvCameraId: dto.cctv_camera_id ?? null,
+    cctvEventId: dto.cctv_event_id ?? null,
+    reidMatchId: dto.reid_match_id ?? null,
+    reidDecision: dto.reid_decision ?? null,
+    reviewStatus: dto.review_status ?? null,
+    similarityScore: dto.similarity_score ?? null,
+    cropImageUrl: resolveBackendAssetUrl(dto.crop_image_url, apiBaseUrl),
+    sourceMediaUrl: resolveBackendAssetUrl(dto.source_media_url, apiBaseUrl),
+    thumbnailUrl: resolveBackendAssetUrl(dto.thumbnail_url, apiBaseUrl),
+  };
+}
+
 export function mapAnimalIdentitySummaryFromApi(
   dto: ApiAnimalIdentitySummaryDto,
   apiBaseUrl?: string
 ): AnimalIdentitySummary {
+  const sources = Array.isArray(dto.detection_sources)
+    ? dto.detection_sources.map((s) => normalizeSourceTypeValue(s))
+    : [];
   return {
     id: dto.id,
     animalCode: dto.animal_code,
@@ -1439,11 +1543,16 @@ export function mapAnimalIdentitySummaryFromApi(
     speciesPrefix: dto.species_prefix,
     status: dto.status,
     verificationStatus: dto.verification_status,
+    mergedIntoIdentityId: dto.merged_into_identity_id ?? null,
     primaryCropUrl: resolveBackendAssetUrl(dto.primary_crop_url, apiBaseUrl),
     firstSeenAt: dto.first_seen_at,
     lastSeenAt: dto.last_seen_at,
     totalSightings: dto.total_sightings,
     referenceImageCount: dto.reference_image_count,
+    detectionSources: sources,
+    sourceCounts: dto.source_counts || {},
+    totalDetectionEvents: Number(dto.total_detection_events ?? dto.total_sightings ?? 0),
+    lastLocation: dto.last_location ?? null,
     notes: dto.notes ?? null,
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
@@ -1456,11 +1565,19 @@ export function mapAnimalEmbeddingImageFromApi(
 ): AnimalEmbeddingImage {
   return {
     id: dto.id,
-    detectionId: dto.detection_id,
+    sourceType: normalizeSourceTypeValue(dto.source_type),
+    detectionId: dto.detection_id ?? null,
+    videoJobId: dto.video_job_id ?? null,
+    videoEventId: dto.video_event_id ?? null,
+    cctvCameraId: dto.cctv_camera_id ?? null,
+    cctvEventId: dto.cctv_event_id ?? null,
+    trackId: dto.track_id ?? null,
+    observedAt: dto.observed_at ?? null,
+    locationName: dto.location_name ?? null,
     detectionItemIndex: dto.detection_item_index,
     animalIdentityId: dto.animal_identity_id ?? null,
     cropImageUrl: resolveBackendAssetUrl(dto.crop_image_url, apiBaseUrl) || dto.crop_image_url,
-    sourceImageUrl: resolveBackendAssetUrl(dto.source_image_url, apiBaseUrl) || dto.source_image_url,
+    sourceImageUrl: resolveBackendAssetUrl(dto.source_image_url, apiBaseUrl),
     species: dto.species,
     modelName: dto.model_name,
     modelVersion: dto.model_version,
@@ -1480,7 +1597,15 @@ export function mapReidMatchFromApi(
 ): ReidMatchRecord {
   return {
     id: dto.id,
-    detectionId: dto.detection_id,
+    sourceType: normalizeSourceTypeValue(dto.source_type),
+    detectionId: dto.detection_id ?? null,
+    videoJobId: dto.video_job_id ?? null,
+    videoEventId: dto.video_event_id ?? null,
+    cctvCameraId: dto.cctv_camera_id ?? null,
+    cctvEventId: dto.cctv_event_id ?? null,
+    trackId: dto.track_id ?? null,
+    observedAt: dto.observed_at ?? null,
+    locationName: dto.location_name ?? null,
     embeddingId: dto.embedding_id,
     detectionItemIndex: dto.detection_item_index,
     species: dto.species,
@@ -1500,7 +1625,7 @@ export function mapReidMatchFromApi(
       cropImageUrl: resolveBackendAssetUrl(c.crop_image_url, apiBaseUrl),
     })),
     cropImageUrl: resolveBackendAssetUrl(dto.crop_image_url, apiBaseUrl) || dto.crop_image_url,
-    sourceImageUrl: resolveBackendAssetUrl(dto.source_image_url, apiBaseUrl) || dto.source_image_url,
+    sourceImageUrl: resolveBackendAssetUrl(dto.source_image_url, apiBaseUrl),
     modelVersion: dto.model_version,
     thresholdsSnapshot: dto.thresholds_snapshot || {},
     createdAt: dto.created_at,
@@ -1511,7 +1636,7 @@ export function mapReidMatchFromApi(
 export function mapIdentityReviewLogFromApi(dto: ApiIdentityReviewLogDto): IdentityReviewLog {
   return {
     id: dto.id,
-    matchId: dto.match_id,
+    matchId: dto.match_id ?? null,
     animalIdentityId: dto.animal_identity_id ?? null,
     previousAnimalId: dto.previous_animal_id ?? null,
     action: dto.action,
@@ -1530,6 +1655,21 @@ export function mapAnimalIdentityDetailFromApi(
     images: (dto.images || []).map((img) => mapAnimalEmbeddingImageFromApi(img, apiBaseUrl)),
     matches: (dto.matches || []).map((m) => mapReidMatchFromApi(m, apiBaseUrl)),
     reviewLogs: (dto.review_logs || []).map(mapIdentityReviewLogFromApi),
+    detectionHistory: (dto.detection_history || []).map((item) =>
+      mapUnifiedDetectionHistoryItemFromApi(item, apiBaseUrl)
+    ),
+    mergedFromCodes: Array.isArray(dto.merged_from_codes) ? dto.merged_from_codes : [],
+  };
+}
+
+export function mapAnimalMergeResultFromApi(dto: ApiAnimalMergeResponseDto): AnimalMergeResult {
+  return {
+    sourceAnimalId: dto.source_animal_id,
+    sourceAnimalCode: dto.source_animal_code,
+    targetAnimalId: dto.target_animal_id,
+    targetAnimalCode: dto.target_animal_code,
+    reassignedCounts: dto.reassigned_counts || {},
+    mergedAt: dto.merged_at,
   };
 }
 

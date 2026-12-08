@@ -7,6 +7,33 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.common import NonEmptyStr, SeverityLiteral
 
 
+class UnifiedDetectionHistoryItem(BaseModel):
+    id: str
+    source_type: Literal["image", "video", "cctv"] = "image"
+    observed_at: datetime
+    species: str
+    confidence: float | None = None
+    location_name: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    camera_name: str | None = None
+    video_filename: str | None = None
+    track_id: int | None = None
+    video_timestamp_seconds: float | None = None
+    detection_id: uuid.UUID | None = None
+    video_job_id: uuid.UUID | None = None
+    video_event_id: uuid.UUID | None = None
+    cctv_camera_id: uuid.UUID | None = None
+    cctv_event_id: uuid.UUID | None = None
+    reid_match_id: uuid.UUID | None = None
+    reid_decision: str | None = None
+    review_status: str | None = None
+    similarity_score: float | None = None
+    crop_image_url: str | None = None
+    source_media_url: str | None = None
+    thumbnail_url: str | None = None
+
+
 class AnimalIdentitySummaryResponse(BaseModel):
     id: uuid.UUID
     animal_code: str
@@ -15,11 +42,16 @@ class AnimalIdentitySummaryResponse(BaseModel):
     species_prefix: str
     status: str
     verification_status: str
+    merged_into_identity_id: uuid.UUID | None = None
     primary_crop_url: str | None = None
     first_seen_at: datetime
     last_seen_at: datetime
     total_sightings: int
     reference_image_count: int
+    detection_sources: list[str] = Field(default_factory=list)
+    source_counts: dict[str, int] = Field(default_factory=dict)
+    total_detection_events: int = 0
+    last_location: str | None = None
     notes: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -27,11 +59,19 @@ class AnimalIdentitySummaryResponse(BaseModel):
 
 class AnimalEmbeddingImageResponse(BaseModel):
     id: uuid.UUID
-    detection_id: uuid.UUID
+    source_type: str = "image"
+    detection_id: uuid.UUID | None = None
+    video_job_id: uuid.UUID | None = None
+    video_event_id: uuid.UUID | None = None
+    cctv_camera_id: uuid.UUID | None = None
+    cctv_event_id: uuid.UUID | None = None
+    track_id: int | None = None
+    observed_at: datetime | None = None
+    location_name: str | None = None
     detection_item_index: int
     animal_identity_id: uuid.UUID | None = None
     crop_image_url: str
-    source_image_url: str
+    source_image_url: str | None = None
     species: str
     model_name: str
     model_version: str
@@ -48,7 +88,7 @@ class IdentityReviewLogResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    match_id: uuid.UUID
+    match_id: uuid.UUID | None = None
     animal_identity_id: uuid.UUID | None = None
     previous_animal_id: uuid.UUID | None = None
     action: str
@@ -59,7 +99,15 @@ class IdentityReviewLogResponse(BaseModel):
 
 class ReidMatchResponse(BaseModel):
     id: uuid.UUID
-    detection_id: uuid.UUID
+    source_type: str = "image"
+    detection_id: uuid.UUID | None = None
+    video_job_id: uuid.UUID | None = None
+    video_event_id: uuid.UUID | None = None
+    cctv_camera_id: uuid.UUID | None = None
+    cctv_event_id: uuid.UUID | None = None
+    track_id: int | None = None
+    observed_at: datetime | None = None
+    location_name: str | None = None
     embedding_id: uuid.UUID
     detection_item_index: int
     species: str
@@ -73,7 +121,7 @@ class ReidMatchResponse(BaseModel):
     review_reason: str | None = None
     top_candidates: list[dict[str, Any]] = Field(default_factory=list)
     crop_image_url: str
-    source_image_url: str
+    source_image_url: str | None = None
     model_version: str
     thresholds_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
@@ -84,6 +132,8 @@ class AnimalIdentityDetailResponse(AnimalIdentitySummaryResponse):
     images: list[AnimalEmbeddingImageResponse] = Field(default_factory=list)
     matches: list[ReidMatchResponse] = Field(default_factory=list)
     review_logs: list[IdentityReviewLogResponse] = Field(default_factory=list)
+    detection_history: list[UnifiedDetectionHistoryItem] = Field(default_factory=list)
+    merged_from_codes: list[str] = Field(default_factory=list)
 
 
 class ReidReviewRequest(BaseModel):
@@ -92,6 +142,21 @@ class ReidReviewRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
     target_animal_identity_id: uuid.UUID | None = None
     create_new_identity: bool = False
+
+
+class AnimalMergeRequest(BaseModel):
+    source_animal_id: uuid.UUID
+    target_animal_id: uuid.UUID
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class AnimalMergeResponse(BaseModel):
+    source_animal_id: uuid.UUID
+    source_animal_code: str
+    target_animal_id: uuid.UUID
+    target_animal_code: str
+    reassigned_counts: dict[str, int] = Field(default_factory=dict)
+    merged_at: datetime
 
 
 class AlertRuleCreate(BaseModel):

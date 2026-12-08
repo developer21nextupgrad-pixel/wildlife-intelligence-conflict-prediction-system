@@ -46,6 +46,14 @@ export interface ApiVideoTrackSummaryDto {
   needs_review?: boolean;
   best_frame_index: number;
   best_timestamp_seconds: number;
+  animal_identity_id?: string | null;
+  animal_code?: string | null;
+  reid_match_id?: string | null;
+  embedding_id?: string | null;
+  reid_decision?: string | null;
+  reid_review_status?: string | null;
+  reid_similarity_score?: number | null;
+  crop_image_url?: string | null;
 }
 
 export interface ApiVideoDetectionEventDto {
@@ -72,6 +80,12 @@ export interface ApiVideoDetectionEventDto {
     pixel_height?: number;
   };
   is_track_first_seen?: boolean;
+  animal_identity_id?: string | null;
+  animal_code?: string | null;
+  reid_match_id?: string | null;
+  embedding_id?: string | null;
+  reid_decision?: string | null;
+  reid_similarity_score?: number | null;
 }
 
 export interface ApiVideoDetectionStatusDto {
@@ -303,7 +317,10 @@ export function mapVideoSpeciesSummaryFromApi(dto: ApiVideoSpeciesSummaryDto): V
   };
 }
 
-export function mapVideoTrackSummaryFromApi(dto: ApiVideoTrackSummaryDto): VideoTrackSummary {
+export function mapVideoTrackSummaryFromApi(
+  dto: ApiVideoTrackSummaryDto,
+  apiBaseUrl?: string
+): VideoTrackSummary {
   return {
     trackId: Number(dto.track_id),
     category: dto.category ?? 'animal',
@@ -319,6 +336,19 @@ export function mapVideoTrackSummaryFromApi(dto: ApiVideoTrackSummaryDto): Video
     needsReview: Boolean(dto.needs_review),
     bestFrameIndex: Number(dto.best_frame_index ?? 0),
     bestTimestampSeconds: Number(dto.best_timestamp_seconds ?? 0),
+    animalIdentityId: dto.animal_identity_id ?? null,
+    animalCode: dto.animal_code ?? null,
+    reidMatchId: dto.reid_match_id ?? null,
+    embeddingId: dto.embedding_id ?? null,
+    reidDecision: dto.reid_decision ?? null,
+    reidReviewStatus: dto.reid_review_status ?? null,
+    reidSimilarityScore:
+      dto.reid_similarity_score !== undefined && dto.reid_similarity_score !== null
+        ? Number(dto.reid_similarity_score)
+        : null,
+    cropImageUrl: apiBaseUrl
+      ? resolveVideoApiMediaUrl(dto.crop_image_url, apiBaseUrl)
+      : dto.crop_image_url ?? null,
   };
 }
 
@@ -347,6 +377,15 @@ export function mapVideoEventFromApi(dto: ApiVideoDetectionEventDto): VideoDetec
       pixelHeight: Number(dto.bbox?.pixel_height ?? 0),
     },
     isTrackFirstSeen: Boolean(dto.is_track_first_seen),
+    animalIdentityId: dto.animal_identity_id ?? null,
+    animalCode: dto.animal_code ?? null,
+    reidMatchId: dto.reid_match_id ?? null,
+    embeddingId: dto.embedding_id ?? null,
+    reidDecision: dto.reid_decision ?? null,
+    reidSimilarityScore:
+      dto.reid_similarity_score !== undefined && dto.reid_similarity_score !== null
+        ? Number(dto.reid_similarity_score)
+        : null,
   };
 }
 
@@ -426,7 +465,7 @@ export function mapVideoJobFromApi(
       ? dto.species_summary.map(mapVideoSpeciesSummaryFromApi)
       : [],
     tracksSummary: Array.isArray(dto.tracks_summary)
-      ? dto.tracks_summary.map(mapVideoTrackSummaryFromApi)
+      ? dto.tracks_summary.map((t) => mapVideoTrackSummaryFromApi(t, apiBaseUrl))
       : [],
     events: Array.isArray(dto.events) ? dto.events.map(mapVideoEventFromApi) : [],
 

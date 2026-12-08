@@ -2,12 +2,16 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AnimalIdentitySummary, ReidMatchRecord } from '../types';
 import { apiBridge } from '../services/apiBridge';
 import { formatReidDecisionBadge } from '../utils/animalIntelligence';
+import { getDetectionSourceMeta } from '../utils/unifiedIdentityHelpers';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
 import { AuthImage } from './AuthImage';
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
+  Image as ImageIcon,
   Loader2,
+  MapPin,
   RefreshCw,
   ShieldAlert,
   UserCheck,
@@ -16,11 +20,13 @@ import {
 interface ReidReviewQueueTabProps {
   currentUser: AuthenticatedUserProfile | null;
   onReviewCompleted?: () => void;
+  onOpenAnimalProfile?: (animalId: string) => void;
 }
 
 export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
   currentUser,
   onReviewCompleted,
+  onOpenAnimalProfile,
 }) => {
   const [matches, setMatches] = useState<ReidMatchRecord[]>([]);
   const [identities, setIdentities] = useState<AnimalIdentitySummary[]>([]);
@@ -31,6 +37,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
 
   const [needsReviewOnly, setNeedsReviewOnly] = useState<boolean>(false);
   const [decisionFilter, setDecisionFilter] = useState<string>('All');
+  const [sourceFilter, setSourceFilter] = useState<string>('All');
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
 
   const canReview = canReviewReid(currentUser);
@@ -47,6 +54,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
           page: 1,
           pageSize: 50,
           decision: decisionFilter,
+          sourceType: sourceFilter,
           needsReviewOnly,
         }),
         apiBridge.getAnimalIdentities({ page: 1, pageSize: 100 }),
@@ -63,7 +71,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [decisionFilter, needsReviewOnly]);
+  }, [decisionFilter, sourceFilter, needsReviewOnly]);
 
   useEffect(() => {
     loadData();
@@ -138,6 +146,17 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
             <span>Pending Human Review Only</span>
           </label>
           <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value)}
+            aria-label="Filter Re-ID matches by source"
+            className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+          >
+            <option value="All">All Sources</option>
+            <option value="image">Photo Detection</option>
+            <option value="video">Uploaded Video</option>
+            <option value="cctv">Live CCTV</option>
+          </select>
+          <select
             value={decisionFilter}
             onChange={(e) => setDecisionFilter(e.target.value)}
             aria-label="Filter Re-ID matches by decision"
@@ -202,6 +221,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
                   similarityScore: m.similarityScore,
                 });
                 const isSelected = m.id === selectedMatchId;
+                const srcMeta = getDetectionSourceMeta(m.sourceType);
                 return (
                   <button
                     key={m.id}
@@ -222,16 +242,27 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-white truncate">{m.species}</span>
-                        {badge.similarityText && (
-                          <span className="text-[10px] font-mono text-sky-300 shrink-0">
-                            {badge.similarityText}
-                          </span>
-                        )}
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-mono shrink-0 ${srcMeta.badgeClasses}`}
+                        >
+                          {srcMeta.shortLabel}
+                        </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                        <span className="text-emerald-300">{badge.label}</span>
-                        <span className="text-slate-400">{m.reviewStatus}</span>
+                        <span className="text-emerald-300 truncate">{badge.label}</span>
+                        {badge.similarityText ? (
+                          <span className="text-sky-300 shrink-0">{badge.similarityText}</span>
+                        ) : (
+                          <span className="text-slate-400 shrink-0">{m.reviewStatus}</span>
+                        )}
                       </div>
+                      {(m.trackId != null || m.locationName) && (
+                        <div className="text-[10px] text-slate-400 font-mono truncate">
+                          {m.trackId != null ? `Track #${m.trackId}` : ''}
+                          {m.trackId != null && m.locationName ? ' • ' : ''}
+                          {m.locationName || ''}
+                        </div>
+                      )}
                     </div>
                   </button>
                 );
@@ -248,15 +279,54 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
           ) : (
             <div className="space-y-5" data-testid="reid-review-workbench">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    MATCH RECORD • {activeMatch.id.slice(0, 8)} • {activeMatch.modelVersion}
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400">
+                    <span>MATCH RECORD • {activeMatch.id.slice(0, 8)} • {activeMatch.modelVersion}</span>
+                    {(() => {
+                      const activeSrcMeta = getDetectionSourceMeta(activeMatch.sourceType);
+                      return (
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] ${activeSrcMeta.badgeClasses}`}>
+                          {activeSrcMeta.label}
+                        </span>
+                      );
+                    })()}
                   </div>
-                  <h3 className="text-base font-bold text-white mt-0.5">{activeMatch.species}</h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-bold text-white">{activeMatch.species}</h3>
+                    {activeMatch.trackId != null && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-[10px] font-mono text-slate-300">
+                        Track #{activeMatch.trackId}
+                      </span>
+                    )}
+                    {activeMatch.locationName && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                        <MapPin className="w-3 h-3 text-emerald-400" />
+                        {activeMatch.locationName}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-amber-300">
-                  {activeMatch.reviewStatus}
-                </span>
+                <div className="flex items-center gap-2">
+                  {(activeMatch.matchedAnimalId || activeMatch.suggestedAnimalId) && onOpenAnimalProfile && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenAnimalProfile(
+                          (activeMatch.matchedAnimalId || activeMatch.suggestedAnimalId)!
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-950/70 hover:bg-sky-900 border border-sky-700/70 text-xs font-semibold text-sky-200 transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>
+                        {activeMatch.matchedAnimalCode || activeMatch.suggestedAnimalCode || 'Profile'}
+                      </span>
+                    </button>
+                  )}
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-amber-300">
+                    {activeMatch.reviewStatus}
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -270,11 +340,21 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
                 </div>
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
                   <div className="text-[11px] font-mono text-slate-400 uppercase">Source Frame</div>
-                  <AuthImage
-                    src={activeMatch.sourceImageUrl}
-                    alt="Source frame"
-                    className="w-full h-44 object-contain bg-slate-900 rounded-lg"
-                  />
+                  {activeMatch.sourceImageUrl ? (
+                    <AuthImage
+                      src={activeMatch.sourceImageUrl}
+                      alt="Source frame"
+                      className="w-full h-44 object-contain bg-slate-900 rounded-lg"
+                    />
+                  ) : (
+                    <div className="w-full h-44 bg-slate-900 rounded-lg border border-slate-800 flex flex-col items-center justify-center text-center px-4 gap-2 text-xs text-slate-500">
+                      <ImageIcon className="w-6 h-6 text-slate-600" />
+                      <span>
+                        Source frame preview not stored separately for this{' '}
+                        {getDetectionSourceMeta(activeMatch.sourceType).shortLabel} detection.
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 

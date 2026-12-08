@@ -107,6 +107,12 @@ def _event_to_response(ev: VideoDetectionEvent) -> VideoDetectionEventResponse:
         needs_review=ev.needs_review,
         bbox=bbox,
         is_track_first_seen=ev.is_track_first_seen,
+        animal_identity_id=ev.animal_identity_id,
+        animal_code=ev.animal_code,
+        reid_match_id=ev.reid_match_id,
+        embedding_id=ev.embedding_id,
+        reid_decision=ev.reid_decision,
+        reid_similarity_score=ev.reid_similarity_score,
     )
 
 

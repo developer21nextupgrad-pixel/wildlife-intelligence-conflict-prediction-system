@@ -155,6 +155,8 @@ class VideoDetectionEvent(Base):
         Index("ix_video_det_events_job_ts", "job_id", "timestamp_seconds"),
         Index("ix_video_det_events_job_track", "job_id", "track_id"),
         Index("ix_video_det_events_job_species", "job_id", "species_label"),
+        Index("ix_video_det_events_identity", "animal_identity_id"),
+        Index("ix_video_det_events_animal_code", "animal_code"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -174,6 +176,18 @@ class VideoDetectionEvent(Base):
     needs_review: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     bbox: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     is_track_first_seen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    animal_identity_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_identities.id", ondelete="SET NULL"), nullable=True
+    )
+    animal_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reid_match_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("reid_matches.id", ondelete="SET NULL"), nullable=True
+    )
+    embedding_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("animal_embeddings.id", ondelete="SET NULL"), nullable=True
+    )
+    reid_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reid_similarity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

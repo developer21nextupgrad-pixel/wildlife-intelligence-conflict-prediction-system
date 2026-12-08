@@ -466,6 +466,35 @@ export interface AnimalDetectionRecord {
   updatedAt: string;
 }
 
+export type DetectionSourceType = 'image' | 'video' | 'cctv';
+
+export interface UnifiedDetectionHistoryItem {
+  id: string;
+  sourceType: DetectionSourceType;
+  observedAt: string;
+  species: string;
+  confidence?: number | null;
+  locationName?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  cameraName?: string | null;
+  videoFilename?: string | null;
+  trackId?: number | null;
+  videoTimestampSeconds?: number | null;
+  detectionId?: string | null;
+  videoJobId?: string | null;
+  videoEventId?: string | null;
+  cctvCameraId?: string | null;
+  cctvEventId?: string | null;
+  reidMatchId?: string | null;
+  reidDecision?: string | null;
+  reviewStatus?: string | null;
+  similarityScore?: number | null;
+  cropImageUrl?: string | null;
+  sourceMediaUrl?: string | null;
+  thumbnailUrl?: string | null;
+}
+
 export interface AnimalIdentitySummary {
   id: string;
   animalCode: string;
@@ -474,11 +503,16 @@ export interface AnimalIdentitySummary {
   speciesPrefix: string;
   status: string;
   verificationStatus: string;
+  mergedIntoIdentityId?: string | null;
   primaryCropUrl?: string | null;
   firstSeenAt: string;
   lastSeenAt: string;
   totalSightings: number;
   referenceImageCount: number;
+  detectionSources: DetectionSourceType[];
+  sourceCounts: Record<string, number>;
+  totalDetectionEvents: number;
+  lastLocation?: string | null;
   notes?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -486,11 +520,19 @@ export interface AnimalIdentitySummary {
 
 export interface AnimalEmbeddingImage {
   id: string;
-  detectionId: string;
+  sourceType: DetectionSourceType;
+  detectionId?: string | null;
+  videoJobId?: string | null;
+  videoEventId?: string | null;
+  cctvCameraId?: string | null;
+  cctvEventId?: string | null;
+  trackId?: number | null;
+  observedAt?: string | null;
+  locationName?: string | null;
   detectionItemIndex: number;
   animalIdentityId?: string | null;
   cropImageUrl: string;
-  sourceImageUrl: string;
+  sourceImageUrl?: string | null;
   species: string;
   modelName: string;
   modelVersion: string;
@@ -505,7 +547,7 @@ export interface AnimalEmbeddingImage {
 
 export interface IdentityReviewLog {
   id: string;
-  matchId: string;
+  matchId?: string | null;
   animalIdentityId?: string | null;
   previousAnimalId?: string | null;
   action: string;
@@ -516,7 +558,15 @@ export interface IdentityReviewLog {
 
 export interface ReidMatchRecord {
   id: string;
-  detectionId: string;
+  sourceType: DetectionSourceType;
+  detectionId?: string | null;
+  videoJobId?: string | null;
+  videoEventId?: string | null;
+  cctvCameraId?: string | null;
+  cctvEventId?: string | null;
+  trackId?: number | null;
+  observedAt?: string | null;
+  locationName?: string | null;
   embeddingId: string;
   detectionItemIndex: number;
   species: string;
@@ -530,7 +580,7 @@ export interface ReidMatchRecord {
   reviewReason?: string | null;
   topCandidates: ReidCandidate[];
   cropImageUrl: string;
-  sourceImageUrl: string;
+  sourceImageUrl?: string | null;
   modelVersion: string;
   thresholdsSnapshot: Record<string, unknown>;
   createdAt: string;
@@ -541,6 +591,17 @@ export interface AnimalIdentityDetail extends AnimalIdentitySummary {
   images: AnimalEmbeddingImage[];
   matches: ReidMatchRecord[];
   reviewLogs: IdentityReviewLog[];
+  detectionHistory: UnifiedDetectionHistoryItem[];
+  mergedFromCodes: string[];
+}
+
+export interface AnimalMergeResult {
+  sourceAnimalId: string;
+  sourceAnimalCode: string;
+  targetAnimalId: string;
+  targetAnimalCode: string;
+  reassignedCounts: Record<string, number>;
+  mergedAt: string;
 }
 
 export interface AlertRuleRecord {
@@ -660,6 +721,14 @@ export interface VideoTrackSummary {
   needsReview: boolean;
   bestFrameIndex: number;
   bestTimestampSeconds: number;
+  animalIdentityId?: string | null;
+  animalCode?: string | null;
+  reidMatchId?: string | null;
+  embeddingId?: string | null;
+  reidDecision?: string | null;
+  reidReviewStatus?: string | null;
+  reidSimilarityScore?: number | null;
+  cropImageUrl?: string | null;
 }
 
 export interface VideoDetectionEvent {
@@ -677,6 +746,12 @@ export interface VideoDetectionEvent {
   needsReview: boolean;
   bbox: AnimalBoundingBox;
   isTrackFirstSeen: boolean;
+  animalIdentityId?: string | null;
+  animalCode?: string | null;
+  reidMatchId?: string | null;
+  embeddingId?: string | null;
+  reidDecision?: string | null;
+  reidSimilarityScore?: number | null;
 }
 
 export interface VideoDetectionStatus {
@@ -898,6 +973,12 @@ export interface CctvDetectionEventRecord {
   generatedSightingId?: string | null;
   generatedAlertIds: string[];
   alertTriggered: boolean;
+  animalIdentityId?: string | null;
+  animalCode?: string | null;
+  reidMatchId?: string | null;
+  embeddingId?: string | null;
+  reidDecision?: string | null;
+  reidSimilarityScore?: number | null;
   createdAt: string;
 }
 

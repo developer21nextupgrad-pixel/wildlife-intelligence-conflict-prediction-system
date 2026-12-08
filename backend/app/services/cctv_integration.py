@@ -1,7 +1,9 @@
 """WICPS Integration for Phase 2 Real-Time Live CCTV Detections:
 - Persists deduplicated CctvDetectionEvent records + annotated JPEG snapshots in ObjectStorageBackend.
+- Resolves permanent Animal Identity through the shared WICPS Re-ID engine (MegaDescriptor + pgvector)
+  with per-track identity caching so consecutive frames/cooldowns never create duplicate profiles.
 - Creates automated Sighting records with real camera coordinates (verified_by_forest_guard=False)
-  so detections appear immediately on GIS Risk Map, Animal Sightings, and Conflict Prediction.
+  linked to the resolved AnimalIdentity so detections appear on GIS Risk Map, Sightings, and Animal Profiles.
 - Evaluates configurable AlertRules for high-risk species and repeated village activity.
 - NEVER automatically creates verified Conflict Incidents.
 """
@@ -13,13 +15,23 @@ import logging
 from typing import Any
 import uuid
 
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.database import is_postgres_backend
-from app.models import Alert, AlertRule, CctvCamera, CctvDetectionEvent, Sighting, Village
-from app.services.reid_service import canonical_species_display
+from app.models import (
+    Alert,
+    AlertRule,
+    AnimalIdentity,
+    CctvCamera,
+    CctvDetectionEvent,
+    Sighting,
+    Village,
+)
+from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
+from app.services.reid_service import canonical_species_display, resolve_animal_identity
 from app.services.spatial import haversine_km, make_point_geom
 from app.services.storage import ObjectStorageBackend
 from app.services.wildlife_intelligence import (
@@ -58,6 +70,22 @@ def _resolve_cctv_location_context(db: Session, camera: CctvCamera) -> ResolvedL
     )
 
 
+def _resolve_active_identity(
+    db: Session, identity_id: uuid.UUID | None
+) -> AnimalIdentity | None:
+    """Resolves an identity ID, following merged_into_identity_id pointers if merged."""
+    if not identity_id:
+        return None
+    visited: set[uuid.UUID] = set()
+    curr = db.get(AnimalIdentity, identity_id)
+    while curr is not None and curr.status == "merged" and curr.merged_into_identity_id:
+        if curr.id in visited:
+            break
+        visited.add(curr.id)
+        curr = db.get(AnimalIdentity, curr.merged_into_identity_id)
+    return curr if (curr is not None and curr.status != "merged") else None
+
+
 def record_cctv_detection_event(
     db: Session,
     *,
@@ -76,15 +104,34 @@ def record_cctv_detection_event(
     annotated_jpeg: bytes | None,
     detected_at: datetime | None = None,
     dedup_key: str = "",
+    animal_crop: Image.Image | None = None,
+    reid_extractor: MegaDescriptorExtractor | None = None,
+    cached_track_identity: dict[str, Any] | None = None,
 ) -> CctvDetectionEvent:
-    """Persists a deduplicated CCTV detection event, links an automated Sighting, and evaluates AlertRules."""
+    """Persists a deduplicated CCTV detection event, resolves permanent Animal Identity via the shared
+    Re-ID engine, links an automated Sighting, and evaluates AlertRules.
+    """
     now = detected_at or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     event_id = uuid.uuid4()
     species_clean = canonical_species_display(common_name or species_label) or species_label
+    date_prefix = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+    effective_dedup_key = (dedup_key or f"{camera.id}:{track_id}:{int(now.timestamp())}")[:160]
+
+    # DB-level idempotency guard: if this exact CCTV dedup_key was already recorded, return it directly
+    existing_event = db.execute(
+        select(CctvDetectionEvent).where(
+            CctvDetectionEvent.cctv_camera_id == camera.id,
+            CctvDetectionEvent.dedup_key == effective_dedup_key,
+        )
+    ).scalar_one_or_none()
+    if existing_event is not None:
+        return existing_event
 
     snapshot_key: str | None = None
     if annotated_jpeg:
-        date_prefix = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
         snapshot_key = storage.put_bytes(
             f"cctv-snapshots/{camera.camera_code}/{date_prefix}/{event_id}.jpg",
             annotated_jpeg,
@@ -115,13 +162,93 @@ def record_cctv_detection_event(
         generated_sighting_id=None,
         generated_alert_ids=[],
         alert_triggered=False,
-        dedup_key=(dedup_key or f"{camera.id}:{track_id}:{int(now.timestamp())}")[:160],
+        dedup_key=effective_dedup_key,
     )
     db.add(event)
     db.flush()
 
+    # 0. Shared Unified Animal Identity & Re-Identification (never creates parallel registry)
+    resolved_identity_id: uuid.UUID | None = None
+    resolved_animal_code: str | None = None
+
+    if category == "animal" and settings.megadescriptor_enabled:
+        cached_id_raw = (cached_track_identity or {}).get("animal_identity_id")
+        cached_identity: AnimalIdentity | None = None
+        if cached_id_raw:
+            try:
+                cached_identity = _resolve_active_identity(db, uuid.UUID(str(cached_id_raw)))
+            except ValueError:
+                cached_identity = None
+
+        if cached_identity is not None:
+            # Reuse permanent Animal ID already resolved for this active continuous CCTV track
+            resolved_identity_id = cached_identity.id
+            resolved_animal_code = cached_identity.animal_code
+            cached_identity.last_seen_at = max(
+                cached_identity.last_seen_at.replace(tzinfo=timezone.utc)
+                if cached_identity.last_seen_at.tzinfo is None
+                else cached_identity.last_seen_at,
+                now,
+            )
+            event.animal_identity_id = cached_identity.id
+            event.animal_code = cached_identity.animal_code
+            event.reid_decision = "matched_existing"
+            event.reid_similarity_score = (cached_track_identity or {}).get("reid_similarity_score")
+        elif animal_crop is not None:
+            extractor = reid_extractor
+            if extractor is None:
+                try:
+                    extractor = get_megadescriptor_extractor(settings)
+                except Exception as exc:
+                    logger.warning(
+                        "MegaDescriptor unavailable for CCTV camera=%s; skipping Re-ID: %s",
+                        camera.camera_code,
+                        exc,
+                    )
+                    extractor = None
+            if extractor is not None:
+                try:
+                    outcome = resolve_animal_identity(
+                        db,
+                        source_type="cctv",
+                        crop_image=animal_crop,
+                        species_label=common_name or species_label,
+                        scientific_name=scientific_name,
+                        needs_review=bool(needs_review),
+                        observed_at=now,
+                        storage=storage,
+                        extractor=extractor,
+                        settings=settings,
+                        crop_storage_key=(
+                            f"animal-crops/{date_prefix}/cctv_{camera.camera_code}_{event.id}.jpg"
+                        ),
+                        source_dedup_key=f"cctv:{camera.id}:{effective_dedup_key}",
+                        cctv_camera_id=camera.id,
+                        cctv_event_id=event.id,
+                        track_id=int(track_id),
+                        location_name=f"{camera.name} ({camera.location_name})"[:200],
+                        latitude=float(camera.latitude),
+                        longitude=float(camera.longitude),
+                    )
+                    resolved_identity_id = outcome.animal_identity_id
+                    resolved_animal_code = outcome.animal_code
+                    event.animal_identity_id = outcome.animal_identity_id
+                    event.animal_code = outcome.animal_code
+                    event.reid_match_id = outcome.reid_match_id
+                    event.embedding_id = outcome.embedding_id
+                    event.reid_decision = outcome.decision
+                    event.reid_similarity_score = outcome.similarity_score
+                except Exception as exc:
+                    logger.warning(
+                        "Unified Re-ID error for CCTV event=%s camera=%s: %s",
+                        event.id,
+                        camera.camera_code,
+                        exc,
+                    )
+
     api_prefix = settings.api_v1_prefix.rstrip("/")
     snapshot_url = f"{api_prefix}/cctv/events/{event.id}/snapshot" if snapshot_key else None
+    id_suffix = f" · Individual {resolved_animal_code}" if resolved_animal_code else ""
 
     # 1. Link automated Wildlife Sighting (NEVER creates a verified Conflict Incident automatically)
     sighting: Sighting | None = None
@@ -144,7 +271,7 @@ def record_cctv_detection_event(
             juveniles_present=False,
             observation_details=(
                 f"Automated Live CCTV detection from {camera.name} ({camera.camera_code}), "
-                f"Track #{track_id} (species confidence {species_confidence * 100:.1f}%, "
+                f"Track #{track_id}{id_suffix} (species confidence {species_confidence * 100:.1f}%, "
                 f"detector confidence {detector_confidence * 100:.1f}%)."
             ),
             observer_name=f"CCTV {camera.camera_code} ({camera.name})"[:160],
@@ -152,6 +279,7 @@ def record_cctv_detection_event(
             verified_by_forest_guard=False,
             photo_url=snapshot_url,
             is_demo=False,
+            animal_identity_id=resolved_identity_id,
             village_id=ctx.village.id if ctx.village else camera.village_id,
             external_ref_key=ext_ref,
         )
@@ -186,7 +314,7 @@ def record_cctv_detection_event(
             repeat_count = _count_repeat_sightings(
                 db,
                 species_clean=species_clean,
-                animal_identity_id=None,
+                animal_identity_id=resolved_identity_id,
                 village_id=ctx.village.id if ctx.village else None,
                 observed_at=now,
                 window_minutes=rule.time_window_minutes,
@@ -204,14 +332,19 @@ def record_cctv_detection_event(
                 created_alert_ids.append(str(existing.id))
                 continue
 
+            subject_label = (
+                f"{species_clean} ({resolved_animal_code})"
+                if resolved_animal_code
+                else f"{species_clean} (Track #{track_id})"
+            )
             reason_text = (
                 f"Live CCTV Rule '{rule.name}' triggered on {camera.name} ({camera.camera_code}): "
-                f"{species_clean} (Track #{track_id}) near {affected_village} at "
+                f"{subject_label} near {affected_village} at "
                 f"{species_confidence * 100:.1f}% confidence "
                 f"(repeat count={repeat_count} in {rule.time_window_minutes}m >= {rule.min_repeat_count})."
             )
             alert = Alert(
-                title=f"{rule.risk_level.upper()}: Live CCTV {species_clean} near {affected_village}"[:240],
+                title=f"{rule.risk_level.upper()}: Live CCTV {subject_label} near {affected_village}"[:240],
                 message=reason_text,
                 severity=rule.risk_level,
                 species=species_clean[:64],
@@ -230,6 +363,7 @@ def record_cctv_detection_event(
                 response_status="Pending Dispatch",
                 is_demo=False,
                 sighting_id=sighting.id if sighting else None,
+                animal_identity_id=resolved_identity_id,
                 alert_rule_id=rule.id,
                 image_url=snapshot_url,
                 risk_reason=reason_text,
@@ -252,8 +386,8 @@ def record_cctv_detection_event(
                     alert=alert,
                     camera=None,
                     device_code=camera.camera_code,
-                    animal_identity_id=None,
-                    animal_code=f"TRACK-{track_id}",
+                    animal_identity_id=resolved_identity_id,
+                    animal_code=resolved_animal_code or f"TRACK-{track_id}",
                     species=species_clean,
                     confidence=float(species_confidence),
                     risk_level=rule.risk_level,

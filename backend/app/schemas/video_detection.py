@@ -35,6 +35,14 @@ class VideoTrackSummaryItem(BaseModel):
     needs_review: bool = False
     best_frame_index: int = Field(..., ge=0)
     best_timestamp_seconds: float = Field(..., ge=0.0)
+    animal_identity_id: str | None = None
+    animal_code: str | None = None
+    reid_match_id: str | None = None
+    embedding_id: str | None = None
+    reid_decision: str | None = None
+    reid_review_status: str | None = None
+    reid_similarity_score: float | None = None
+    crop_image_url: str | None = None
 
 
 class VideoDetectionEventResponse(BaseModel):
@@ -52,6 +60,12 @@ class VideoDetectionEventResponse(BaseModel):
     needs_review: bool = False
     bbox: BoundingBoxResponse
     is_track_first_seen: bool = False
+    animal_identity_id: uuid.UUID | None = None
+    animal_code: str | None = None
+    reid_match_id: uuid.UUID | None = None
+    embedding_id: uuid.UUID | None = None
+    reid_decision: str | None = None
+    reid_similarity_score: float | None = None
 
 
 class VideoDetectionStatusResponse(BaseModel):
