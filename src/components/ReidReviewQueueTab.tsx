@@ -4,6 +4,11 @@ import { apiBridge } from '../services/apiBridge';
 import { formatReidDecisionBadge } from '../utils/animalIntelligence';
 import { getDetectionSourceMeta } from '../utils/unifiedIdentityHelpers';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
+import {
+  canDeleteReidMatchCard,
+  formatReidMatchDeleteMessage,
+  resolveNextSelectedAnimalId,
+} from '../utils/mediaDeletionHelpers';
 import { AuthImage } from './AuthImage';
 import {
   AlertTriangle,
@@ -14,7 +19,9 @@ import {
   MapPin,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   UserCheck,
+  X,
 } from 'lucide-react';
 
 interface ReidReviewQueueTabProps {
@@ -44,37 +51,41 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
   const [reason, setReason] = useState<string>('');
   const [targetIdentityId, setTargetIdentityId] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [deleteTarget, setDeleteTarget] = useState<ReidMatchRecord | null>(null);
+  const [isDeletingMatch, setIsDeletingMatch] = useState<boolean>(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [matchRes, idRes] = await Promise.all([
-        apiBridge.getReidMatches({
-          page: 1,
-          pageSize: 50,
-          decision: decisionFilter,
-          sourceType: sourceFilter,
-          needsReviewOnly,
-        }),
-        apiBridge.getAnimalIdentities({ page: 1, pageSize: 100 }),
-      ]);
-      setMatches(matchRes.items);
-      setTotal(matchRes.total);
-      setIdentities(idRes.items);
-      setSelectedMatchId((prev) => {
-        if (prev && matchRes.items.some((m) => m.id === prev)) return prev;
-        return matchRes.items[0]?.id || null;
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load Re-ID match queue.');
-    } finally {
-      setLoading(false);
-    }
-  }, [decisionFilter, sourceFilter, needsReviewOnly]);
+  const loadData = useCallback(
+    async (options?: { removedMatchId?: string | null }) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const [matchRes, idRes] = await Promise.all([
+          apiBridge.getReidMatches({
+            page: 1,
+            pageSize: 50,
+            decision: decisionFilter,
+            sourceType: sourceFilter,
+            needsReviewOnly,
+          }),
+          apiBridge.getAnimalIdentities({ page: 1, pageSize: 100 }),
+        ]);
+        setMatches(matchRes.items);
+        setTotal(matchRes.total);
+        setIdentities(idRes.items);
+        setSelectedMatchId((prev) =>
+          resolveNextSelectedAnimalId(prev, matchRes.items, options?.removedMatchId)
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load Re-ID match queue.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [decisionFilter, sourceFilter, needsReviewOnly]
+  );
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   const activeMatch = matches.find((m) => m.id === selectedMatchId) || null;
@@ -132,6 +143,38 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
     }
   };
 
+  const handleConfirmDeleteMatch = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    const label = target.matchedAnimalCode
+      ? `${target.species} (${target.matchedAnimalCode})`
+      : target.suggestedAnimalCode
+      ? `${target.species} (${target.suggestedAnimalCode})`
+      : target.species;
+    setIsDeletingMatch(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiBridge.deleteReidMatch(
+        target.id,
+        'Permanently deleted detection review record'
+      );
+      setDeleteTarget(null);
+      setNotice(formatReidMatchDeleteMessage(res, label));
+      await loadData({ removedMatchId: target.id });
+      onReviewCompleted?.();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to permanently delete detection record.'
+      );
+      setDeleteTarget(null);
+    } finally {
+      setIsDeletingMatch(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -173,7 +216,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
 
         <button
           type="button"
-          onClick={loadData}
+          onClick={() => void loadData()}
           disabled={loading}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition"
         >
@@ -222,49 +265,86 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
                 });
                 const isSelected = m.id === selectedMatchId;
                 const srcMeta = getDetectionSourceMeta(m.sourceType);
+                const canRemove = canDeleteReidMatchCard(m, canReview);
+                const recordLabel = `${m.species}${
+                  m.matchedAnimalCode || m.suggestedAnimalCode
+                    ? ` (${m.matchedAnimalCode || m.suggestedAnimalCode})`
+                    : ''
+                }`;
                 return (
-                  <button
+                  <div
                     key={m.id}
-                    type="button"
-                    onClick={() => setSelectedMatchId(m.id)}
-                    aria-label={`Review match ${m.species} ${m.matchedAnimalCode || m.suggestedAnimalCode || m.id.slice(0, 6)}`}
-                    className={`w-full text-left p-3 rounded-xl border transition flex items-center gap-3 ${
+                    data-testid={`reid-match-card-${m.id}`}
+                    className={`relative w-full rounded-xl border transition ${
                       isSelected
                         ? 'bg-emerald-950/40 border-emerald-500/70'
                         : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
                     }`}
                   >
-                    <AuthImage
-                      src={m.cropImageUrl}
-                      alt={`${m.species} crop`}
-                      className="w-14 h-14 rounded-lg object-cover border border-slate-800 shrink-0"
-                    />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-white truncate">{m.species}</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded border text-[9px] font-mono shrink-0 ${srcMeta.badgeClasses}`}
-                        >
-                          {srcMeta.shortLabel}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                        <span className="text-emerald-300 truncate">{badge.label}</span>
-                        {badge.similarityText ? (
-                          <span className="text-sky-300 shrink-0">{badge.similarityText}</span>
-                        ) : (
-                          <span className="text-slate-400 shrink-0">{m.reviewStatus}</span>
-                        )}
-                      </div>
-                      {(m.trackId != null || m.locationName) && (
-                        <div className="text-[10px] text-slate-400 font-mono truncate">
-                          {m.trackId != null ? `Track #${m.trackId}` : ''}
-                          {m.trackId != null && m.locationName ? ' • ' : ''}
-                          {m.locationName || ''}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMatchId(m.id)}
+                      aria-label={`Review match ${m.species} ${m.matchedAnimalCode || m.suggestedAnimalCode || m.id.slice(0, 6)}`}
+                      className="w-full text-left p-3 rounded-xl flex items-start gap-3 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    >
+                      <AuthImage
+                        src={m.cropImageUrl}
+                        alt={`${m.species} crop`}
+                        className="w-14 h-14 rounded-lg object-cover border border-slate-800 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white truncate">{m.species}</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[9px] font-mono shrink-0 ${srcMeta.badgeClasses}`}
+                          >
+                            {srcMeta.shortLabel}
+                          </span>
                         </div>
-                      )}
-                    </div>
-                  </button>
+                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                          <span className="text-emerald-300 truncate">{badge.label}</span>
+                          {badge.similarityText ? (
+                            <span className="text-sky-300 shrink-0">{badge.similarityText}</span>
+                          ) : (
+                            <span className="text-slate-400 shrink-0">{m.reviewStatus}</span>
+                          )}
+                        </div>
+                        <div className="min-h-[22px] flex items-center pr-9 text-[10px] text-slate-400 font-mono truncate">
+                          {m.trackId != null || m.locationName ? (
+                            <span className="truncate">
+                              {m.trackId != null ? `Track #${m.trackId}` : ''}
+                              {m.trackId != null && m.locationName ? ' • ' : ''}
+                              {m.locationName || ''}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500 truncate">
+                              ID {m.id.slice(0, 8)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setError(null);
+                        setDeleteTarget(m);
+                      }}
+                      disabled={!canRemove || isDeletingMatch || submitting}
+                      aria-label={`Delete ${recordLabel}`}
+                      title={
+                        canRemove
+                          ? `Permanently delete ${recordLabel}`
+                          : 'Only the uploader, a reviewer, or an administrator can delete this record'
+                      }
+                      data-testid={`delete-reid-match-${m.id}`}
+                      className="absolute bottom-2 right-2 p-1.5 rounded-lg text-red-400/80 hover:text-red-200 bg-red-950/25 hover:bg-red-950/80 border border-red-900/40 hover:border-red-700/80 disabled:opacity-30 disabled:pointer-events-none transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -504,6 +584,100 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
           )}
         </div>
       </div>
+      {/* Permanent Delete Match / Detection Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-reid-match-modal-title"
+          data-testid="delete-reid-match-modal"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-red-950 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="delete-reid-match-modal-title" className="text-sm font-black text-white">
+                    Permanently Delete Detection Record?
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Target:{' '}
+                    <strong className="text-slate-100">{deleteTarget.species}</strong>
+                    {deleteTarget.matchedAnimalCode || deleteTarget.suggestedAnimalCode ? (
+                      <span className="ml-1 font-mono text-sky-300">
+                        ({deleteTarget.matchedAnimalCode || deleteTarget.suggestedAnimalCode})
+                      </span>
+                    ) : null}{' '}
+                    •{' '}
+                    <span className="font-mono text-slate-300">
+                      {getDetectionSourceMeta(deleteTarget.sourceType).label}
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingMatch}
+                onClick={() => setDeleteTarget(null)}
+                aria-label="Close delete record dialog"
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-xs text-slate-300 leading-relaxed space-y-1.5">
+              {deleteTarget.sourceType === 'video' ? (
+                <p>
+                  Permanently removes this video-derived review match, its unused embedding, and
+                  exclusively owned crop file from the database and storage. The original uploaded
+                  video and other video tracks remain intact.
+                </p>
+              ) : deleteTarget.sourceType === 'cctv' ? (
+                <p>
+                  Permanently removes this CCTV Re-ID review match and its unused crop file while
+                  preserving the live CCTV event and camera snapshot.
+                </p>
+              ) : (
+                <p>
+                  Permanently removes this uploaded image detection, its Re-ID match, unused
+                  embedding, exclusively owned uploaded image, and reference crop from the database
+                  and storage.
+                </p>
+              )}
+              <p className="text-emerald-300/90">
+                Shared media, confirmed animal identities, linked GIS sightings, alerts, and
+                compliance review logs remain protected. Empty unreferenced provisional profiles are
+                cleaned up automatically.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingMatch}
+                onClick={() => setDeleteTarget(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingMatch}
+                onClick={handleConfirmDeleteMatch}
+                data-testid="confirm-delete-reid-match-btn"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-bold text-white transition"
+              >
+                {isDeletingMatch && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Delete Permanently</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

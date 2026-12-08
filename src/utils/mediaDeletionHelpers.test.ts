@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  canDeleteReidMatchCard,
   formatAnimalHistoryClearMessage,
   formatAnimalHistoryDeleteMessage,
   formatImageDeleteSuccessMessage,
+  formatReidMatchDeleteMessage,
   formatVideoDeleteSuccessMessage,
   getVideoJobDeleteDisabledReason,
   isVideoJobDeletable,
@@ -167,3 +169,85 @@ test('formatters accurately describe permanent deletion, preserved shared media,
   assert.match(removedClearMsg, /Cleared 2 detection history records from TIG-003/);
   assert.match(removedClearMsg, /removed the empty provisional profile/i);
 });
+
+test('canDeleteReidMatchCard honors server permission and reviewer/admin override', () => {
+  assert.equal(canDeleteReidMatchCard({ canDelete: true }, false), true);
+  assert.equal(canDeleteReidMatchCard({ canDelete: false }, false), false);
+  assert.equal(canDeleteReidMatchCard({ canDelete: false }, true), true);
+  assert.equal(canDeleteReidMatchCard({}, false), false);
+  assert.equal(canDeleteReidMatchCard({}, true), true);
+});
+
+test('formatReidMatchDeleteMessage covers image deletion, video preservation, idempotency, and retry notices', () => {
+  const imageDelMsg = formatReidMatchDeleteMessage({
+    status: 'deleted',
+    id: 'm1',
+    sourceType: 'image',
+    species: 'Asian Elephant',
+    deletedSourceDetection: true,
+    recordsDeleted: 1,
+    reidRecordsDeleted: 2,
+    affectedIdentityIds: ['id-1'],
+    removedIdentityIds: ['id-1'],
+    preservedIdentity: false,
+    identityRemoved: true,
+    storageObjectsCleaned: 2,
+    storageObjectsPreserved: 0,
+    storageCleanupFailed: 0,
+    storagePreservedReason: null,
+    deletedAt: '2026-12-08T00:00:00Z',
+    deletedBy: 'admin@wicps.local',
+  });
+  assert.match(imageDelMsg, /Permanently deleted image detection "Asian Elephant"/);
+  assert.match(imageDelMsg, /Removed 1 empty provisional profile/);
+  assert.match(imageDelMsg, /Cleaned 2 unused media files/);
+
+  const videoDelMsg = formatReidMatchDeleteMessage({
+    status: 'deleted',
+    id: 'm2',
+    sourceType: 'video',
+    species: 'Indian Leopard',
+    deletedSourceDetection: false,
+    recordsDeleted: 0,
+    reidRecordsDeleted: 2,
+    affectedIdentityIds: ['id-2'],
+    removedIdentityIds: [],
+    preservedIdentity: true,
+    identityRemoved: false,
+    storageObjectsCleaned: 1,
+    storageObjectsPreserved: 1,
+    storageCleanupFailed: 1,
+    storagePreservedReason: 'Shared media preserved.',
+    deletedAt: '2026-12-08T00:00:00Z',
+    deletedBy: 'reviewer@wicps.local',
+  });
+  assert.match(videoDelMsg, /Permanently deleted video detection record "Indian Leopard"/);
+  assert.match(videoDelMsg, /Cleaned 1 unused media file/);
+  assert.match(videoDelMsg, /Shared or linked wildlife evidence was preserved/);
+  assert.match(videoDelMsg, /1 storage cleanup\(s\) queued for retry/);
+
+  const idempotentMsg = formatReidMatchDeleteMessage(
+    {
+      status: 'already_deleted',
+      id: 'm3',
+      sourceType: 'image',
+      species: '',
+      deletedSourceDetection: false,
+      recordsDeleted: 0,
+      reidRecordsDeleted: 0,
+      affectedIdentityIds: [],
+      removedIdentityIds: [],
+      preservedIdentity: true,
+      identityRemoved: false,
+      storageObjectsCleaned: 0,
+      storageObjectsPreserved: 0,
+      storageCleanupFailed: 0,
+      storagePreservedReason: null,
+      deletedAt: '2026-12-08T00:00:00Z',
+      deletedBy: 'admin@wicps.local',
+    },
+    'Equidae Family'
+  );
+  assert.match(idempotentMsg, /Record "Equidae Family" was already deleted/);
+});
+

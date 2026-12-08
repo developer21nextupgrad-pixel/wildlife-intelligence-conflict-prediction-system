@@ -44,6 +44,7 @@ from app.schemas.animal_intelligence import (
     AnimalMergeResponse,
     ForestOfficerResponse,
     IdentityReviewLogResponse,
+    ReidMatchDeleteResponse,
     ReidMatchResponse,
     ReidReviewRequest,
     UnifiedDetectionHistoryItem,
@@ -57,6 +58,7 @@ from app.services.media_cleanup import (
     MediaCleanupNotFoundError,
     MediaCleanupPermissionError,
     delete_animal_history_items,
+    delete_reid_match_permanently,
 )
 from app.services.reid_service import apply_manual_review, merge_animal_identities
 from app.services.storage import ObjectStorageBackend, get_storage_backend
@@ -191,6 +193,7 @@ def _match_to_response(
     *,
     api_prefix: str,
     code_by_id: dict[uuid.UUID, str],
+    can_delete: bool = False,
 ) -> ReidMatchResponse:
     src = _normalize_source_type(getattr(m, "source_type", "image"))
     return ReidMatchResponse(
@@ -226,6 +229,7 @@ def _match_to_response(
         ),
         model_version=m.model_version,
         thresholds_snapshot=m.thresholds_snapshot or {},
+        can_delete=can_delete,
         created_at=m.created_at,
         updated_at=m.updated_at,
     )
@@ -494,6 +498,7 @@ def _has_valid_registry_presence_clause():
     dependencies=[Depends(require_roles("operator"))],
 )
 def list_animal_identities(
+    response: Response,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
     species: str | None = Query(default=None),
@@ -508,6 +513,7 @@ def list_animal_identities(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PaginatedResponse[AnimalIdentitySummaryResponse]:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     stmt = select(AnimalIdentity)
     if status_filter and status_filter != "All":
         stmt = stmt.where(AnimalIdentity.status == status_filter)
@@ -900,12 +906,58 @@ def get_animal_identity_images(
     )
 
 
+def _resolve_match_delete_permissions(
+    db: Session,
+    matches: list[ReidMatch],
+    principal: AuthenticatedPrincipal,
+) -> dict[uuid.UUID, bool]:
+    """Batch-resolves can_delete for Re-ID match list responses without N+1 queries."""
+    if not matches:
+        return {}
+    effective = principal.effective_roles
+    if "admin" in effective or "reviewer" in effective:
+        return {m.id: True for m in matches}
+    if principal.user_id is None:
+        return {m.id: False for m in matches}
+
+    det_ids = {m.detection_id for m in matches if m.detection_id is not None}
+    job_ids = {m.video_job_id for m in matches if m.video_job_id is not None}
+
+    det_owners: dict[uuid.UUID, uuid.UUID | None] = {}
+    if det_ids:
+        for row_id, owner_id in db.execute(
+            select(AnimalDetection.id, AnimalDetection.uploaded_by_user_id).where(
+                AnimalDetection.id.in_(list(det_ids))
+            )
+        ).all():
+            det_owners[row_id] = owner_id
+
+    job_owners: dict[uuid.UUID, uuid.UUID | None] = {}
+    if job_ids:
+        for row_id, owner_id in db.execute(
+            select(VideoDetectionJob.id, VideoDetectionJob.uploaded_by_user_id).where(
+                VideoDetectionJob.id.in_(list(job_ids))
+            )
+        ).all():
+            job_owners[row_id] = owner_id
+
+    perms: dict[uuid.UUID, bool] = {}
+    for m in matches:
+        allowed = False
+        if m.detection_id is not None and det_owners.get(m.detection_id) == principal.user_id:
+            allowed = True
+        elif m.video_job_id is not None and job_owners.get(m.video_job_id) == principal.user_id:
+            allowed = True
+        perms[m.id] = allowed
+    return perms
+
+
 @router.get(
     "/matches",
     response_model=PaginatedResponse[ReidMatchResponse],
-    dependencies=[Depends(require_roles("operator"))],
 )
 def list_reid_matches(
+    response: Response,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
     decision: str | None = Query(default=None),
@@ -914,9 +966,11 @@ def list_reid_matches(
     species: str | None = Query(default=None),
     animal_identity_id: uuid.UUID | None = Query(default=None),
     needs_review_only: bool = Query(default=False),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PaginatedResponse[ReidMatchResponse]:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     stmt = select(ReidMatch)
     if decision and decision != "All":
         stmt = stmt.where(ReidMatch.decision == decision)
@@ -946,15 +1000,85 @@ def list_reid_matches(
     )
     api_prefix = settings.api_v1_prefix.rstrip("/")
     code_by_id = _resolve_animal_codes_for_matches(db, items)
+    delete_perms = _resolve_match_delete_permissions(db, items, principal)
     return PaginatedResponse[ReidMatchResponse](
         items=[
-            _match_to_response(m, api_prefix=api_prefix, code_by_id=code_by_id)
+            _match_to_response(
+                m,
+                api_prefix=api_prefix,
+                code_by_id=code_by_id,
+                can_delete=delete_perms.get(m.id, False),
+            )
             for m in items
         ],
         total=total,
         page=current_page,
         page_size=current_size,
         total_pages=total_pages,
+    )
+
+
+@router.delete(
+    "/matches/{match_id}",
+    response_model=ReidMatchDeleteResponse,
+)
+def delete_reid_match_record(
+    match_id: uuid.UUID,
+    response: Response,
+    reason: str | None = Query(default=None, max_length=255),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: ObjectStorageBackend = Depends(get_storage_backend),
+) -> ReidMatchDeleteResponse:
+    """Permanently deletes an individual detection/review record and its exclusively owned media.
+
+    - For uploaded image detections without sibling detections, deletes the AnimalDetection row and
+      exclusively owned original image + crop.
+    - For video-derived detections, removes only the detection match/embedding and its exclusive crop
+      while preserving the original video job and other tracks.
+    - Removes empty unreferenced provisional AnimalIdentity rows while preserving confirmed/referenced ones.
+    - Idempotent: returns status='already_deleted' if already removed.
+    """
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    try:
+        res = delete_reid_match_permanently(
+            db,
+            match_id=match_id,
+            principal=principal,
+            storage=storage,
+            settings=settings,
+            reason=reason,
+        )
+    except MediaCleanupPermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ActiveVideoJobConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Failed to permanently delete Re-ID match id=%s", match_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete detection record. Database changes were rolled back.",
+        )
+
+    return ReidMatchDeleteResponse(
+        status="already_deleted" if res.status == "already_deleted" else "deleted",
+        id=res.id,
+        source_type=res.source_type,
+        species=res.species,
+        deleted_source_detection=res.deleted_source_detection,
+        records_deleted=res.records_deleted,
+        reid_records_deleted=res.reid_records_deleted,
+        affected_identity_ids=res.affected_identity_ids,
+        removed_identity_ids=res.removed_identity_ids,
+        preserved_identity=res.preserved_identity,
+        identity_removed=res.identity_removed,
+        storage_objects_cleaned=res.storage_objects_cleaned,
+        storage_objects_preserved=res.storage_objects_preserved,
+        storage_cleanup_failed=res.storage_cleanup_failed,
+        storage_preserved_reason=res.storage_preserved_reason,
+        deleted_at=res.deleted_at,
+        deleted_by=res.deleted_by,
     )
 
 
@@ -993,7 +1117,7 @@ def review_reid_match(
     db.refresh(updated)
     api_prefix = settings.api_v1_prefix.rstrip("/")
     code_by_id = _resolve_animal_codes_for_matches(db, [updated])
-    return _match_to_response(updated, api_prefix=api_prefix, code_by_id=code_by_id)
+    return _match_to_response(updated, api_prefix=api_prefix, code_by_id=code_by_id, can_delete=True)
 
 
 @router.get("/crops/{embedding_id}/image", dependencies=[Depends(require_roles("operator"))])
@@ -1019,7 +1143,7 @@ def get_animal_crop_image(
     return Response(
         content=data,
         media_type="image/jpeg",
-        headers={"Cache-Control": "private, max-age=300"},
+        headers={"Cache-Control": "private, no-cache"},
     )
 
 

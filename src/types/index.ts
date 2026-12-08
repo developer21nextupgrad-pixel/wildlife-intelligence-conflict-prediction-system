@@ -583,6 +583,7 @@ export interface ReidMatchRecord {
   sourceImageUrl?: string | null;
   modelVersion: string;
   thresholdsSnapshot: Record<string, unknown>;
+  canDelete?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -635,6 +636,26 @@ export interface AnimalHistoryClearResult {
   storageObjectsCleaned: number;
   storageObjectsPreserved: number;
   storageCleanupFailed: number;
+  deletedAt: string;
+  deletedBy: string;
+}
+
+export interface ReidMatchDeleteResult {
+  status: 'deleted' | 'already_deleted';
+  id: string;
+  sourceType: DetectionSourceType | string;
+  species: string;
+  deletedSourceDetection: boolean;
+  recordsDeleted: number;
+  reidRecordsDeleted: number;
+  affectedIdentityIds: string[];
+  removedIdentityIds: string[];
+  preservedIdentity: boolean;
+  identityRemoved: boolean;
+  storageObjectsCleaned: number;
+  storageObjectsPreserved: number;
+  storageCleanupFailed: number;
+  storagePreservedReason: string | null;
   deletedAt: string;
   deletedBy: string;
 }

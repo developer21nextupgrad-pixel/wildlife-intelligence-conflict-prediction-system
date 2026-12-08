@@ -89,8 +89,10 @@ def _make_image_detection(
     image_key: str,
     uploader_id: uuid.UUID | None = None,
     filename: str = "tiger_frame.jpg",
+    detections: list[dict] | None = None,
 ) -> AnimalDetection:
     storage.save_bytes(image_key, b"\xff\xd8\xff\xe0fake-jpeg-bytes", content_type="image/jpeg")
+    det_list = detections if detections is not None else []
     rec = AnimalDetection(
         source_filename=filename,
         content_type="image/jpeg",
@@ -98,16 +100,15 @@ def _make_image_detection(
         width=640,
         height=480,
         image_object_key=image_key,
-        storage_backend="local",
         processing_status="completed",
-        detection_count=1,
-        animal_count=1,
+        detection_count=max(1, len(det_list)),
+        animal_count=max(1, len(det_list)),
         primary_species="Bengal Tiger",
         primary_confidence=0.92,
         detector_model="megadetector",
         classifier_model="speciesnet",
         inference_duration_ms=42,
-        detections_json=[],
+        detections=det_list,
         uploaded_by_user_id=uploader_id,
     )
     db_session.add(rec)
@@ -908,4 +909,385 @@ def test_partial_deletion_keeps_card_with_updated_counts_and_preserves_reference
     assert "TIG-704" not in codes
     partial_card = next(item for item in reg_body["items"] if item["animal_code"] == "TIG-701")
     assert partial_card["reference_image_count"] == 1
+
+
+def test_reid_match_delete_image_removes_source_crop_provisional_identity_is_idempotent_and_no_store(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    owner_id = uuid.uuid4()
+    owner_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=owner_id)}"
+    }
+
+    img_key = "detections/review_ele_01.jpg"
+    crop_key = "reid_crops/review_ele_01_crop.jpg"
+    identity = _make_identity(
+        db_session,
+        animal_code="ELE-801",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key=crop_key,
+    )
+    det = _make_image_detection(
+        db_session,
+        storage,
+        image_key=img_key,
+        uploader_id=owner_id,
+        filename="elephant_cam.jpg",
+    )
+    emb, match, review_log = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=identity,
+        crop_key=crop_key,
+        source_type="image",
+        detection_id=det.id,
+        with_review_log=True,
+    )
+    db_session.commit()
+
+    # List endpoint returns can_delete=True for uploader and sets Cache-Control: no-store
+    list_before = client.get("/api/v1/animal-intelligence/matches", headers=owner_headers)
+    assert list_before.status_code == 200
+    assert "no-store" in list_before.headers.get("cache-control", "").lower()
+    listed_item = next(item for item in list_before.json()["items"] if item["id"] == str(match.id))
+    assert listed_item["can_delete"] is True
+
+    # Delete the review card permanently
+    del_resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match.id}", headers=owner_headers
+    )
+    assert del_resp.status_code == 200, del_resp.text
+    assert "no-store" in del_resp.headers.get("cache-control", "").lower()
+    body = del_resp.json()
+    assert body["status"] == "deleted"
+    assert body["deleted_source_detection"] is True
+    assert body["records_deleted"] == 1
+    assert body["reid_records_deleted"] == 2
+    assert body["identity_removed"] is True
+    assert str(identity.id) in body["removed_identity_ids"]
+    assert body["storage_objects_cleaned"] == 2
+    assert body["storage_cleanup_failed"] == 0
+
+    db_session.expire_all()
+    assert db_session.get(ReidMatch, match.id) is None
+    assert db_session.get(AnimalEmbedding, emb.id) is None
+    assert db_session.get(AnimalDetection, det.id) is None
+    assert db_session.get(AnimalIdentity, identity.id) is None
+    # Compliance review log must survive with detached match_id
+    preserved_log = db_session.get(IdentityReviewLog, review_log.id)
+    assert preserved_log is not None
+    assert preserved_log.match_id is None
+    # Exclusive original image + crop deleted from storage
+    assert storage.exists(img_key) is False
+    assert storage.exists(crop_key) is False
+
+    # Repeat delete is idempotent and returns already_deleted
+    repeat_resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match.id}", headers=owner_headers
+    )
+    assert repeat_resp.status_code == 200, repeat_resp.text
+    assert repeat_resp.json()["status"] == "already_deleted"
+
+    # Re-query confirms record does not reappear
+    list_after = client.get("/api/v1/animal-intelligence/matches", headers=owner_headers)
+    assert list_after.status_code == 200
+    assert all(item["id"] != str(match.id) for item in list_after.json()["items"])
+
+
+def test_reid_match_delete_multi_animal_image_preserves_parent_photo_sibling_and_shared_media(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    parent_img = "detections/multi_animal_frame.jpg"
+    crop_a = "reid_crops/multi_a_crop.jpg"
+    shared_crop = "reid_crops/multi_shared_crop.jpg"
+
+    confirmed_animal = _make_identity(
+        db_session,
+        animal_code="LEO-810",
+        species="Indian Leopard",
+        verification_status="confirmed",
+        primary_crop_key=crop_a,
+    )
+    sibling_animal = _make_identity(
+        db_session,
+        animal_code="LEO-811",
+        species="Indian Leopard",
+        verification_status="provisional",
+        primary_crop_key=shared_crop,
+    )
+    det = _make_image_detection(
+        db_session,
+        storage,
+        image_key=parent_img,
+        detections=[
+            {"animal_identity_id": str(confirmed_animal.id), "reid_match_id": "placeholder"},
+            {"animal_identity_id": str(sibling_animal.id), "reid_match_id": "sibling"},
+        ],
+    )
+    emb_a, match_a, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=confirmed_animal,
+        crop_key=crop_a,
+        source_type="image",
+        detection_id=det.id,
+    )
+    emb_b, match_b, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=sibling_animal,
+        crop_key=shared_crop,
+        source_type="image",
+        detection_id=det.id,
+    )
+    emb_b.detection_item_index = 1
+    match_b.detection_item_index = 1
+    det.detections = [
+        {"reid_match_id": str(match_a.id), "embedding_id": str(emb_a.id), "animal_identity_id": str(confirmed_animal.id)},
+        {"reid_match_id": str(match_b.id), "embedding_id": str(emb_b.id), "animal_identity_id": str(sibling_animal.id)},
+    ]
+    db_session.commit()
+
+    resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match_a.id}", headers=admin_headers
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "deleted"
+    assert body["deleted_source_detection"] is False
+    # Confirmed animal MUST NOT be removed even with 0 remaining matches
+    assert body["identity_removed"] is False
+    assert body["preserved_identity"] is True
+    assert body["storage_objects_cleaned"] == 1
+
+    db_session.expire_all()
+    assert db_session.get(ReidMatch, match_a.id) is None
+    assert db_session.get(AnimalEmbedding, emb_a.id) is None
+    assert storage.exists(crop_a) is False
+    # Parent image detection, parent photo file, sibling match, and confirmed identity MUST survive
+    surviving_det = db_session.get(AnimalDetection, det.id)
+    assert surviving_det is not None
+    assert storage.exists(parent_img) is True
+    assert db_session.get(ReidMatch, match_b.id) is not None
+    assert storage.exists(shared_crop) is True
+    assert db_session.get(AnimalIdentity, confirmed_animal.id) is not None
+    assert surviving_det.detections[0]["reid_match_id"] is None
+    assert surviving_det.detections[1]["reid_match_id"] == str(match_b.id)
+
+
+def test_reid_match_delete_video_preserves_video_files_other_tracks_and_blocks_active_job(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    # 1. Active processing video job blocks deleting its Re-ID match with 409 Conflict
+    active_job = _make_video_job(
+        db_session,
+        storage,
+        status="processing",
+        source_key="videos/raw/running_match.mp4",
+        processed_key=None,
+        thumb_key=None,
+    )
+    active_id = _make_identity(
+        db_session, animal_code="TIG-820", verification_status="provisional"
+    )
+    _, active_match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=active_id,
+        crop_key="reid_crops/active_vid_crop.jpg",
+        source_type="video",
+        video_job_id=active_job.id,
+    )
+    db_session.commit()
+
+    conflict_resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{active_match.id}", headers=admin_headers
+    )
+    assert conflict_resp.status_code == 409
+    assert db_session.get(ReidMatch, active_match.id) is not None
+    assert storage.exists("reid_crops/active_vid_crop.jpg") is True
+
+    # 2. Completed video job: deleting 1 match removes only that match/embedding/crop and preserves video & sibling track
+    done_job = _make_video_job(
+        db_session,
+        storage,
+        status="completed",
+        source_key="videos/raw/completed_match.mp4",
+        processed_key="videos/processed/completed_match_out.mp4",
+        thumb_key="videos/thumbs/completed_match.jpg",
+    )
+    track1_identity = _make_identity(
+        db_session,
+        animal_code="TIG-821",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/vid_track1.jpg",
+    )
+    track2_identity = _make_identity(
+        db_session,
+        animal_code="TIG-822",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/vid_track2.jpg",
+    )
+    ev1 = VideoDetectionEvent(
+        job_id=done_job.id,
+        track_id=1,
+        frame_index=5,
+        timestamp_seconds=1.2,
+        category="animal",
+        species_label="Bengal Tiger",
+        detector_confidence=0.91,
+        species_confidence=0.93,
+        bbox_json={"xmin": 0.1, "ymin": 0.1, "width": 0.2, "height": 0.2},
+        animal_identity_id=track1_identity.id,
+        animal_code=track1_identity.animal_code,
+    )
+    ev2 = VideoDetectionEvent(
+        job_id=done_job.id,
+        track_id=2,
+        frame_index=15,
+        timestamp_seconds=3.4,
+        category="animal",
+        species_label="Bengal Tiger",
+        detector_confidence=0.88,
+        species_confidence=0.90,
+        bbox_json={"xmin": 0.4, "ymin": 0.2, "width": 0.2, "height": 0.2},
+        animal_identity_id=track2_identity.id,
+        animal_code=track2_identity.animal_code,
+    )
+    db_session.add_all([ev1, ev2])
+    db_session.flush()
+
+    emb1, match1, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=track1_identity,
+        crop_key="reid_crops/vid_track1.jpg",
+        source_type="video",
+        video_job_id=done_job.id,
+        video_event_id=ev1.id,
+    )
+    emb2, match2, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=track2_identity,
+        crop_key="reid_crops/vid_track2.jpg",
+        source_type="video",
+        video_job_id=done_job.id,
+        video_event_id=ev2.id,
+    )
+    ev1.embedding_id = emb1.id
+    ev1.reid_match_id = match1.id
+    ev2.embedding_id = emb2.id
+    ev2.reid_match_id = match2.id
+    db_session.commit()
+
+    del_resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match1.id}", headers=admin_headers
+    )
+    assert del_resp.status_code == 200, del_resp.text
+    body = del_resp.json()
+    assert body["status"] == "deleted"
+    assert body["deleted_source_detection"] is False
+    assert body["storage_objects_cleaned"] == 1
+
+    db_session.expire_all()
+    assert db_session.get(ReidMatch, match1.id) is None
+    assert db_session.get(AnimalEmbedding, emb1.id) is None
+    assert storage.exists("reid_crops/vid_track1.jpg") is False
+    # Parent video job + original/processed/thumbnail video files + track 2 MUST survive untouched
+    assert db_session.get(VideoDetectionJob, done_job.id) is not None
+    assert storage.exists("videos/raw/completed_match.mp4") is True
+    assert storage.exists("videos/processed/completed_match_out.mp4") is True
+    assert storage.exists("videos/thumbs/completed_match.jpg") is True
+    assert db_session.get(ReidMatch, match2.id) is not None
+    assert storage.exists("reid_crops/vid_track2.jpg") is True
+    refreshed_ev1 = db_session.get(VideoDetectionEvent, ev1.id)
+    assert refreshed_ev1 is not None
+    assert refreshed_ev1.reid_match_id is None
+    assert refreshed_ev1.embedding_id is None
+    assert refreshed_ev1.animal_identity_id is None
+
+
+def test_reid_match_delete_rbac_and_storage_failure_retry(
+    db_session: Session, tmp_path: Path, monkeypatch
+):
+    storage_dir = tmp_path / "match_retry_storage"
+    storage = LocalFilesystemStorageBackend(str(storage_dir))
+    client, _, settings = _build_client(db_session, tmp_path, storage_override=storage)
+
+    owner_id = uuid.uuid4()
+    other_operator_id = uuid.uuid4()
+    other_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=other_operator_id)}"
+    }
+    reviewer_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='reviewer')}"
+    }
+
+    identity = _make_identity(
+        db_session, animal_code="EQ-830", species="Equidae Family", verification_status="provisional"
+    )
+    img_key = "detections/rbac_eq.jpg"
+    crop_key = "reid_crops/rbac_eq_crop.jpg"
+    det = _make_image_detection(db_session, storage, image_key=img_key, uploader_id=owner_id)
+    _, match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=identity,
+        crop_key=crop_key,
+        source_type="image",
+        detection_id=det.id,
+    )
+    db_session.commit()
+
+    # Unauthorized operator sees can_delete=False and gets 403 Forbidden
+    other_list = client.get("/api/v1/animal-intelligence/matches", headers=other_headers)
+    assert other_list.status_code == 200
+    other_item = next(item for item in other_list.json()["items"] if item["id"] == str(match.id))
+    assert other_item["can_delete"] is False
+
+    denied = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match.id}", headers=other_headers
+    )
+    assert denied.status_code == 403
+    assert db_session.get(ReidMatch, match.id) is not None
+    assert storage.exists(img_key) is True
+
+    # Reviewer deletes while storage transiently fails -> DB commits and storage failure is queued for retry
+    original_delete = storage.delete
+
+    def _boom_delete(key: str):
+        raise OSError("Simulated storage deletion failure")
+
+    monkeypatch.setattr(storage, "delete", _boom_delete)
+    ok_resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match.id}", headers=reviewer_headers
+    )
+    monkeypatch.setattr(storage, "delete", original_delete)
+
+    assert ok_resp.status_code == 200, ok_resp.text
+    body = ok_resp.json()
+    assert body["status"] == "deleted"
+    assert body["storage_cleanup_failed"] == 2
+    assert db_session.get(ReidMatch, match.id) is None
+
+    store = StorageCleanupFailureStore(settings.local_storage_dir)
+    pending_keys = {entry["object_key"] for entry in store.list_pending()}
+    assert img_key in pending_keys
+    assert crop_key in pending_keys
+
+    retry_res = store.retry_pending(storage)
+    assert retry_res["resolved"] >= 2
+    assert retry_res["remaining"] == 0
+    assert storage.exists(img_key) is False
+    assert storage.exists(crop_key) is False
+
 

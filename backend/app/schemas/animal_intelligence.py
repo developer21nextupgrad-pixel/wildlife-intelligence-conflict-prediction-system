@@ -124,6 +124,7 @@ class ReidMatchResponse(BaseModel):
     source_image_url: str | None = None
     model_version: str
     thresholds_snapshot: dict[str, Any] = Field(default_factory=dict)
+    can_delete: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -322,5 +323,25 @@ class AnimalHistoryClearResponse(BaseModel):
     storage_objects_cleaned: int = 0
     storage_objects_preserved: int = 0
     storage_cleanup_failed: int = 0
+    deleted_at: datetime
+    deleted_by: str
+
+
+class ReidMatchDeleteResponse(BaseModel):
+    status: Literal["deleted", "already_deleted"] = "deleted"
+    id: uuid.UUID
+    source_type: str = "image"
+    species: str = ""
+    deleted_source_detection: bool = False
+    records_deleted: int = 0
+    reid_records_deleted: int = 0
+    affected_identity_ids: list[uuid.UUID] = Field(default_factory=list)
+    removed_identity_ids: list[uuid.UUID] = Field(default_factory=list)
+    preserved_identity: bool = True
+    identity_removed: bool = False
+    storage_objects_cleaned: int = 0
+    storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
+    storage_preserved_reason: str | None = None
     deleted_at: datetime
     deleted_by: str

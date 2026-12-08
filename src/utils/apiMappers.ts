@@ -1396,6 +1396,7 @@ export interface ApiReidMatchDto {
   source_image_url?: string | null;
   model_version: string;
   thresholds_snapshot?: Record<string, unknown>;
+  can_delete?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1628,6 +1629,7 @@ export function mapReidMatchFromApi(
     sourceImageUrl: resolveBackendAssetUrl(dto.source_image_url, apiBaseUrl),
     modelVersion: dto.model_version,
     thresholdsSnapshot: dto.thresholds_snapshot || {},
+    canDelete: Boolean(dto.can_delete),
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };

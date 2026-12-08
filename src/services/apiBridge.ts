@@ -15,6 +15,7 @@ import {
   Incident,
   IotEventRecord,
   PatrolOperation,
+  ReidMatchDeleteResult,
   ReidMatchRecord,
   RiskZone,
   RtspTestPullInput,
@@ -476,6 +477,26 @@ interface ApiAnimalHistoryClearDto {
   storage_objects_cleaned: number;
   storage_objects_preserved: number;
   storage_cleanup_failed: number;
+  deleted_at: string;
+  deleted_by: string;
+}
+
+interface ApiReidMatchDeleteDto {
+  status: 'deleted' | 'already_deleted';
+  id: string;
+  source_type?: string;
+  species?: string;
+  deleted_source_detection?: boolean;
+  records_deleted?: number;
+  reid_records_deleted?: number;
+  affected_identity_ids?: string[];
+  removed_identity_ids?: string[];
+  preserved_identity?: boolean;
+  identity_removed?: boolean;
+  storage_objects_cleaned?: number;
+  storage_objects_preserved?: number;
+  storage_cleanup_failed?: number;
+  storage_preserved_reason?: string | null;
   deleted_at: string;
   deleted_by: string;
 }
@@ -1621,7 +1642,8 @@ export const apiBridge = {
     const baseUrl = getConfiguredApiBaseUrl();
     const qs = buildAnimalRegistryQueryParams(params);
     const res = await apiRequest<PaginatedApiResponse<ApiAnimalIdentitySummaryDto>>(
-      `/animal-intelligence/animals?${qs.toString()}`
+      `/animal-intelligence/animals?${qs.toString()}`,
+      { cache: 'no-store' }
     );
     return {
       items: res.items.map((dto) => mapAnimalIdentitySummaryFromApi(dto, baseUrl)),
@@ -1755,11 +1777,50 @@ export const apiBridge = {
     if (params.species && params.species !== 'All') qs.set('species', params.species);
     if (params.needsReviewOnly) qs.set('needs_review_only', 'true');
     const res = await apiRequest<PaginatedApiResponse<ApiReidMatchDto>>(
-      `/animal-intelligence/matches?${qs.toString()}`
+      `/animal-intelligence/matches?${qs.toString()}`,
+      { cache: 'no-store' }
     );
     return {
       items: res.items.map((dto) => mapReidMatchFromApi(dto, baseUrl)),
       total: res.total,
+    };
+  },
+
+  async deleteReidMatch(
+    matchId: string,
+    reason?: string
+  ): Promise<ReidMatchDeleteResult> {
+    const qs = new URLSearchParams();
+    if (reason && reason.trim()) {
+      qs.set('reason', reason.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const dto = await apiRequest<ApiReidMatchDeleteDto>(
+      `/animal-intelligence/matches/${matchId}${suffix}`,
+      { method: 'DELETE', cache: 'no-store' }
+    );
+    return {
+      status: dto.status === 'already_deleted' ? 'already_deleted' : 'deleted',
+      id: dto.id,
+      sourceType: dto.source_type || 'image',
+      species: dto.species || '',
+      deletedSourceDetection: Boolean(dto.deleted_source_detection),
+      recordsDeleted: Number(dto.records_deleted ?? 0),
+      reidRecordsDeleted: Number(dto.reid_records_deleted ?? 0),
+      affectedIdentityIds: Array.isArray(dto.affected_identity_ids)
+        ? dto.affected_identity_ids
+        : [],
+      removedIdentityIds: Array.isArray(dto.removed_identity_ids)
+        ? dto.removed_identity_ids
+        : [],
+      preservedIdentity: Boolean(dto.preserved_identity ?? !dto.identity_removed),
+      identityRemoved: Boolean(dto.identity_removed),
+      storageObjectsCleaned: Number(dto.storage_objects_cleaned ?? 0),
+      storageObjectsPreserved: Number(dto.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(dto.storage_cleanup_failed ?? 0),
+      storagePreservedReason: dto.storage_preserved_reason ?? null,
+      deletedAt: dto.deleted_at,
+      deletedBy: dto.deleted_by,
     };
   },
 

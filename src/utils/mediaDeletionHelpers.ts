@@ -1,6 +1,8 @@
 import {
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
+  ReidMatchDeleteResult,
+  ReidMatchRecord,
   VideoDetectionJob,
   VideoDetectionJobStatus,
 } from '../types';
@@ -171,6 +173,46 @@ export function formatAnimalHistoryClearMessage(res: AnimalHistoryClearResult): 
     parts.push(
       `Skipped ${res.skippedUnauthorizedCount} record(s) requiring elevated permissions.`
     );
+  }
+  if (res.storageCleanupFailed > 0) {
+    parts.push(`${res.storageCleanupFailed} storage cleanup(s) queued for retry.`);
+  }
+  return parts.join(' ');
+}
+
+export function canDeleteReidMatchCard(
+  match: Pick<ReidMatchRecord, 'canDelete'>,
+  isReviewerOrAdmin: boolean
+): boolean {
+  return Boolean(match.canDelete || isReviewerOrAdmin);
+}
+
+export function formatReidMatchDeleteMessage(
+  res: ReidMatchDeleteResult,
+  fallbackLabel?: string
+): string {
+  const label = (res.species || fallbackLabel || 'detection record').trim();
+  if (res.status === 'already_deleted') {
+    return `Record "${label}" was already deleted. Queue refreshed.`;
+  }
+  const parts: string[] = [
+    res.deletedSourceDetection
+      ? `Permanently deleted image detection "${label}" and its Re-ID review record.`
+      : `Permanently deleted ${res.sourceType} detection record "${label}".`,
+  ];
+  if (res.identityRemoved) {
+    const count = Math.max(1, res.removedIdentityIds.length);
+    parts.push(
+      `Removed ${count} empty provisional profile${count === 1 ? '' : 's'} with no remaining references.`
+    );
+  }
+  if (res.storageObjectsCleaned > 0) {
+    parts.push(
+      `Cleaned ${res.storageObjectsCleaned} unused media file${res.storageObjectsCleaned === 1 ? '' : 's'} from storage.`
+    );
+  }
+  if (res.storageObjectsPreserved > 0 || res.storagePreservedReason) {
+    parts.push('Shared or linked wildlife evidence was preserved.');
   }
   if (res.storageCleanupFailed > 0) {
     parts.push(`${res.storageCleanupFailed} storage cleanup(s) queued for retry.`);
