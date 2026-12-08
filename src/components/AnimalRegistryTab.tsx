@@ -7,6 +7,7 @@ import {
   UnifiedDetectionHistoryItem,
 } from '../types';
 import { ApiBridgeError, apiBridge } from '../services/apiBridge';
+import { classifyApiError } from '../utils/requestCoordinator';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
 import {
   filterDetectionHistoryBySource,
@@ -140,22 +141,40 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
     }
   }, [animals, identityDeleteTarget, isDeletingIdentity]);
 
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [debouncedLocationFilter, setDebouncedLocationFilter] = useState<string>('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+      setDebouncedLocationFilter(locationFilter);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [search, locationFilter]);
+
   const loadAnimals = useCallback(
-    async (options?: { removedAnimalId?: string | null }): Promise<AnimalIdentitySummary[] | null> => {
+    async (options?: {
+      removedAnimalId?: string | null;
+      forceRefresh?: boolean;
+    }): Promise<AnimalIdentitySummary[] | null> => {
       setLoading(true);
       setError(null);
       try {
-        const res = await apiBridge.getAnimalIdentities({
-          page: 1,
-          pageSize: 50,
-          species: speciesFilter,
-          source: sourceFilter,
-          verificationStatus: verificationFilter,
-          location: locationFilter,
-          dateFrom,
-          dateTo,
-          search,
-        });
+        const fetchList = () =>
+          apiBridge.getAnimalIdentities({
+            page: 1,
+            pageSize: 50,
+            species: speciesFilter,
+            source: sourceFilter,
+            verificationStatus: verificationFilter,
+            location: debouncedLocationFilter,
+            dateFrom,
+            dateTo,
+            search: debouncedSearch,
+          });
+        const res = options?.forceRefresh
+          ? await apiBridge.withManualRefresh(fetchList)
+          : await fetchList();
         setAnimals(res.items);
         setTotal(res.total);
         if (res.items.length === 0) {
@@ -169,18 +188,18 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
         }
         return res.items;
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load animal registry.');
+        setError(classifyApiError(err).userMessage);
         return null;
       } finally {
         setLoading(false);
       }
     },
     [
-      search,
+      debouncedSearch,
       speciesFilter,
       sourceFilter,
       verificationFilter,
-      locationFilter,
+      debouncedLocationFilter,
       dateFrom,
       dateTo,
     ]
@@ -531,7 +550,7 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void loadAnimals()}
+            onClick={() => void loadAnimals({ forceRefresh: true })}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition self-start md:self-auto"
           >

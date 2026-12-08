@@ -6,6 +6,7 @@ import {
   VillageRiskProfile,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
+import { classifyApiError } from '../utils/requestCoordinator';
 import {
   clampBoundingBoxPercent,
   formatDetectionSpeciesDisplay,
@@ -203,7 +204,15 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
   const [isClearingAll, setIsClearingAll] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Upload & local preview state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -232,42 +241,50 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
   const [highlightedBoxIndex, setHighlightedBoxIndex] = useState<number | null>(null);
 
   useEffect(() => {
+    let active = true;
     apiBridge
       .getCameras()
-      .then((list) => setCameras(list))
-      .catch(() => setCameras([]));
+      .then((list) => {
+        if (active) setCameras(list);
+      })
+      .catch(() => {
+        if (active) setCameras([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const fetchDetections = useCallback(
-    async (selectNewestIfEmpty = false, targetPage?: number) => {
+    async (selectNewestIfEmpty = false, targetPage?: number, forceRefresh = false) => {
       const requestedPage = targetPage ?? historyPage;
       setIsLoadingHistory(true);
       setHistoryError(null);
       try {
-        const res = await apiBridge.getAnimalDetections({
-          page: requestedPage,
-          pageSize: HISTORY_PAGE_SIZE,
-          processingStatus: statusFilter,
-          search: searchQuery,
-        });
-        if (res.items.length === 0 && requestedPage > 1 && res.total > 0) {
-          const fallbackPage = Math.max(1, res.totalPages);
-          setHistoryPage(fallbackPage);
-          const retryRes = await apiBridge.getAnimalDetections({
-            page: fallbackPage,
+        const loadPage = async () => {
+          const res = await apiBridge.getAnimalDetections({
+            page: requestedPage,
             pageSize: HISTORY_PAGE_SIZE,
             processingStatus: statusFilter,
-            search: searchQuery,
+            search: debouncedSearchQuery,
           });
-          setHistory(retryRes.items);
-          setTotalRecords(retryRes.total);
-          setHistoryTotalPages(Math.max(1, retryRes.totalPages));
-          setEligibleClearCount(retryRes.eligibleClearCount);
-          if (selectNewestIfEmpty && retryRes.items.length > 0) {
-            setActiveRecord((prev) => prev ?? retryRes.items[0]);
+          if (res.items.length === 0 && requestedPage > 1 && res.total > 0) {
+            const fallbackPage = Math.max(1, res.totalPages);
+            setHistoryPage(fallbackPage);
+            return apiBridge.getAnimalDetections({
+              page: fallbackPage,
+              pageSize: HISTORY_PAGE_SIZE,
+              processingStatus: statusFilter,
+              search: debouncedSearchQuery,
+            });
           }
-          return;
-        }
+          return res;
+        };
+
+        const res = forceRefresh
+          ? await apiBridge.withManualRefresh(loadPage)
+          : await loadPage();
+
         setHistory(res.items);
         setTotalRecords(res.total);
         setHistoryTotalPages(Math.max(1, res.totalPages));
@@ -276,19 +293,22 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           setActiveRecord((prev) => prev ?? res.items[0]);
         }
       } catch (err) {
-        setHistoryError(
-          err instanceof Error ? err.message : 'Failed to load persisted detection results.'
-        );
+        setHistoryError(classifyApiError(err).userMessage);
       } finally {
         setIsLoadingHistory(false);
       }
     },
-    [historyPage, searchQuery, statusFilter]
+    [historyPage, debouncedSearchQuery, statusFilter]
   );
 
   useEffect(() => {
-    fetchDetections(true);
+    void fetchDetections(true);
   }, [fetchDetections]);
+
+  const handleSubTabDataChanged = useCallback(() => {
+    void fetchDetections(false);
+    onDataIntegrated?.();
+  }, [fetchDetections, onDataIntegrated]);
 
   const handleConfirmSingleDelete = async () => {
     if (!deleteTarget) return;
@@ -570,7 +590,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
 
         <button
           type="button"
-          onClick={() => fetchDetections(false)}
+          onClick={() => void fetchDetections(false, undefined, true)}
           disabled={isLoadingHistory}
           aria-label="Refresh Detection History"
           className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition self-start sm:self-auto"
@@ -693,20 +713,14 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
         <AnimalRegistryTab
           currentUser={currentUser}
           selectedAnimalId={selectedRegistryAnimalId}
-          onDataChanged={() => {
-            fetchDetections(false);
-            onDataIntegrated?.();
-          }}
+          onDataChanged={handleSubTabDataChanged}
         />
       )}
       {activeSubTab === 'review' && (
         <ReidReviewQueueTab
           currentUser={currentUser}
           onOpenAnimalProfile={handleOpenAnimalProfile}
-          onReviewCompleted={() => {
-            fetchDetections(false);
-            onDataIntegrated?.();
-          }}
+          onReviewCompleted={handleSubTabDataChanged}
         />
       )}
       {activeSubTab === 'intelligence' && (

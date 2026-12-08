@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Incident,
   AnimalSighting,
@@ -10,6 +10,13 @@ import {
   PatrolOperation,
 } from './types';
 import { apiBridge, SystemSettings } from './services/apiBridge';
+import {
+  ApiErrorKind,
+  BACKEND_UNAVAILABLE_USER_MESSAGE,
+  classifyApiError,
+  computeRateLimitBackoffSeconds,
+  RATE_LIMIT_USER_MESSAGE,
+} from './utils/requestCoordinator';
 import { AlertUpsertInput } from './utils/apiMappers';
 import { filterWicpsDatasets } from './utils/wicpsFilters';
 import {
@@ -99,88 +106,200 @@ export default function App() {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSyncingApi, setIsSyncingApi] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [apiErrorKind, setApiErrorKind] = useState<ApiErrorKind | null>(null);
+  const [rateLimitRetrySec, setRateLimitRetrySec] = useState<number | null>(null);
 
-  // Load Initial Datasets
-  const refreshAllData = async () => {
-    setIsSyncingApi(true);
-    try {
-      const [telData, stfData, cfgData] = await Promise.all([
-        apiBridge.getTelemetry(),
-        apiBridge.getStaff(),
-        apiBridge.getSettings(),
-      ]);
-      setTelemetry(telData);
-      setStaff(stfData);
-      setSettings(cfgData);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const rateLimitRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rateLimitAutoAttemptsRef = useRef<number>(0);
 
-      try {
-        await apiBridge.checkHealth();
-      } catch (healthErr) {
-        const message =
-          healthErr instanceof Error ? healthErr.message : 'Unable to reach FastAPI backend.';
-        setVillages([]);
-        setRiskZones([]);
-        setApiError(message);
-        setSettings((prev) =>
-          prev ? { ...prev, postGisDbStatus: 'FastAPI Backend Offline' } : prev
-        );
-        return;
-      }
-
-      const apiResults = await Promise.allSettled([
-        apiBridge.getIncidents(),
-        apiBridge.getSightings(),
-        apiBridge.getAlerts(),
-        apiBridge.getPatrols(),
-        apiBridge.getVillages(),
-        apiBridge.getRiskZones(),
-      ]);
-
-      const failures: string[] = [];
-      const [incRes, sightRes, altRes, patRes, vilRes, rzRes] = apiResults;
-
-      if (incRes.status === 'fulfilled') setIncidents(incRes.value);
-      else failures.push(`Incidents: ${incRes.reason instanceof Error ? incRes.reason.message : 'Request failed'}`);
-
-      if (sightRes.status === 'fulfilled') setSightings(sightRes.value);
-      else failures.push(`Sightings: ${sightRes.reason instanceof Error ? sightRes.reason.message : 'Request failed'}`);
-
-      if (altRes.status === 'fulfilled') setAlerts(altRes.value);
-      else failures.push(`Alerts: ${altRes.reason instanceof Error ? altRes.reason.message : 'Request failed'}`);
-
-      if (patRes.status === 'fulfilled') setPatrols(patRes.value);
-      else failures.push(`Patrols: ${patRes.reason instanceof Error ? patRes.reason.message : 'Request failed'}`);
-
-      if (vilRes.status === 'fulfilled') setVillages(vilRes.value);
-      else {
-        setVillages([]);
-        failures.push(`Villages: ${vilRes.reason instanceof Error ? vilRes.reason.message : 'Request failed'}`);
-      }
-
-      if (rzRes.status === 'fulfilled') setRiskZones(rzRes.value);
-      else {
-        setRiskZones([]);
-        failures.push(`Risk Zones: ${rzRes.reason instanceof Error ? rzRes.reason.message : 'Request failed'}`);
-      }
-
-      if (failures.length > 0) {
-        setApiError(failures[0]);
-        setSettings((prev) =>
-          prev ? { ...prev, postGisDbStatus: 'FastAPI Backend Offline' } : prev
-        );
-      } else {
-        setApiError(null);
-        setSettings((prev) =>
-          prev ? { ...prev, postGisDbStatus: 'Connected (FastAPI + PostGIS)' } : prev
-        );
-      }
-    } catch (err) {
-      setApiError(err instanceof Error ? err.message : 'Failed to load WICPS datasets.');
-    } finally {
-      setIsLoading(false);
-      setIsSyncingApi(false);
+  const clearScheduledRateLimitRetry = useCallback(() => {
+    if (rateLimitRetryTimerRef.current) {
+      clearTimeout(rateLimitRetryTimerRef.current);
+      rateLimitRetryTimerRef.current = null;
     }
-  };
+  }, []);
+
+  // Load Initial Datasets (coalesced & stable reference across renders)
+  const refreshAllData = useCallback(
+    async (options?: { forceRefresh?: boolean; isAutoRateLimitRetry?: boolean }) => {
+      const forceRefresh = Boolean(options?.forceRefresh);
+      if (refreshInFlightRef.current && !forceRefresh) {
+        return refreshInFlightRef.current;
+      }
+
+      clearScheduledRateLimitRetry();
+      if (forceRefresh) {
+        rateLimitAutoAttemptsRef.current = 0;
+      }
+
+      let run!: Promise<void>;
+      run = (async () => {
+        setIsSyncingApi(true);
+        const executeSync = async () => {
+          const [telData, stfData, cfgData] = await Promise.all([
+            apiBridge.getTelemetry(),
+            apiBridge.getStaff(),
+            apiBridge.getSettings(),
+          ]);
+          setTelemetry(telData);
+          setStaff(stfData);
+          setSettings(cfgData);
+
+          try {
+            await apiBridge.checkHealth();
+          } catch (healthErr) {
+            const classified = classifyApiError(healthErr);
+            if (classified.kind === 'rate_limit') {
+              const nextAttempt = rateLimitAutoAttemptsRef.current + 1;
+              const waitSec = computeRateLimitBackoffSeconds(
+                nextAttempt,
+                classified.retryAfterSeconds
+              );
+              setApiErrorKind('rate_limit');
+              setApiError(RATE_LIMIT_USER_MESSAGE);
+              setRateLimitRetrySec(waitSec);
+              if (nextAttempt <= 2) {
+                rateLimitAutoAttemptsRef.current = nextAttempt;
+                rateLimitRetryTimerRef.current = setTimeout(() => {
+                  rateLimitRetryTimerRef.current = null;
+                  void refreshAllData({ isAutoRateLimitRetry: true });
+                }, waitSec * 1000);
+              }
+              return;
+            }
+            setVillages([]);
+            setRiskZones([]);
+            setApiErrorKind(classified.kind);
+            setApiError(
+              classified.kind === 'connection'
+                ? BACKEND_UNAVAILABLE_USER_MESSAGE
+                : classified.userMessage
+            );
+            setRateLimitRetrySec(null);
+            setSettings((prev) =>
+              prev ? { ...prev, postGisDbStatus: 'FastAPI Backend Offline' } : prev
+            );
+            return;
+          }
+
+          const apiResults = await Promise.allSettled([
+            apiBridge.getIncidents(),
+            apiBridge.getSightings(),
+            apiBridge.getAlerts(),
+            apiBridge.getPatrols(),
+            apiBridge.getVillages(),
+            apiBridge.getRiskZones(),
+          ]);
+
+          const failures: { label: string; reason: unknown }[] = [];
+          const [incRes, sightRes, altRes, patRes, vilRes, rzRes] = apiResults;
+
+          if (incRes.status === 'fulfilled') setIncidents(incRes.value);
+          else failures.push({ label: 'Incidents', reason: incRes.reason });
+
+          if (sightRes.status === 'fulfilled') setSightings(sightRes.value);
+          else failures.push({ label: 'Sightings', reason: sightRes.reason });
+
+          if (altRes.status === 'fulfilled') setAlerts(altRes.value);
+          else failures.push({ label: 'Alerts', reason: altRes.reason });
+
+          if (patRes.status === 'fulfilled') setPatrols(patRes.value);
+          else failures.push({ label: 'Patrols', reason: patRes.reason });
+
+          if (vilRes.status === 'fulfilled') setVillages(vilRes.value);
+          else failures.push({ label: 'Villages', reason: vilRes.reason });
+
+          if (rzRes.status === 'fulfilled') setRiskZones(rzRes.value);
+          else failures.push({ label: 'Risk Zones', reason: rzRes.reason });
+
+          if (failures.length > 0) {
+            const classifiedFailures = failures.map((f) => ({
+              label: f.label,
+              info: classifyApiError(f.reason),
+            }));
+            const rateLimitHit = classifiedFailures.find((f) => f.info.kind === 'rate_limit');
+            if (rateLimitHit) {
+              const nextAttempt = rateLimitAutoAttemptsRef.current + 1;
+              const waitSec = computeRateLimitBackoffSeconds(
+                nextAttempt,
+                rateLimitHit.info.retryAfterSeconds
+              );
+              setApiErrorKind('rate_limit');
+              setApiError(RATE_LIMIT_USER_MESSAGE);
+              setRateLimitRetrySec(waitSec);
+              if (nextAttempt <= 2) {
+                rateLimitAutoAttemptsRef.current = nextAttempt;
+                rateLimitRetryTimerRef.current = setTimeout(() => {
+                  rateLimitRetryTimerRef.current = null;
+                  void refreshAllData({ isAutoRateLimitRetry: true });
+                }, waitSec * 1000);
+              }
+              return;
+            }
+
+            const first = classifiedFailures[0];
+            setApiErrorKind(first.info.kind);
+            setApiError(
+              first.info.kind === 'connection'
+                ? BACKEND_UNAVAILABLE_USER_MESSAGE
+                : `${first.label}: ${first.info.userMessage}`
+            );
+            setRateLimitRetrySec(null);
+            if (first.info.kind === 'connection') {
+              setSettings((prev) =>
+                prev ? { ...prev, postGisDbStatus: 'FastAPI Backend Offline' } : prev
+              );
+            }
+          } else {
+            rateLimitAutoAttemptsRef.current = 0;
+            setApiError(null);
+            setApiErrorKind(null);
+            setRateLimitRetrySec(null);
+            setSettings((prev) =>
+              prev ? { ...prev, postGisDbStatus: 'Connected (FastAPI + PostGIS)' } : prev
+            );
+          }
+        };
+
+        try {
+          if (forceRefresh) {
+            await apiBridge.withManualRefresh(executeSync);
+          } else {
+            await executeSync();
+          }
+        } catch (err) {
+          const classified = classifyApiError(err);
+          setApiErrorKind(classified.kind);
+          setApiError(classified.userMessage);
+        } finally {
+          setIsLoading(false);
+          setIsSyncingApi(false);
+          if (refreshInFlightRef.current === run) {
+            refreshInFlightRef.current = null;
+          }
+        }
+      })();
+
+      refreshInFlightRef.current = run;
+      return run;
+    },
+    [clearScheduledRateLimitRetry]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearScheduledRateLimitRetry();
+    };
+  }, [clearScheduledRateLimitRetry]);
+
+  const handleManualRetrySync = useCallback(() => {
+    return refreshAllData({ forceRefresh: true });
+  }, [refreshAllData]);
+
+  const handleDataIntegrated = useCallback(() => {
+    void refreshAllData();
+  }, [refreshAllData]);
 
   useEffect(() => {
     let active = true;
@@ -233,9 +352,9 @@ export default function App() {
 
   useEffect(() => {
     if (currentUser) {
-      refreshAllData();
+      void refreshAllData();
     }
-  }, [currentUser]);
+  }, [currentUser, refreshAllData]);
 
   // Apply Global Division and Date Filters consistently across datasets
   const filteredData = useMemo(
@@ -532,7 +651,13 @@ export default function App() {
             setActiveTab={setActiveTab}
             isCollapsed={isSidebarCollapsed}
             onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
-            connectionStatus={isSyncingApi ? 'syncing' : apiError ? 'offline' : 'connected'}
+            connectionStatus={
+              isSyncingApi
+                ? 'syncing'
+                : apiError && apiErrorKind !== 'rate_limit'
+                  ? 'offline'
+                  : 'connected'
+            }
             counts={{
               incidents: filteredData.incidents.length,
               sightings: filteredData.sightings.length,
@@ -581,7 +706,13 @@ export default function App() {
                     setActiveTab(tab);
                     setMobileMenuOpen(false);
                   }}
-                  connectionStatus={isSyncingApi ? 'syncing' : apiError ? 'offline' : 'connected'}
+                  connectionStatus={
+                    isSyncingApi
+                      ? 'syncing'
+                      : apiError && apiErrorKind !== 'rate_limit'
+                        ? 'offline'
+                        : 'connected'
+                  }
                   counts={{
                     incidents: filteredData.incidents.length,
                     sightings: filteredData.sightings.length,
@@ -598,22 +729,61 @@ export default function App() {
 
         {/* Dynamic Main View Content Panel */}
         <main className="flex-1 overflow-y-auto bg-slate-950">
-          {/* Global Backend API Connectivity Banner (when FastAPI backend is unreachable or syncing) */}
-          {apiError && (
+          {/* Global Backend API Connectivity or Rate-Limit Banner */}
+          {apiError && apiErrorKind === 'rate_limit' && (
+            <div
+              role="status"
+              data-testid="rate-limit-banner"
+              className="mx-4 sm:mx-6 lg:mx-8 mt-4 bg-amber-950/65 border border-amber-700/75 text-amber-100 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs"
+            >
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-bold text-amber-200">{RATE_LIMIT_USER_MESSAGE}</div>
+                  <div className="text-amber-100/90 mt-0.5 leading-relaxed">
+                    The backend is reachable, but request throttling (HTTP 429) is temporarily
+                    active
+                    {rateLimitRetrySec
+                      ? ` — automatic retry paused for ~${rateLimitRetrySec}s.`
+                      : '.'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleManualRetrySync}
+                  disabled={isSyncingApi}
+                  data-testid="manual-retry-sync-btn"
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-600 text-white font-semibold rounded-lg transition disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingApi ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingApi ? 'Retrying...' : 'Refresh Now'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {apiError && apiErrorKind !== 'rate_limit' && (
             <div
               role="alert"
+              data-testid="backend-connection-banner"
               className="mx-4 sm:mx-6 lg:mx-8 mt-4 bg-red-950/70 border border-red-700/70 text-red-100 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs"
             >
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
                 <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <div className="font-bold text-red-200">
-                    FastAPI + PostGIS Backend Connection Issue
+                    {apiErrorKind === 'connection'
+                      ? BACKEND_UNAVAILABLE_USER_MESSAGE
+                      : 'FastAPI + PostGIS Sync Error'}
                   </div>
                   <div className="text-[11px] font-mono text-red-300/90 mt-0.5 break-all">
                     Configured endpoint: {apiBridge.getApiBaseUrl()}
                   </div>
-                  <div className="text-red-200/90 mt-1 leading-relaxed">{apiError}</div>
+                  {apiError !== BACKEND_UNAVAILABLE_USER_MESSAGE && (
+                    <div className="text-red-200/90 mt-1 leading-relaxed">{apiError}</div>
+                  )}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -630,8 +800,9 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={refreshAllData}
+                  onClick={handleManualRetrySync}
                   disabled={isSyncingApi}
+                  data-testid="manual-retry-sync-btn"
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-red-800 hover:bg-red-700 text-white font-semibold rounded-lg transition"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncingApi ? 'animate-spin' : ''}`} />
@@ -662,8 +833,8 @@ export default function App() {
               setDateRange={setDateRange}
               onResetFilters={handleResetGlobalFilters}
               isApiLoading={isSyncingApi}
-              apiError={apiError}
-              onRetrySync={refreshAllData}
+              apiError={apiErrorKind === 'rate_limit' ? null : apiError}
+              onRetrySync={handleManualRetrySync}
             />
           )}
 
@@ -682,8 +853,8 @@ export default function App() {
                 setActiveTab('incident-management');
               }}
               isApiLoading={isSyncingApi}
-              apiError={apiError}
-              onRetrySync={refreshAllData}
+              apiError={apiErrorKind === 'rate_limit' ? null : apiError}
+              onRetrySync={handleManualRetrySync}
               focusLocation={mapFocusLocation}
             />
           )}
@@ -712,7 +883,7 @@ export default function App() {
               onDeleteIncident={canManageAdmin(currentUser) ? handleDeleteIncident : undefined}
               isApiLoading={isSyncingApi}
               apiError={apiError}
-              onRetrySync={refreshAllData}
+              onRetrySync={handleManualRetrySync}
               isModalOpen={isRecordIncidentModalOpen}
               setIsModalOpen={setIsRecordIncidentModalOpen}
             />
@@ -731,7 +902,7 @@ export default function App() {
               onDeleteSighting={canManageAdmin(currentUser) ? handleDeleteSighting : undefined}
               isApiLoading={isSyncingApi}
               apiError={apiError}
-              onRetrySync={refreshAllData}
+              onRetrySync={handleManualRetrySync}
             />
           )}
 
@@ -746,7 +917,7 @@ export default function App() {
               onUpdateResponseStatus={handleUpdateAlertResponse}
               isApiLoading={isSyncingApi}
               apiError={apiError}
-              onRetrySync={refreshAllData}
+              onRetrySync={handleManualRetrySync}
             />
           )}
 
@@ -761,7 +932,7 @@ export default function App() {
               onNavigateToMap={() => setActiveTab('wildlife-risk-map')}
               isApiLoading={isSyncingApi}
               apiError={apiError}
-              onRetrySync={refreshAllData}
+              onRetrySync={handleManualRetrySync}
             />
           )}
 
@@ -775,7 +946,7 @@ export default function App() {
               onResetGlobalFilters={handleResetGlobalFilters}
               isApiLoading={isSyncingApi}
               apiError={apiError}
-              onRetrySync={refreshAllData}
+              onRetrySync={handleManualRetrySync}
             />
           )}
 
@@ -784,7 +955,7 @@ export default function App() {
             <AnimalDetectionView
               currentUser={currentUser}
               villages={villages}
-              onDataIntegrated={refreshAllData}
+              onDataIntegrated={handleDataIntegrated}
             />
           )}
 
@@ -850,7 +1021,7 @@ export default function App() {
                   onResetData={handleResetData}
                   apiError={apiError}
                   isSyncingApi={isSyncingApi}
-                  onRetrySync={refreshAllData}
+                  onRetrySync={handleManualRetrySync}
                 />
               )}
             </div>

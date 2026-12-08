@@ -1287,6 +1287,10 @@ app.use((req, res, next) => {
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, X-Requested-With, X-Camera-Key, Idempotency-Key, Cache-Control, Pragma'
   );
+  res.header(
+    'Access-Control-Expose-Headers',
+    'Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining'
+  );
   if (req.method === 'OPTIONS') {
     if (origin && !allowedCorsOrigins.has(origin)) {
       return res.sendStatus(403);

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AnimalIdentitySummary, ReidMatchRecord } from '../types';
 import { apiBridge } from '../services/apiBridge';
+import { classifyApiError } from '../utils/requestCoordinator';
 import { formatReidDecisionBadge } from '../utils/animalIntelligence';
 import { getDetectionSourceMeta } from '../utils/unifiedIdentityHelpers';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
@@ -54,35 +55,56 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<ReidMatchRecord | null>(null);
   const [isDeletingMatch, setIsDeletingMatch] = useState<boolean>(false);
 
+  const loadIdentities = useCallback(async (forceRefresh = false) => {
+    try {
+      const fetchIds = () => apiBridge.getAnimalIdentities({ page: 1, pageSize: 100 });
+      const idRes = forceRefresh ? await apiBridge.withManualRefresh(fetchIds) : await fetchIds();
+      setIdentities(idRes.items);
+    } catch {
+      // Keep existing identity dropdown options on transient error
+    }
+  }, []);
+
   const loadData = useCallback(
-    async (options?: { removedMatchId?: string | null }) => {
+    async (options?: {
+      removedMatchId?: string | null;
+      forceRefresh?: boolean;
+      reloadIdentities?: boolean;
+    }) => {
       setLoading(true);
       setError(null);
       try {
-        const [matchRes, idRes] = await Promise.all([
+        const fetchMatches = () =>
           apiBridge.getReidMatches({
             page: 1,
             pageSize: 50,
             decision: decisionFilter,
             sourceType: sourceFilter,
             needsReviewOnly,
-          }),
-          apiBridge.getAnimalIdentities({ page: 1, pageSize: 100 }),
-        ]);
+          });
+        const matchRes = options?.forceRefresh
+          ? await apiBridge.withManualRefresh(fetchMatches)
+          : await fetchMatches();
         setMatches(matchRes.items);
         setTotal(matchRes.total);
-        setIdentities(idRes.items);
         setSelectedMatchId((prev) =>
           resolveNextSelectedAnimalId(prev, matchRes.items, options?.removedMatchId)
         );
+        if (options?.reloadIdentities || options?.forceRefresh) {
+          await loadIdentities(Boolean(options?.forceRefresh));
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load Re-ID match queue.');
+        setError(classifyApiError(err).userMessage);
       } finally {
         setLoading(false);
       }
     },
-    [decisionFilter, sourceFilter, needsReviewOnly]
+    [decisionFilter, sourceFilter, needsReviewOnly, loadIdentities]
   );
+
+  useEffect(() => {
+    void loadIdentities();
+  }, [loadIdentities]);
 
   useEffect(() => {
     void loadData();
@@ -134,10 +156,10 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
         }.`
       );
       setReason('');
-      await loadData();
+      await loadData({ reloadIdentities: true });
       onReviewCompleted?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit review action.');
+      setError(classifyApiError(err).userMessage);
     } finally {
       setSubmitting(false);
     }
@@ -161,14 +183,10 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
       );
       setDeleteTarget(null);
       setNotice(formatReidMatchDeleteMessage(res, label));
-      await loadData({ removedMatchId: target.id });
+      await loadData({ removedMatchId: target.id, reloadIdentities: true });
       onReviewCompleted?.();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to permanently delete detection record.'
-      );
+      setError(classifyApiError(err).userMessage);
       setDeleteTarget(null);
     } finally {
       setIsDeletingMatch(false);
@@ -216,7 +234,7 @@ export const ReidReviewQueueTab: React.FC<ReidReviewQueueTabProps> = ({
 
         <button
           type="button"
-          onClick={() => void loadData()}
+          onClick={() => void loadData({ forceRefresh: true, reloadIdentities: true })}
           disabled={loading}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition"
         >

@@ -155,6 +155,11 @@ import {
   AssistantSourceRecord,
   AssistantStatus,
 } from '../utils/assistantHelpers';
+import {
+  parseRetryAfterSeconds,
+  RATE_LIMIT_USER_MESSAGE,
+  RequestCoordinator,
+} from '../utils/requestCoordinator';
 
 const STORAGE_KEYS = {
   LEGACY_VILLAGES: 'wicps_villages_v1',
@@ -194,12 +199,56 @@ export interface DatabaseHealthSummary {
 
 export class ApiBridgeError extends Error {
   status: number;
+  retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number = 0) {
+  constructor(message: string, status: number = 0, retryAfterSeconds: number | null = null) {
     super(message);
     this.name = 'ApiBridgeError';
     this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+const apiRequestCoordinator = new RequestCoordinator({
+  defaultTtlMs: 15_000,
+  maxCacheEntries: 250,
+});
+
+let manualRefreshDepth = 0;
+
+export function isApiRateLimited(): boolean {
+  return apiRequestCoordinator.isRateLimited();
+}
+
+export function getApiRateLimitCooldownMs(): number {
+  return apiRequestCoordinator.getRemainingCooldownMs();
+}
+
+export function recordApiRateLimit(retryAfterSeconds?: number | null): number {
+  return apiRequestCoordinator.recordRateLimit(retryAfterSeconds);
+}
+
+export function invalidateApiGetCache(): void {
+  apiRequestCoordinator.invalidateAll();
+}
+
+export async function runManualRefresh<T>(fn: () => Promise<T>): Promise<T> {
+  manualRefreshDepth += 1;
+  try {
+    return await fn();
+  } finally {
+    manualRefreshDepth = Math.max(0, manualRefreshDepth - 1);
+  }
+}
+
+function getCacheTtlForPath(normalizedPath: string): number {
+  if (/^\/detections\/videos\/[^/]+\/status(\?|$)/.test(normalizedPath)) {
+    return 0;
+  }
+  if (normalizedPath === '/health' || normalizedPath.startsWith('/health?') || normalizedPath === '/auth/status') {
+    return 3_000;
+  }
+  return 15_000;
 }
 
 export function getEnvApiBaseUrl(): string {
@@ -275,10 +324,13 @@ async function apiRequest<T>(
     );
   }
 
-  const url = `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${baseUrl}${normalizedPath}`;
+  const method = (options.method || 'GET').toUpperCase();
+  const isGetRequest = method === 'GET';
+  const isMutationRequest =
+    method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
 
-  let response: Response;
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const hasJsonBody = options.body !== undefined && options.body !== null && !isFormData;
   const headers: Record<string, string> = hasJsonBody
@@ -292,64 +344,95 @@ async function apiRequest<T>(
   if (token && !headers.Authorization && !headers.authorization && !hasCameraKey) {
     headers.Authorization = `Bearer ${token}`;
   }
-  try {
-    response = await fetch(url, {
-      ...options,
-      headers,
-    });
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Network error';
-    const pageProtocol = typeof window !== 'undefined' ? window.location.protocol : undefined;
-    const pageOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
-    throw new ApiBridgeError(
-      formatApiUnreachableMessage({
-        baseUrl,
-        reason,
-        pageProtocol,
-        pageOrigin,
-      }),
-      0
-    );
-  }
 
-  let parsedBody: unknown = null;
-  const contentType = response.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
+  const executeNetworkFetch = async (): Promise<T> => {
+    let response: Response;
     try {
-      parsedBody = await response.json();
-    } catch {
-      parsedBody = null;
-    }
-  }
-
-  if (!response.ok) {
-    if (
-      response.status === 401 &&
-      !hasCameraKey &&
-      !normalizedPath.startsWith('/auth/login') &&
-      !normalizedPath.startsWith('/auth/register') &&
-      !normalizedPath.startsWith('/auth/forgot-password') &&
-      !normalizedPath.startsWith('/auth/reset-password') &&
-      !normalizedPath.startsWith('/auth/bootstrap-admin') &&
-      !normalizedPath.startsWith('/auth/status')
-    ) {
-      emitAuthUnauthorized();
-    }
-    const message = extractApiErrorMessage(
-      response.status,
-      parsedBody,
-      response.statusText || 'API request failed'
-    );
-    if (response.status === 404 && /not found/i.test(message)) {
+      response = await fetch(url, {
+        ...options,
+        headers,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Network error';
+      const pageProtocol = typeof window !== 'undefined' ? window.location.protocol : undefined;
+      const pageOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
       throw new ApiBridgeError(
-        `${message} (${options.method || 'GET'} ${url}). Verify VITE_API_BASE_URL points to the Render FastAPI /api/v1 service and Phase 1 routes + Alembic 0002 are deployed.`,
-        response.status
+        formatApiUnreachableMessage({
+          baseUrl,
+          reason,
+          pageProtocol,
+          pageOrigin,
+        }),
+        0
       );
     }
-    throw new ApiBridgeError(message, response.status);
+
+    let parsedBody: unknown = null;
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      try {
+        parsedBody = await response.json();
+      } catch {
+        parsedBody = null;
+      }
+    }
+
+    if (!response.ok) {
+      if (response.status === 429) {
+        const retryHeader = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        const waitSeconds = apiRequestCoordinator.recordRateLimit(retryHeader);
+        throw new ApiBridgeError(RATE_LIMIT_USER_MESSAGE, 429, waitSeconds);
+      }
+
+      if (
+        response.status === 401 &&
+        !hasCameraKey &&
+        !normalizedPath.startsWith('/auth/login') &&
+        !normalizedPath.startsWith('/auth/register') &&
+        !normalizedPath.startsWith('/auth/forgot-password') &&
+        !normalizedPath.startsWith('/auth/reset-password') &&
+        !normalizedPath.startsWith('/auth/bootstrap-admin') &&
+        !normalizedPath.startsWith('/auth/status')
+      ) {
+        apiRequestCoordinator.invalidateAll();
+        emitAuthUnauthorized();
+      }
+      const message = extractApiErrorMessage(
+        response.status,
+        parsedBody,
+        response.statusText || 'API request failed'
+      );
+      if (response.status === 404 && /not found/i.test(message)) {
+        throw new ApiBridgeError(
+          `${message} (${method} ${url}). Verify VITE_API_BASE_URL points to the Render FastAPI /api/v1 service and Phase 1 routes + Alembic 0002 are deployed.`,
+          response.status
+        );
+      }
+      throw new ApiBridgeError(message, response.status);
+    }
+
+    if (isMutationRequest) {
+      apiRequestCoordinator.invalidateAll();
+    } else {
+      apiRequestCoordinator.recordSuccess();
+    }
+
+    return parsedBody as T;
+  };
+
+  if (isGetRequest && !options.signal) {
+    const forceRefresh = manualRefreshDepth > 0 || options.cache === 'reload';
+    const requestKey = `${url}::${token ? 'auth' : 'anon'}::${hasCameraKey ? 'cam' : 'std'}`;
+    const ttlMs = getCacheTtlForPath(normalizedPath);
+    return apiRequestCoordinator.executeGet<T>(
+      requestKey,
+      executeNetworkFetch,
+      { ttlMs, forceRefresh, allowDuringCooldown: forceRefresh },
+      (waitSec) => new ApiBridgeError(RATE_LIMIT_USER_MESSAGE, 429, waitSec)
+    );
   }
 
-  return parsedBody as T;
+  return executeNetworkFetch();
 }
 
 interface ApiAuthStatusDto {
@@ -2379,9 +2462,26 @@ export const apiBridge = {
     };
   },
 
+  invalidateCache(): void {
+    apiRequestCoordinator.invalidateAll();
+  },
+
+  withManualRefresh<T>(fn: () => Promise<T>): Promise<T> {
+    return runManualRefresh(fn);
+  },
+
+  isRateLimited(): boolean {
+    return apiRequestCoordinator.isRateLimited();
+  },
+
+  getRateLimitCooldownMs(): number {
+    return apiRequestCoordinator.getRemainingCooldownMs();
+  },
+
   async resetLocalSettings(): Promise<void> {
     const envDefault = getEnvApiBaseUrl();
     clearSavedApiBaseUrl();
+    apiRequestCoordinator.reset();
     try {
       localStorage.removeItem(STORAGE_KEYS.LEGACY_VILLAGES);
     } catch {

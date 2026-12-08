@@ -9,6 +9,7 @@ import {
   VillageRiskProfile,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
+import { classifyApiError } from '../utils/requestCoordinator';
 import { validateAlertRuleInput } from '../utils/animalIntelligence';
 import { AuthenticatedUserProfile, canManageAdmin } from '../utils/authStorage';
 import {
@@ -65,29 +66,33 @@ export const AlertsOfficersIotTab: React.FC<AlertsOfficersIotTabProps> = ({
   const [iotRiskLevel, setIotRiskLevel] = useState<IncidentSeverity>('High');
   const [ackKeyInputs, setAckKeyInputs] = useState<Record<string, string>>({});
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const [r, o, d, e] = await Promise.all([
-        apiBridge.getAlertRules(),
-        apiBridge.getForestOfficers(),
-        apiBridge.getAlertDeliveries(),
-        apiBridge.getIotEvents(),
-      ]);
+      const fetchAll = () =>
+        Promise.all([
+          apiBridge.getAlertRules(),
+          apiBridge.getForestOfficers(),
+          apiBridge.getAlertDeliveries(),
+          apiBridge.getIotEvents(),
+        ]);
+      const [r, o, d, e] = forceRefresh
+        ? await apiBridge.withManualRefresh(fetchAll)
+        : await fetchAll();
       setRules(r);
       setOfficers(o);
       setDeliveries(d);
       setIotEvents(e);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load alert rules and IoT records.');
+      setError(classifyApiError(err).userMessage);
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadAll();
+    void loadAll(false);
   }, [loadAll]);
 
   useEffect(() => {
@@ -216,7 +221,7 @@ export const AlertsOfficersIotTab: React.FC<AlertsOfficersIotTabProps> = ({
         </div>
         <button
           type="button"
-          onClick={loadAll}
+          onClick={() => void loadAll(true)}
           disabled={loading}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition"
         >

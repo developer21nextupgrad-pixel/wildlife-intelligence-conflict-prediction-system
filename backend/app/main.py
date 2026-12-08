@@ -163,6 +163,11 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
             "Cache-Control",
             "Pragma",
         ],
+        "expose_headers": [
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+        ],
     }
     if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
         cors_kwargs["allow_private_network"] = not settings.is_production

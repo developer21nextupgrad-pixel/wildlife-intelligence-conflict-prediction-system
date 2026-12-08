@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getStoredAuthToken } from '../utils/authStorage';
+import {
+  getApiRateLimitCooldownMs,
+  isApiRateLimited,
+  recordApiRateLimit,
+} from '../services/apiBridge';
+import {
+  computeRateLimitBackoffSeconds,
+  parseRetryAfterSeconds,
+} from '../utils/requestCoordinator';
 import { CctvConnectionStatus } from '../types';
 import { Pause, Play, VideoOff, Wifi, WifiOff } from 'lucide-react';
 
@@ -25,7 +34,7 @@ export const AuthCctvPreview: React.FC<AuthCctvPreviewProps> = ({
   cameraCode,
   isMonitoring,
   connectionStatus,
-  pollIntervalMs = 2000,
+  pollIntervalMs = 4000,
 }) => {
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [paused, setPaused] = useState<boolean>(false);
@@ -46,15 +55,33 @@ export const AuthCctvPreview: React.FC<AuthCctvPreviewProps> = ({
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let activeController: AbortController | null = null;
+    let rateLimitHits = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!cancelled) {
+        timerId = setTimeout(fetchFrame, Math.max(2000, delayMs));
+      }
+    };
 
     const fetchFrame = async () => {
       if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(Math.max(5000, pollIntervalMs));
+        return;
+      }
+      if (isApiRateLimited()) {
+        const cooldownMs = getApiRateLimitCooldownMs();
+        scheduleNext(Math.max(pollIntervalMs, cooldownMs + 500));
+        return;
+      }
+
       activeController = new AbortController();
       const token = getStoredAuthToken();
       const headers: Record<string, string> = {};
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
+      let nextDelayMs = Math.max(2000, pollIntervalMs);
       try {
         const res = await fetch(previewUrl, {
           headers,
@@ -62,7 +89,17 @@ export const AuthCctvPreview: React.FC<AuthCctvPreviewProps> = ({
           signal: activeController.signal,
         });
         if (cancelled) return;
-        if (res.ok) {
+        if (res.status === 429) {
+          rateLimitHits += 1;
+          const retryAfter = parseRetryAfterSeconds(res.headers.get('retry-after'));
+          const waitSec = recordApiRateLimit(retryAfter);
+          setAwaitingFrame(true);
+          if (rateLimitHits > 2) {
+            return;
+          }
+          nextDelayMs = computeRateLimitBackoffSeconds(rateLimitHits, waitSec) * 1000;
+        } else if (res.ok) {
+          rateLimitHits = 0;
           const blob = await res.blob();
           if (cancelled) return;
           const nextUrl = URL.createObjectURL(blob);
@@ -88,11 +125,8 @@ export const AuthCctvPreview: React.FC<AuthCctvPreviewProps> = ({
         if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
           setAwaitingFrame(true);
         }
-      } finally {
-        if (!cancelled) {
-          timerId = setTimeout(fetchFrame, Math.max(1000, pollIntervalMs));
-        }
       }
+      scheduleNext(nextDelayMs);
     };
 
     fetchFrame();

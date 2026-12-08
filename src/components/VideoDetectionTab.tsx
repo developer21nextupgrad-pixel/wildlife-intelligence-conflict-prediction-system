@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  classifyApiError,
+  computeRateLimitBackoffSeconds,
+} from '../utils/requestCoordinator';
+import {
   AlertTriangle,
   CheckCircle2,
   ChevronLeft,
@@ -155,7 +159,15 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
   const [jobsLoading, setJobsLoading] = useState<boolean>(true);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [historySearch, setHistorySearch] = useState<string>('');
+  const [debouncedHistorySearch, setDebouncedHistorySearch] = useState<string>('');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<string>('All');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedHistorySearch(historySearch);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [historySearch]);
 
   // Delete confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<VideoDetectionJob | null>(null);
@@ -174,17 +186,19 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
   }, [localPreviewUrl]);
 
   const fetchJobs = useCallback(
-    async (selectFirstIfEmpty = false, targetPage?: number) => {
+    async (selectFirstIfEmpty = false, targetPage?: number, forceRefresh = false) => {
       const pageToLoad = targetPage ?? jobsPage;
       setJobsLoading(true);
       setJobsError(null);
       try {
-        const res = await apiBridge.getVideoDetectionJobs({
-          page: pageToLoad,
-          pageSize: 8,
-          status: historyStatusFilter,
-          search: historySearch,
-        });
+        const load = () =>
+          apiBridge.getVideoDetectionJobs({
+            page: pageToLoad,
+            pageSize: 8,
+            status: historyStatusFilter,
+            search: debouncedHistorySearch,
+          });
+        const res = forceRefresh ? await apiBridge.withManualRefresh(load) : await load();
         setJobs(res.items);
         setJobsTotal(res.total);
         setJobsTotalPages(Math.max(1, res.totalPages));
@@ -192,16 +206,16 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
           setActiveJob((prev) => prev ?? res.items[0]);
         }
       } catch (err) {
-        setJobsError(err instanceof Error ? err.message : 'Unable to load video detection history.');
+        setJobsError(classifyApiError(err).userMessage);
       } finally {
         setJobsLoading(false);
       }
     },
-    [jobsPage, historyStatusFilter, historySearch]
+    [jobsPage, historyStatusFilter, debouncedHistorySearch]
   );
 
   useEffect(() => {
-    fetchJobs(true);
+    void fetchJobs(true);
   }, [fetchJobs]);
 
   const fetchJobDetail = useCallback(async (jobId: string) => {
@@ -250,16 +264,31 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
     fetchEventsForJob(activeJob.id, eventsPage);
   }, [activeJob?.id, activeJob?.status, eventsPage, fetchEventsForJob]);
 
-  // Poll active job status while queued or processing
+  // Poll active job status while queued or processing (non-overlapping, 429-aware backoff)
   useEffect(() => {
     if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'processing')) {
       return;
     }
+    const jobId = activeJob.id;
     let cancelled = false;
-    const pollInterval = window.setInterval(async () => {
+    let timerId: number | null = null;
+    let rateLimitHits = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(pollStatus, delayMs);
+    };
+
+    const pollStatus = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(5000);
+        return;
+      }
       try {
-        const st = await apiBridge.getVideoDetectionStatus(activeJob.id);
+        const st = await apiBridge.getVideoDetectionStatus(jobId);
         if (cancelled) return;
+        rateLimitHits = 0;
 
         setActiveJob((prev) =>
           prev && prev.id === st.id
@@ -283,7 +312,6 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
         );
 
         if (st.status === 'completed' || st.status === 'failed') {
-          window.clearInterval(pollInterval);
           await fetchJobDetail(st.id);
           await fetchJobs(false);
           if (st.status === 'completed') {
@@ -293,15 +321,33 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
               } across ${st.totalDetectionEvents} timestamped detections.`
             );
           }
+          return;
         }
-      } catch {
-        // Transient polling error; retry on next tick
+        scheduleNext(3000);
+      } catch (err) {
+        if (cancelled) return;
+        const classified = classifyApiError(err);
+        if (classified.kind === 'rate_limit') {
+          rateLimitHits += 1;
+          setJobsError(classified.userMessage);
+          if (rateLimitHits <= 2) {
+            const waitSec = computeRateLimitBackoffSeconds(
+              rateLimitHits,
+              classified.retryAfterSeconds
+            );
+            scheduleNext(waitSec * 1000);
+          }
+          return;
+        }
+        scheduleNext(6000);
       }
-    }, 1500);
+    };
+
+    scheduleNext(3000);
 
     return () => {
       cancelled = true;
-      window.clearInterval(pollInterval);
+      if (timerId) window.clearTimeout(timerId);
     };
   }, [activeJob?.id, activeJob?.status, fetchJobDetail, fetchJobs]);
 
@@ -1481,7 +1527,7 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
 
             <button
               type="button"
-              onClick={() => fetchJobs(false)}
+              onClick={() => void fetchJobs(false, undefined, true)}
               disabled={jobsLoading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition"
             >

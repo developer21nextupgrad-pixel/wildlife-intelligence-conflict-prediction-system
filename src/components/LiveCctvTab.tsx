@@ -8,6 +8,10 @@ import {
   VillageRiskProfile,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
+import {
+  classifyApiError,
+  computeRateLimitBackoffSeconds,
+} from '../utils/requestCoordinator';
 import { AuthenticatedUserProfile } from '../utils/authStorage';
 import { getCctvConnectionBadge } from '../utils/cctvHelpers';
 import { AuthCctvPreview } from './AuthCctvPreview';
@@ -109,14 +113,24 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
       setMaxActiveCameras(res.maxActiveCameras);
       setWorkerMode(res.workerMode);
       setCameraError(null);
+      return { ok: true as const };
     } catch (err) {
-      setCameraError(
-        err instanceof Error ? err.message : 'Unable to load CCTV cameras from backend.'
-      );
+      const classified = classifyApiError(err);
+      setCameraError(classified.userMessage);
+      return {
+        ok: false as const,
+        rateLimited: classified.kind === 'rate_limit',
+        retryAfterSeconds: classified.retryAfterSeconds,
+      };
     } finally {
       if (!silent) setIsLoadingCameras(false);
     }
   }, []);
+
+  const onDataIntegratedRef = useRef(onDataIntegrated);
+  useEffect(() => {
+    onDataIntegratedRef.current = onDataIntegrated;
+  }, [onDataIntegrated]);
 
   const fetchEvents = useCallback(
     async (pageOverride?: number, silent = false) => {
@@ -132,27 +146,37 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
         setEventsTotal(res.total);
         setEventsTotalPages(Math.max(1, res.totalPages));
         if (prevEventsTotalRef.current > 0 && res.total > prevEventsTotalRef.current) {
-          onDataIntegrated?.();
+          onDataIntegratedRef.current?.();
         }
         prevEventsTotalRef.current = res.total;
-      } catch {
-        // Keep prior events visible if transient poll fails
+        return { ok: true as const };
+      } catch (err) {
+        const classified = classifyApiError(err);
+        if (classified.kind === 'rate_limit') {
+          setCameraError(classified.userMessage);
+          return {
+            ok: false as const,
+            rateLimited: true,
+            retryAfterSeconds: classified.retryAfterSeconds,
+          };
+        }
+        return { ok: false as const, rateLimited: false, retryAfterSeconds: null };
       } finally {
         if (!silent) setIsLoadingEvents(false);
       }
     },
-    [filterCameraId, filterSpecies, eventsPage, onDataIntegrated]
+    [filterCameraId, filterSpecies, eventsPage]
   );
 
   useEffect(() => {
-    fetchCameras(false);
+    void fetchCameras(false);
   }, [fetchCameras]);
 
   useEffect(() => {
-    fetchEvents(undefined, false);
+    void fetchEvents(undefined, false);
   }, [fetchEvents]);
 
-  // Background status & timeline sync every 5 seconds while any camera is monitoring
+  // Background status & timeline sync every 10 seconds while any camera is monitoring (429-aware)
   const anyMonitoring = useMemo(
     () => cameras.some((c) => c.monitoringDesired || c.workerAlive),
     [cameras]
@@ -160,11 +184,49 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
 
   useEffect(() => {
     if (!anyMonitoring) return;
-    const interval = setInterval(() => {
-      fetchCameras(true);
-      fetchEvents(undefined, true);
-    }, 5000);
-    return () => clearInterval(interval);
+    let cancelled = false;
+    let timerId: number | null = null;
+    let rateLimitHits = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runPoll, delayMs);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(15_000);
+        return;
+      }
+      const [camRes, evtRes] = await Promise.all([
+        fetchCameras(true),
+        fetchEvents(undefined, true),
+      ]);
+      if (cancelled) return;
+      if (
+        (camRes && !camRes.ok && camRes.rateLimited) ||
+        (evtRes && !evtRes.ok && evtRes.rateLimited)
+      ) {
+        rateLimitHits += 1;
+        if (rateLimitHits <= 2) {
+          const retrySec =
+            (camRes && !camRes.ok ? camRes.retryAfterSeconds : null) ??
+            (evtRes && !evtRes.ok ? evtRes.retryAfterSeconds : null);
+          const waitSec = computeRateLimitBackoffSeconds(rateLimitHits, retrySec);
+          scheduleNext(waitSec * 1000);
+        }
+        return;
+      }
+      rateLimitHits = 0;
+      scheduleNext(10_000);
+    };
+
+    scheduleNext(10_000);
+    return () => {
+      cancelled = true;
+      if (timerId) window.clearTimeout(timerId);
+    };
   }, [anyMonitoring, fetchCameras, fetchEvents]);
 
   const setCameraBusy = (id: string, busy: boolean) => {
@@ -305,8 +367,9 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              fetchCameras(false);
-              fetchEvents(undefined, false);
+              void apiBridge.withManualRefresh(async () => {
+                await Promise.all([fetchCameras(false), fetchEvents(undefined, false)]);
+              });
             }}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition"
           >
