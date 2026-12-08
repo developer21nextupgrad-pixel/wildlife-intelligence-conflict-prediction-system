@@ -1638,4 +1638,176 @@ def test_registry_identity_delete_blocks_protected_confirmed_sighting_alert_cctv
     assert storage.exists("reid_crops/ops_951.jpg") is True
 
 
+def test_leo001_delete_targets_exact_uuid_never_can001_and_preserves_5_audit_review_logs(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    can_001 = _make_identity(
+        db_session,
+        animal_code="CAN-001",
+        species="Domestic Dog",
+        verification_status="confirmed",
+        primary_crop_key="reid_crops/can_001_crop.jpg",
+    )
+    leo_001 = _make_identity(
+        db_session,
+        animal_code="LEO-001",
+        species="Indian Leopard",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/leo_001_crop.jpg",
+    )
+    can_emb, can_match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=can_001,
+        crop_key="reid_crops/can_001_crop.jpg",
+        source_type="image",
+    )
+    leo_det = _make_image_detection(
+        db_session, storage, image_key="detections/leo_001_photo.jpg"
+    )
+    leo_emb, leo_match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=leo_001,
+        crop_key="reid_crops/leo_001_crop.jpg",
+        source_type="image",
+        detection_id=leo_det.id,
+    )
+    audit_log_ids = []
+    for idx in range(5):
+        log = IdentityReviewLog(
+            match_id=can_match.id,
+            animal_identity_id=can_001.id,
+            action="confirm",
+            reviewed_by=f"reviewer-{idx}@wicps.local",
+            reason=f"Verified CAN-001 evidence #{idx + 1}",
+        )
+        db_session.add(log)
+        db_session.flush()
+        audit_log_ids.append(log.id)
+    db_session.commit()
+
+    # 1. If a mismatched expected_animal_code (LEO-001) is sent against CAN-001's UUID, reject with 409
+    mismatch_resp = client.delete(
+        f"/api/v1/animal-intelligence/animals/{can_001.id}?expected_animal_code=LEO-001",
+        headers=admin_headers,
+    )
+    assert mismatch_resp.status_code == 409
+    assert "target mismatch" in mismatch_resp.json()["detail"].lower()
+    assert "CAN-001" in mismatch_resp.json()["detail"]
+
+    # 2. Deleting LEO-001 with LEO-001's actual UUID removes ONLY LEO-001 and leaves CAN-001 + 5 audit logs untouched
+    leo_resp = client.delete(
+        f"/api/v1/animal-intelligence/animals/{leo_001.id}?expected_animal_code=LEO-001",
+        headers=admin_headers,
+    )
+    assert leo_resp.status_code == 200, leo_resp.text
+    leo_body = leo_resp.json()
+    assert leo_body["status"] == "deleted"
+    assert leo_body["id"] == str(leo_001.id)
+    assert leo_body["animal_code"] == "LEO-001"
+
+    # 3. Deleting protected CAN-001 remains blocked with HTTP 409 citing 5 audit review log(s)
+    can_resp = client.delete(
+        f"/api/v1/animal-intelligence/animals/{can_001.id}?expected_animal_code=CAN-001",
+        headers=admin_headers,
+    )
+    assert can_resp.status_code == 409
+    can_detail = can_resp.json()["detail"]
+    assert "CAN-001" in can_detail
+    assert "5 audit review log(s)" in can_detail
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, leo_001.id) is None
+    assert db_session.get(AnimalEmbedding, leo_emb.id) is None
+    assert db_session.get(ReidMatch, leo_match.id) is None
+    assert db_session.get(AnimalDetection, leo_det.id) is None
+    assert storage.exists("reid_crops/leo_001_crop.jpg") is False
+    assert storage.exists("detections/leo_001_photo.jpg") is False
+
+    # CAN-001 and all 5 audit review logs MUST remain completely intact
+    assert db_session.get(AnimalIdentity, can_001.id) is not None
+    assert db_session.get(AnimalEmbedding, can_emb.id) is not None
+    assert db_session.get(ReidMatch, can_match.id) is not None
+    for log_id in audit_log_ids:
+        assert db_session.get(IdentityReviewLog, log_id) is not None
+
+
+def test_vercel_frontend_origin_cors_preflight_delete_409_and_429_headers(
+    db_session: Session, tmp_path: Path
+):
+    vercel_origin = "https://wildlife-intelligence-conflict-pred.vercel.app"
+    storage = FilesystemStorageBackend(tmp_path / "storage")
+    settings = make_test_settings(
+        local_storage_dir=str(tmp_path / "storage"),
+        cors_origins=vercel_origin,
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+    )
+    app = create_application(settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_storage_backend] = lambda: storage
+    admin_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='admin')}",
+        "Origin": vercel_origin,
+    }
+
+    protected = _make_identity(
+        db_session,
+        animal_code="CAN-990",
+        species="Domestic Dog",
+        verification_status="confirmed",
+    )
+    _, match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=protected,
+        crop_key="reid_crops/can_990.jpg",
+        source_type="image",
+    )
+    db_session.add(
+        IdentityReviewLog(
+            match_id=match.id,
+            animal_identity_id=protected.id,
+            action="confirm",
+            reviewed_by="admin@wicps.local",
+            reason="Confirmed profile",
+        )
+    )
+    db_session.commit()
+
+    with TestClient(app) as client:
+        # 1. OPTIONS preflight for DELETE with Authorization + Cache-Control succeeds for Vercel origin
+        preflight = client.options(
+            f"/api/v1/animal-intelligence/animals/{protected.id}",
+            headers={
+                "Origin": vercel_origin,
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "Authorization, Cache-Control",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == vercel_origin
+        assert "DELETE" in (preflight.headers.get("access-control-allow-methods") or "")
+        assert preflight.headers.get("access-control-allow-credentials") == "true"
+
+        # 2. HTTP 409 response includes CORS headers so browser reads the exact protection detail
+        conflict = client.delete(
+            f"/api/v1/animal-intelligence/animals/{protected.id}?expected_animal_code=CAN-990",
+            headers=admin_headers,
+        )
+        assert conflict.status_code == 409
+        assert conflict.headers.get("access-control-allow-origin") == vercel_origin
+
+        # 3. Rate-limited HTTP 429 response ALSO includes CORS headers (CORSMiddleware wraps RateLimitMiddleware)
+        client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
+        rate_limited = client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
+        assert rate_limited.status_code == 429
+        assert rate_limited.headers.get("access-control-allow-origin") == vercel_origin
+
+
+
 

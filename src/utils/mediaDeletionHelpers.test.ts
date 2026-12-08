@@ -13,6 +13,7 @@ import {
   getVideoJobDeleteDisabledReason,
   isVideoJobDeletable,
   pruneHistorySelection,
+  resolveIdentityDeleteTarget,
   resolveNextSelectedAnimalId,
   toggleHistorySelection,
   toggleSelectAllHistory,
@@ -320,5 +321,24 @@ test('formatAnimalIdentityDeleteMessage summarizes registry deletion, preserved 
   );
   assert.match(idempotentMsg, /Animal identity "TIG-009" was already deleted/);
 });
+
+test('resolveIdentityDeleteTarget binds strictly to exact UUID and animalCode and never returns another card', () => {
+  const registry = [
+    { id: 'uuid-can-001', animalCode: 'CAN-001', species: 'Domestic Dog' },
+    { id: 'uuid-leo-001', animalCode: 'LEO-001', species: 'Indian Leopard' },
+  ];
+
+  // Selecting LEO-001 resolves strictly to LEO-001's UUID even when CAN-001 is at index 0
+  const leo = resolveIdentityDeleteTarget(registry, 'uuid-leo-001', 'LEO-001');
+  assert.ok(leo);
+  assert.equal(leo.id, 'uuid-leo-001');
+  assert.equal(leo.animalCode, 'LEO-001');
+
+  // Mismatched UUID + animalCode (e.g. CAN-001 UUID paired with LEO-001 label) is rejected
+  assert.equal(resolveIdentityDeleteTarget(registry, 'uuid-can-001', 'LEO-001'), null);
+  assert.equal(resolveIdentityDeleteTarget(registry, 'uuid-missing', 'LEO-001'), null);
+  assert.equal(resolveIdentityDeleteTarget(registry, '', 'LEO-001'), null);
+});
+
 
 

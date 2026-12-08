@@ -137,3 +137,29 @@ test('resolveEnvApiBaseUrl honors localhost VITE_API_BASE_URL locally but uses s
     'https://ais-dev-example.asia-east1.run.app/api/v1'
   );
 });
+
+test('resolveActiveApiBaseUrl ignores stale http://localhost override on deployed HTTPS frontend when HTTPS envUrl exists', () => {
+  const storage = createMemoryStorage();
+  writeSavedApiBaseUrl('http://localhost:8000/api/v1', storage);
+
+  assert.equal(
+    resolveActiveApiBaseUrl({
+      envUrl: 'https://wicps-api.onrender.com/api/v1',
+      storage,
+      pageProtocol: 'https:',
+    }),
+    'https://wicps-api.onrender.com/api/v1'
+  );
+
+  // Explicit HTTPS custom override on deployed HTTPS frontend is still honored
+  writeSavedApiBaseUrl('https://custom-backend.example.com/api/v1', storage);
+  assert.equal(
+    resolveActiveApiBaseUrl({
+      envUrl: 'https://wicps-api.onrender.com/api/v1',
+      storage,
+      pageProtocol: 'https:',
+    }),
+    'https://custom-backend.example.com/api/v1'
+  );
+});
+

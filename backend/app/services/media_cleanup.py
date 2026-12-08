@@ -1786,10 +1786,13 @@ def delete_animal_identity_permanently(
     storage: ObjectStorageBackend,
     settings: Settings,
     reason: str | None = None,
+    expected_animal_code: str | None = None,
 ) -> AnimalIdentityPermanentDeleteResult:
     """Safely validates dependencies and permanently deletes an AnimalIdentity and its exclusive records.
 
     Critical data safety guarantees:
+    - If `expected_animal_code` is provided, verifies it matches `identity.animal_code` before
+      deleting or inspecting dependencies so a mismatched UUID can never target another animal.
     - Blocks deletion with AnimalIdentityDeleteBlockedError (HTTP 409) when the identity is linked
       to GIS sightings, conflict alerts, IoT events, live CCTV events, merged child profiles,
       actively processing video jobs, or is a human-confirmed identity with valid references.
@@ -1823,6 +1826,14 @@ def delete_animal_identity_permanently(
         raise MediaCleanupPermissionError(
             "Insufficient permissions. Only a reviewer, an administrator, or the sole uploader "
             "of this animal's detections can permanently delete this registry profile."
+        )
+
+    expected_code_clean = (expected_animal_code or "").strip().upper()
+    if expected_code_clean and (identity.animal_code or "").strip().upper() != expected_code_clean:
+        raise AnimalIdentityDeleteBlockedError(
+            f"Target mismatch: deletion was requested for {expected_code_clean}, "
+            f"but record ID {animal_id} belongs to {identity.animal_code}. "
+            "Refresh the Unified Animal Registry and retry."
         )
 
     blocking_reasons = _find_identity_blocking_dependencies(db, identity)
@@ -1881,6 +1892,7 @@ def delete_animal_identity_permanently(
             .where(IdentityReviewLog.previous_animal_id == animal_id)
             .values(previous_animal_id=None)
         )
+        db.flush()
 
         # Detach any unrelated matches that merely listed this identity as suggested_animal_id.
         db.execute(

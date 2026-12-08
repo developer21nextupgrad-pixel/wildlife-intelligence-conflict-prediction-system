@@ -1256,9 +1256,14 @@ function getAllowedCorsOrigins(): Set<string> {
   const origins = new Set(
     raw
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => s.trim().replace(/\/+$/, ''))
       .filter(Boolean)
   );
+  const frontendUrl = (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
+  if (frontendUrl && (frontendUrl.startsWith('https://') || frontendUrl.startsWith('http://'))) {
+    origins.add(frontendUrl);
+  }
+  origins.add('https://wildlife-intelligence-conflict-pred.vercel.app');
   if (process.env.NODE_ENV !== 'production') {
     origins.add(`http://localhost:${PORT}`);
     origins.add(`http://127.0.0.1:${PORT}`);
@@ -1271,14 +1276,17 @@ function getAllowedCorsOrigins(): Set<string> {
 const allowedCorsOrigins = getAllowedCorsOrigins();
 
 app.use((req, res, next) => {
-  const origin = req.headers.origin;
+  const origin = req.headers.origin ? req.headers.origin.replace(/\/+$/, '') : undefined;
   if (origin && allowedCorsOrigins.has(origin)) {
     res.header('Access-Control-Allow-Origin', origin);
     res.header('Vary', 'Origin');
     res.header('Access-Control-Allow-Credentials', 'true');
   }
   res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Camera-Key, Idempotency-Key');
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Requested-With, X-Camera-Key, Idempotency-Key, Cache-Control, Pragma'
+  );
   if (req.method === 'OPTIONS') {
     if (origin && !allowedCorsOrigins.has(origin)) {
       return res.sendStatus(403);

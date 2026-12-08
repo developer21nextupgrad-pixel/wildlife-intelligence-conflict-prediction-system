@@ -280,12 +280,13 @@ async function apiRequest<T>(
 
   let response: Response;
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
-  const headers: Record<string, string> = isFormData
-    ? { ...((options.headers as Record<string, string>) || {}) }
-    : {
+  const hasJsonBody = options.body !== undefined && options.body !== null && !isFormData;
+  const headers: Record<string, string> = hasJsonBody
+    ? {
         'Content-Type': 'application/json',
         ...((options.headers as Record<string, string>) || {}),
-      };
+      }
+    : { ...((options.headers as Record<string, string>) || {}) };
   const token = getStoredAuthToken();
   const hasCameraKey = Boolean(headers['X-Camera-Key'] || headers['x-camera-key']);
   if (token && !headers.Authorization && !headers.authorization && !hasCameraKey) {
@@ -1679,11 +1680,22 @@ export const apiBridge = {
 
   async deleteAnimalIdentity(
     animalId: string,
-    reason?: string
+    reasonOrOptions?: string | { reason?: string; expectedAnimalCode?: string }
   ): Promise<AnimalIdentityDeleteResult> {
+    const cleanId = (animalId || '').trim();
+    if (!cleanId) {
+      throw new ApiBridgeError('Missing animal identity UUID for deletion.', 400);
+    }
+    const reason =
+      typeof reasonOrOptions === 'string' ? reasonOrOptions : reasonOrOptions?.reason;
+    const expectedAnimalCode =
+      typeof reasonOrOptions === 'string' ? undefined : reasonOrOptions?.expectedAnimalCode;
     const qs = new URLSearchParams();
     if (reason && reason.trim()) {
       qs.set('reason', reason.trim());
+    }
+    if (expectedAnimalCode && expectedAnimalCode.trim()) {
+      qs.set('expected_animal_code', expectedAnimalCode.trim());
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const dto = await apiRequest<{
@@ -1700,7 +1712,7 @@ export const apiBridge = {
       storage_preserved_reason?: string | null;
       deleted_at: string;
       deleted_by: string;
-    }>(`/animal-intelligence/animals/${animalId}${suffix}`, {
+    }>(`/animal-intelligence/animals/${encodeURIComponent(cleanId)}${suffix}`, {
       method: 'DELETE',
       cache: 'no-store',
     });

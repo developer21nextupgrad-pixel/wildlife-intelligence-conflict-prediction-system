@@ -95,26 +95,6 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(application)
 
-    cors_kwargs: dict = {
-        "allow_origins": settings.cors_origins_list,
-        "allow_origin_regex": (settings.cors_origin_regex or None)
-        if not settings.is_production or (settings.cors_origin_regex or "").strip()
-        else None,
-        "allow_credentials": True,
-        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        "allow_headers": [
-            "Authorization",
-            "Content-Type",
-            "X-Requested-With",
-            "X-Camera-Key",
-            "Idempotency-Key",
-        ],
-    }
-    if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
-        cors_kwargs["allow_private_network"] = not settings.is_production
-
-    application.add_middleware(CORSMiddleware, **cors_kwargs)
-
     limiter = SlidingWindowRateLimiter(
         max_requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
@@ -165,18 +145,42 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
         strict_route_limits=strict_limits,
     )
 
-    @application.middleware("http")
-    async def private_network_access_middleware(request: Request, call_next):
-        response = await call_next(request)
-        if (
-            not settings.is_production
-            and request.method == "OPTIONS"
-            and request.headers.get("access-control-request-private-network", "").lower() == "true"
-            and "access-control-allow-origin" in response.headers
-            and "access-control-allow-private-network" not in response.headers
-        ):
-            response.headers["Access-Control-Allow-Private-Network"] = "true"
-        return response
+    # Register CORSMiddleware AFTER RateLimitMiddleware so CORS is outermost in Starlette's LIFO
+    # middleware stack and attaches Access-Control-Allow-Origin even on 429/409/5xx responses.
+    cors_kwargs: dict = {
+        "allow_origins": settings.cors_origins_list,
+        "allow_origin_regex": (settings.cors_origin_regex or None)
+        if not settings.is_production or (settings.cors_origin_regex or "").strip()
+        else None,
+        "allow_credentials": True,
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        "allow_headers": [
+            "Authorization",
+            "Content-Type",
+            "X-Requested-With",
+            "X-Camera-Key",
+            "Idempotency-Key",
+            "Cache-Control",
+            "Pragma",
+        ],
+    }
+    if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+        cors_kwargs["allow_private_network"] = not settings.is_production
+
+    application.add_middleware(CORSMiddleware, **cors_kwargs)
+
+    if not settings.is_production:
+        @application.middleware("http")
+        async def private_network_access_middleware(request: Request, call_next):
+            response = await call_next(request)
+            if (
+                request.method == "OPTIONS"
+                and request.headers.get("access-control-request-private-network", "").lower() == "true"
+                and "access-control-allow-origin" in response.headers
+                and "access-control-allow-private-network" not in response.headers
+            ):
+                response.headers["Access-Control-Allow-Private-Network"] = "true"
+            return response
 
     application.include_router(api_router, prefix=settings.api_v1_prefix)
     if custom_settings is not None:

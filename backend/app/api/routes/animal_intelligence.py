@@ -803,6 +803,7 @@ def delete_animal_identity_record(
     animal_id: uuid.UUID,
     response: Response,
     reason: str | None = Query(default=None, max_length=255),
+    expected_animal_code: str | None = Query(default=None, max_length=32),
     principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -810,7 +811,8 @@ def delete_animal_identity_record(
 ) -> AnimalIdentityDeleteResponse:
     """Validates dependencies and permanently deletes an AnimalIdentity and its exclusive records.
 
-    Blocks with 409 Conflict when protected operational/confirmed references exist.
+    Blocks with 409 Conflict when protected operational/confirmed references exist or when
+    `expected_animal_code` does not match the target database UUID.
     """
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     try:
@@ -821,6 +823,7 @@ def delete_animal_identity_record(
             storage=storage,
             settings=settings,
             reason=reason,
+            expected_animal_code=expected_animal_code,
         )
     except MediaCleanupPermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc

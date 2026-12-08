@@ -47,7 +47,10 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
 
     database_url: str = "postgresql+psycopg://wicps_user:wicps_dev_password@localhost:5432/wicps"
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "https://wildlife-intelligence-conflict-pred.vercel.app"
+    )
     # Restrictive by default: explicit production/preview origins must be listed via CORS_ORIGINS.
     cors_origin_regex: str = ""
 
@@ -320,10 +323,37 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        origins = [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
+        if self.is_production and "cors_origins" not in self.model_fields_set:
+            origins = ["https://wildlife-intelligence-conflict-pred.vercel.app"]
+        else:
+            origins = [
+                origin.strip().rstrip("/")
+                for origin in self.cors_origins.split(",")
+                if origin.strip()
+            ]
+        if origins and self.frontend_url:
+            cleaned_frontend = self.frontend_url.strip().rstrip("/")
+            if (
+                cleaned_frontend
+                and cleaned_frontend != "*"
+                and (
+                    cleaned_frontend.startswith("https://")
+                    or cleaned_frontend.startswith("http://")
+                )
+                and cleaned_frontend not in origins
+            ):
+                origins.append(cleaned_frontend)
         if origins:
             return origins
-        return [] if self.is_production else ["http://localhost:3000", "http://127.0.0.1:3000"]
+        return (
+            []
+            if self.is_production
+            else [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "https://wildlife-intelligence-conflict-pred.vercel.app",
+            ]
+        )
 
     @property
     def effective_frontend_url(self) -> str:

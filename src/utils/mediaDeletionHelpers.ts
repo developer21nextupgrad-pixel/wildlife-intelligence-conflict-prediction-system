@@ -229,6 +229,25 @@ export function canDeleteAnimalIdentityCard(
   return Boolean(identity.canDelete || isReviewerOrAdmin);
 }
 
+export function resolveIdentityDeleteTarget<T extends Pick<AnimalIdentitySummary, 'id' | 'animalCode'>>(
+  animals: ReadonlyArray<T>,
+  targetId: string | null | undefined,
+  expectedAnimalCode?: string | null
+): T | null {
+  const cleanId = (targetId || '').trim();
+  if (!cleanId) return null;
+  const matched = animals.find((item) => item.id === cleanId);
+  if (!matched) return null;
+  const cleanExpectedCode = (expectedAnimalCode || '').trim().toUpperCase();
+  if (
+    cleanExpectedCode &&
+    (matched.animalCode || '').trim().toUpperCase() !== cleanExpectedCode
+  ) {
+    return null;
+  }
+  return matched;
+}
+
 export function formatAnimalIdentityDeleteMessage(
   res: AnimalIdentityDeleteResult,
   fallbackCode?: string

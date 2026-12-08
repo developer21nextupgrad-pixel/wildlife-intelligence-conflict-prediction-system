@@ -6,7 +6,7 @@ import {
   DetectionSourceType,
   UnifiedDetectionHistoryItem,
 } from '../types';
-import { apiBridge } from '../services/apiBridge';
+import { ApiBridgeError, apiBridge } from '../services/apiBridge';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
 import {
   filterDetectionHistoryBySource,
@@ -21,6 +21,7 @@ import {
   formatAnimalHistoryDeleteMessage,
   formatAnimalIdentityDeleteMessage,
   pruneHistorySelection,
+  resolveIdentityDeleteTarget,
   resolveNextSelectedAnimalId,
   toggleHistorySelection,
   toggleSelectAllHistory,
@@ -112,6 +113,7 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
   const [identityDeleteTarget, setIdentityDeleteTarget] =
     useState<AnimalIdentitySummary | null>(null);
   const [isDeletingIdentity, setIsDeletingIdentity] = useState<boolean>(false);
+  const [deleteConflictBanner, setDeleteConflictBanner] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedAnimalId) {
@@ -124,6 +126,19 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
     setSingleHistoryDeleteTarget(null);
     setClearHistoryScope(null);
   }, [selectedId]);
+
+  // Keep any open identity delete modal strictly synchronized with the live registry list
+  useEffect(() => {
+    if (!identityDeleteTarget || isDeletingIdentity) return;
+    const liveMatch = resolveIdentityDeleteTarget(
+      animals,
+      identityDeleteTarget.id,
+      identityDeleteTarget.animalCode
+    );
+    if (!liveMatch) {
+      setIdentityDeleteTarget(null);
+    }
+  }, [animals, identityDeleteTarget, isDeletingIdentity]);
 
   const loadAnimals = useCallback(
     async (options?: { removedAnimalId?: string | null }): Promise<AnimalIdentitySummary[] | null> => {
@@ -416,15 +431,27 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
 
   const handleConfirmDeleteIdentity = async () => {
     if (!identityDeleteTarget) return;
-    const target = identityDeleteTarget;
+    const target = resolveIdentityDeleteTarget(
+      animals,
+      identityDeleteTarget.id,
+      identityDeleteTarget.animalCode
+    );
+    if (!target) {
+      setIdentityDeleteTarget(null);
+      setError(
+        `Unable to verify target ${identityDeleteTarget.animalCode} in the current registry list. Refresh and retry.`
+      );
+      return;
+    }
     setIsDeletingIdentity(true);
     setError(null);
+    setDeleteConflictBanner(null);
     setNotice(null);
     try {
-      const res = await apiBridge.deleteAnimalIdentity(
-        target.id,
-        'Permanently deleted animal identity from Unified Animal Registry'
-      );
+      const res = await apiBridge.deleteAnimalIdentity(target.id, {
+        reason: `Permanently deleted animal identity ${target.animalCode} from Unified Animal Registry`,
+        expectedAnimalCode: target.animalCode,
+      });
       setIdentityDeleteTarget(null);
       setNotice(formatAnimalIdentityDeleteMessage(res, target.animalCode));
       const refreshedItems = await loadAnimals({ removedAnimalId: target.id });
@@ -435,11 +462,15 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
       onDataChanged?.();
     } catch (err) {
       setIdentityDeleteTarget(null);
-      setError(
+      const errMsg =
         err instanceof Error
           ? err.message
-          : `Failed to permanently delete animal identity ${target.animalCode}.`
-      );
+          : `Failed to permanently delete animal identity ${target.animalCode}.`;
+      if (err instanceof ApiBridgeError && err.status === 409) {
+        setDeleteConflictBanner(errMsg);
+      } else {
+        setError(errMsg);
+      }
     } finally {
       setIsDeletingIdentity(false);
     }
@@ -572,9 +603,46 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
         </div>
       )}
 
+      {deleteConflictBanner && (
+        <div
+          role="alert"
+          data-testid="animal-identity-delete-conflict-banner"
+          className="bg-amber-950/60 border border-amber-700/80 rounded-xl p-3 text-xs text-amber-100 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold text-amber-200">
+                Deletion Blocked — Protected Operational or Audit Record (HTTP 409)
+              </div>
+              <p className="text-amber-100/90 leading-relaxed">{deleteConflictBanner}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteConflictBanner(null)}
+            className="text-amber-300 hover:text-white shrink-0"
+            aria-label="Dismiss protection notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {error && (
-        <div role="alert" className="bg-red-950/60 border border-red-800 rounded-xl p-3 text-xs text-red-200">
-          {error}
+        <div
+          role="alert"
+          className="bg-red-950/60 border border-red-800 rounded-xl p-3 text-xs text-red-200 flex items-start justify-between gap-3"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-red-300 hover:text-white shrink-0"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -629,7 +697,13 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedId(a.id)}
+                      onClick={() => {
+                        setSelectedId(a.id);
+                        setError(null);
+                        setDeleteConflictBanner(null);
+                        setNotice(null);
+                        setIdentityDeleteTarget(null);
+                      }}
                       aria-label={`View profile for ${a.animalCode} (${a.species})`}
                       className="w-full text-left p-3 rounded-xl flex items-center gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
                     >
@@ -694,13 +768,23 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          const resolved = resolveIdentityDeleteTarget(
+                            animals,
+                            a.id,
+                            a.animalCode
+                          );
+                          if (!resolved) return;
                           setError(null);
-                          setIdentityDeleteTarget(a);
+                          setDeleteConflictBanner(null);
+                          setNotice(null);
+                          setIdentityDeleteTarget({ ...resolved });
                         }}
                         disabled={isDeletingIdentity}
                         title={`Permanently delete ${a.animalCode} (${a.species})`}
                         aria-label={`Permanently delete animal profile ${a.animalCode} (${a.species})`}
                         data-testid={`delete-animal-identity-${a.id}`}
+                        data-animal-id={a.id}
+                        data-animal-code={a.animalCode}
                         className="absolute bottom-2.5 right-2.5 z-10 inline-flex items-center justify-center w-7 h-7 rounded-lg border border-red-500/25 bg-red-500/10 text-red-400 hover:bg-red-500/20 hover:border-red-500/50 hover:text-red-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 transition disabled:opacity-40"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -1457,6 +1541,9 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                       identityDeleteTarget.totalSightings || 0
                     )}{' '}
                     events · {identityDeleteTarget.referenceImageCount} refs)
+                  </p>
+                  <p className="text-[10px] font-mono text-slate-500 mt-0.5 break-all">
+                    Record UUID: {identityDeleteTarget.id}
                   </p>
                 </div>
               </div>

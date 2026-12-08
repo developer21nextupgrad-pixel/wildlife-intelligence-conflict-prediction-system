@@ -168,14 +168,38 @@ export function resolveEnvApiBaseUrl(options?: {
 export function resolveActiveApiBaseUrl(options?: {
   envUrl?: string | null;
   storage?: StorageLike | null;
+  pageProtocol?: string | null;
 }): string {
   const storage = options?.storage !== undefined ? options.storage : getDefaultStorage();
   const saved = readSavedApiBaseUrl(storage);
+  const envNormalized = normalizeApiBaseUrl(options?.envUrl, '');
+  const hasValidHttpsEnv =
+    Boolean(envNormalized) &&
+    isValidHttpApiUrl(envNormalized) &&
+    envNormalized.startsWith('https://') &&
+    !isLocalhostUrl(envNormalized);
+
+  const effectiveProtocol =
+    options?.pageProtocol !== undefined
+      ? options.pageProtocol
+      : typeof window !== 'undefined'
+        ? window.location?.protocol
+        : null;
+
   if (saved) {
+    // On a deployed HTTPS frontend (e.g. Vercel), ignore a stale http://localhost localStorage
+    // override when a valid production HTTPS backend URL is configured, preventing Mixed Content errors.
+    if (
+      effectiveProtocol === 'https:' &&
+      saved.startsWith('http://') &&
+      isLocalhostUrl(saved) &&
+      hasValidHttpsEnv
+    ) {
+      return envNormalized;
+    }
     return saved;
   }
 
-  const envNormalized = normalizeApiBaseUrl(options?.envUrl, '');
   if (envNormalized && isValidHttpApiUrl(envNormalized)) {
     return envNormalized;
   }
