@@ -19,6 +19,7 @@ import {
   formatAnimalHistoryClearMessage,
   formatAnimalHistoryDeleteMessage,
   pruneHistorySelection,
+  resolveNextSelectedAnimalId,
   toggleHistorySelection,
   toggleSelectAllHistory,
 } from '../utils/mediaDeletionHelpers';
@@ -117,46 +118,54 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
     setClearHistoryScope(null);
   }, [selectedId]);
 
-  const loadAnimals = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiBridge.getAnimalIdentities({
-        page: 1,
-        pageSize: 50,
-        species: speciesFilter,
-        source: sourceFilter,
-        verificationStatus: verificationFilter,
-        location: locationFilter,
-        dateFrom,
-        dateTo,
-        search,
-      });
-      setAnimals(res.items);
-      setTotal(res.total);
-      setSelectedId((prev) => {
-        if (prev && res.items.some((a) => a.id === prev)) return prev;
-        if (selectedAnimalId && prev === selectedAnimalId) return prev;
-        return res.items[0]?.id || null;
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load animal registry.');
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    search,
-    speciesFilter,
-    sourceFilter,
-    verificationFilter,
-    locationFilter,
-    dateFrom,
-    dateTo,
-    selectedAnimalId,
-  ]);
+  const loadAnimals = useCallback(
+    async (options?: { removedAnimalId?: string | null }): Promise<AnimalIdentitySummary[] | null> => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await apiBridge.getAnimalIdentities({
+          page: 1,
+          pageSize: 50,
+          species: speciesFilter,
+          source: sourceFilter,
+          verificationStatus: verificationFilter,
+          location: locationFilter,
+          dateFrom,
+          dateTo,
+          search,
+        });
+        setAnimals(res.items);
+        setTotal(res.total);
+        if (res.items.length === 0) {
+          setSelectedId(null);
+          setDetail(null);
+          setSightings([]);
+        } else {
+          setSelectedId((prev) =>
+            resolveNextSelectedAnimalId(prev, res.items, options?.removedAnimalId)
+          );
+        }
+        return res.items;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load animal registry.');
+        return null;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      search,
+      speciesFilter,
+      sourceFilter,
+      verificationFilter,
+      locationFilter,
+      dateFrom,
+      dateTo,
+    ]
+  );
 
   useEffect(() => {
-    loadAnimals();
+    void loadAnimals();
   }, [loadAnimals]);
 
   const loadSelectedDetail = useCallback(async (id: string) => {
@@ -313,12 +322,13 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
 
   const handleConfirmSingleHistoryDelete = async () => {
     if (!detail || !singleHistoryDeleteTarget) return;
+    const targetAnimalId = detail.id;
     setIsDeletingHistory(true);
     setError(null);
     setNotice(null);
     try {
       const res = await apiBridge.deleteAnimalHistoryItem(
-        detail.id,
+        targetAnimalId,
         singleHistoryDeleteTarget.id,
         'Permanently deleted detection history record from animal profile'
       );
@@ -327,7 +337,19 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
         prev.filter((id) => id !== singleHistoryDeleteTarget.id)
       );
       setNotice(formatAnimalHistoryDeleteMessage(res));
-      await Promise.all([loadSelectedDetail(detail.id), loadAnimals()]);
+      const identityRemoved = Boolean(res.identityRemoved || !res.preservedIdentity);
+      const refreshedItems = await loadAnimals({
+        removedAnimalId: identityRemoved ? targetAnimalId : null,
+      });
+      const stillInRegistry =
+        !identityRemoved &&
+        (refreshedItems ? refreshedItems.some((item) => item.id === targetAnimalId) : true);
+      if (stillInRegistry) {
+        await loadSelectedDetail(targetAnimalId);
+      } else if (!refreshedItems || refreshedItems.length === 0) {
+        setDetail(null);
+        setSightings([]);
+      }
       onDataChanged?.();
     } catch (err) {
       setError(
@@ -341,13 +363,14 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
 
   const handleConfirmClearHistory = async () => {
     if (!detail || !clearHistoryScope) return;
+    const targetAnimalId = detail.id;
     setIsDeletingHistory(true);
     setError(null);
     setNotice(null);
     try {
       const visibleIds = filteredHistory.map((item) => item.id);
       const effectiveSelected = pruneHistorySelection(selectedHistoryIds, visibleIds);
-      const res = await apiBridge.clearAnimalIdentityHistory(detail.id, {
+      const res = await apiBridge.clearAnimalIdentityHistory(targetAnimalId, {
         historyItemIds: clearHistoryScope === 'selected' ? effectiveSelected : [],
         clearAll: clearHistoryScope === 'all',
         sourceType:
@@ -362,7 +385,19 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
       setClearHistoryScope(null);
       setSelectedHistoryIds([]);
       setNotice(formatAnimalHistoryClearMessage(res));
-      await Promise.all([loadSelectedDetail(detail.id), loadAnimals()]);
+      const identityRemoved = Boolean(res.identityRemoved || !res.preservedIdentity);
+      const refreshedItems = await loadAnimals({
+        removedAnimalId: identityRemoved ? targetAnimalId : null,
+      });
+      const stillInRegistry =
+        !identityRemoved &&
+        (refreshedItems ? refreshedItems.some((item) => item.id === targetAnimalId) : true);
+      if (stillInRegistry) {
+        await loadSelectedDetail(targetAnimalId);
+      } else if (!refreshedItems || refreshedItems.length === 0) {
+        setDetail(null);
+        setSightings([]);
+      }
       onDataChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to clear detection history.');
@@ -427,7 +462,7 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={loadAnimals}
+            onClick={() => void loadAnimals()}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-semibold text-slate-200 transition self-start md:self-auto"
           >
@@ -523,8 +558,20 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
               <span>Loading individual profiles...</span>
             </div>
           ) : animals.length === 0 ? (
-            <div className="py-10 text-center text-xs text-slate-400 bg-slate-950/50 rounded-xl border border-slate-800 px-4">
-              No individual animal identities match the active filters. Upload an animal photo, analyze a video, or start a live CCTV camera to assign identities.
+            <div
+              data-testid="animal-registry-empty-state"
+              className="py-10 text-center bg-slate-950/50 rounded-xl border border-slate-800 px-4 space-y-1.5"
+            >
+              <div className="text-xs font-semibold text-slate-200">
+                {hasActiveFilters
+                  ? 'No animal records match the active filters.'
+                  : 'No animal records available'}
+              </div>
+              <p className="text-[11px] text-slate-400">
+                {hasActiveFilters
+                  ? 'Adjust or reset your search filters to view registered wildlife profiles.'
+                  : 'Upload an animal photo, analyze a video, or start a live CCTV camera to register individual wildlife profiles.'}
+              </p>
             </div>
           ) : (
             <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1" data-testid="animal-registry-list">
@@ -609,7 +656,9 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
             </div>
           ) : !detail ? (
             <div className="py-16 text-center text-xs text-slate-400">
-              Select an animal identity from the registry to inspect its unified cross-source history, reference crops, sightings, and review logs.
+              {animals.length === 0 && !loading
+                ? 'No animal records available'
+                : 'Select an animal identity from the registry to inspect its unified cross-source history, reference crops, sightings, and review logs.'}
             </div>
           ) : (
             <div className="space-y-5" data-testid="animal-identity-detail">
@@ -1204,8 +1253,8 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
             </div>
 
             <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-xs text-emerald-200/90 leading-relaxed">
-              The unified animal identity <strong className="font-mono text-emerald-100">{detail.animalCode}</strong>,
-              linked sightings, alerts, CCTV events, compliance audit logs, and shared media assets remain preserved.
+              Confirmed identities, linked sightings, alerts, CCTV events, compliance audit logs, and shared media assets remain preserved. If{' '}
+              <strong className="font-mono text-emerald-100">{detail.animalCode}</strong> is an unreferenced provisional profile with no remaining detections, its empty card is removed from the registry.
             </div>
 
             <div className="flex justify-end gap-2 pt-1">
@@ -1279,10 +1328,8 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
             </div>
 
             <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-xs text-emerald-200/90 leading-relaxed">
-              Clearing history does <strong className="text-white">not</strong> delete the animal
-              identity <strong className="font-mono text-emerald-100">{detail.animalCode}</strong>.
-              Unrelated animals, sightings, alerts, CCTV events, compliance audit logs, and shared
-              media files remain intact.
+              Confirmed identities, unrelated animals, sightings, alerts, CCTV events, compliance audit logs, and shared media files remain intact. If{' '}
+              <strong className="font-mono text-emerald-100">{detail.animalCode}</strong> is a provisional profile left with zero valid detections and no remaining references, its empty card is removed from the registry.
             </div>
 
             <div className="flex justify-end gap-2 pt-1">

@@ -9,6 +9,7 @@ import {
   getVideoJobDeleteDisabledReason,
   isVideoJobDeletable,
   pruneHistorySelection,
+  resolveNextSelectedAnimalId,
   toggleHistorySelection,
   toggleSelectAllHistory,
 } from './mediaDeletionHelpers';
@@ -45,6 +46,14 @@ test('history selection helpers toggle, select-all, and prune safely', () => {
   assert.deepEqual(toggleSelectAllHistory(['h1'], []), []);
 
   assert.deepEqual(pruneHistorySelection(['h1', 'h2', 'stale'], ['h2', 'h3']), ['h2']);
+});
+
+test('resolveNextSelectedAnimalId drops removed empty cards and falls back cleanly', () => {
+  assert.equal(resolveNextSelectedAnimalId('a1', [{ id: 'a1' }, { id: 'a2' }]), 'a1');
+  assert.equal(resolveNextSelectedAnimalId('a1', [{ id: 'a2' }]), 'a2');
+  assert.equal(resolveNextSelectedAnimalId('a1', [{ id: 'a1' }, { id: 'a2' }], 'a1'), 'a2');
+  assert.equal(resolveNextSelectedAnimalId('a1', []), null);
+  assert.equal(resolveNextSelectedAnimalId(null, [{ id: 'a2' }]), 'a2');
 });
 
 test('formatters accurately describe permanent deletion, preserved shared media, and retry queues', () => {
@@ -86,6 +95,7 @@ test('formatters accurately describe permanent deletion, preserved shared media,
     animalCode: 'TIG-001',
     historyItemId: 'h1',
     preservedIdentity: true,
+    identityRemoved: false,
     remainingHistoryCount: 2,
     updatedReferenceImageCount: 2,
     updatedTotalSightings: 2,
@@ -98,6 +108,24 @@ test('formatters accurately describe permanent deletion, preserved shared media,
   assert.match(singleHistoryMsg, /TIG-001/);
   assert.match(singleHistoryMsg, /animal identity preserved/i);
 
+  const removedSingleMsg = formatAnimalHistoryDeleteMessage({
+    status: 'deleted',
+    animalId: 'a2',
+    animalCode: 'TIG-002',
+    historyItemId: 'h2',
+    preservedIdentity: false,
+    identityRemoved: true,
+    remainingHistoryCount: 0,
+    updatedReferenceImageCount: 0,
+    updatedTotalSightings: 0,
+    storageObjectsCleaned: 1,
+    storageObjectsPreserved: 0,
+    storageCleanupFailed: 0,
+    deletedAt: '2026-12-07T00:00:00Z',
+    deletedBy: 'admin@wicps.local',
+  });
+  assert.match(removedSingleMsg, /removed the empty provisional profile/i);
+
   const clearHistoryMsg = formatAnimalHistoryClearMessage({
     status: 'cleared',
     animalId: 'a1',
@@ -105,6 +133,7 @@ test('formatters accurately describe permanent deletion, preserved shared media,
     clearedCount: 3,
     skippedUnauthorizedCount: 1,
     preservedIdentity: true,
+    identityRemoved: false,
     remainingHistoryCount: 1,
     updatedReferenceImageCount: 1,
     updatedTotalSightings: 1,
@@ -117,4 +146,24 @@ test('formatters accurately describe permanent deletion, preserved shared media,
   assert.match(clearHistoryMsg, /Cleared 3 detection history records from TIG-001/);
   assert.match(clearHistoryMsg, /animal identity preserved/i);
   assert.match(clearHistoryMsg, /Skipped 1 record/);
+
+  const removedClearMsg = formatAnimalHistoryClearMessage({
+    status: 'cleared',
+    animalId: 'a3',
+    animalCode: 'TIG-003',
+    clearedCount: 2,
+    skippedUnauthorizedCount: 0,
+    preservedIdentity: false,
+    identityRemoved: true,
+    remainingHistoryCount: 0,
+    updatedReferenceImageCount: 0,
+    updatedTotalSightings: 0,
+    storageObjectsCleaned: 2,
+    storageObjectsPreserved: 0,
+    storageCleanupFailed: 0,
+    deletedAt: '2026-12-07T00:00:00Z',
+    deletedBy: 'admin@wicps.local',
+  });
+  assert.match(removedClearMsg, /Cleared 2 detection history records from TIG-003/);
+  assert.match(removedClearMsg, /removed the empty provisional profile/i);
 });

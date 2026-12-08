@@ -59,6 +59,7 @@ def _make_identity(
     *,
     animal_code: str = "TIG-101",
     species: str = "Bengal Tiger",
+    verification_status: str = "auto_matched",
     primary_crop_key: str | None = None,
     total_sightings: int = 1,
     reference_image_count: int = 1,
@@ -69,7 +70,7 @@ def _make_identity(
         species=species,
         species_prefix="TIG",
         status="active",
-        verification_status="auto_matched",
+        verification_status=verification_status,
         primary_crop_object_key=primary_crop_key,
         first_seen_at=now,
         last_seen_at=now,
@@ -703,3 +704,208 @@ def test_rbac_blocks_unauthorized_operator_from_deleting_others_records(
     )
     assert db_session.execute(select(AnimalDetection).where(AnimalDetection.id == det.id)).scalar_one() is not None
     assert storage.exists("detections/owned.jpg") is True
+
+
+def test_deleting_all_detections_for_provisional_animal_removes_empty_card_and_identity(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    # 1. Provisional animal cleared via Clear History -> removed from DB & registry list
+    prov_clear = _make_identity(
+        db_session,
+        animal_code="TIG-601",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/prov_clear.jpg",
+    )
+    det_clear = _make_image_detection(db_session, storage, image_key="detections/prov_clear.jpg")
+    _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=prov_clear,
+        crop_key="reid_crops/prov_clear.jpg",
+        detection_id=det_clear.id,
+    )
+
+    # 2. Provisional animal whose sole image detection is permanently deleted -> removed from DB & registry
+    prov_img = _make_identity(
+        db_session,
+        animal_code="TIG-602",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/prov_img.jpg",
+    )
+    det_img = _make_image_detection(db_session, storage, image_key="detections/prov_img.jpg")
+    _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=prov_img,
+        crop_key="reid_crops/prov_img.jpg",
+        detection_id=det_img.id,
+    )
+    db_session.commit()
+
+    before_list = client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
+    assert before_list.status_code == 200
+    assert before_list.json()["total"] == 2
+
+    clear_resp = client.post(
+        f"/api/v1/animal-intelligence/animals/{prov_clear.id}/history/clear",
+        json={"clear_all": True},
+        headers=admin_headers,
+    )
+    assert clear_resp.status_code == 200, clear_resp.text
+    clear_body = clear_resp.json()
+    assert clear_body["cleared_count"] == 1
+    assert clear_body["identity_removed"] is True
+    assert clear_body["preserved_identity"] is False
+
+    img_del_resp = client.delete(
+        f"/api/v1/detections/{det_img.id}?permanent=true",
+        headers=admin_headers,
+    )
+    assert img_del_resp.status_code == 200, img_del_resp.text
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, prov_clear.id) is None
+    assert db_session.get(AnimalIdentity, prov_img.id) is None
+
+    after_list = client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
+    assert after_list.status_code == 200
+    assert after_list.json()["total"] == 0
+    assert after_list.json()["items"] == []
+
+
+def test_partial_deletion_keeps_card_with_updated_counts_and_preserves_referenced_and_confirmed_identities(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    # A. Provisional animal with 2 detections -> deleting 1 keeps card with updated count (1)
+    partial_animal = _make_identity(
+        db_session,
+        animal_code="TIG-701",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/p1.jpg",
+        total_sightings=2,
+        reference_image_count=2,
+    )
+    emb_p1, _, _ = _make_embedding_and_match(
+        db_session, storage, identity=partial_animal, crop_key="reid_crops/p1.jpg"
+    )
+    _make_embedding_and_match(
+        db_session, storage, identity=partial_animal, crop_key="reid_crops/p2.jpg"
+    )
+
+    # B. Provisional animal referenced by a GIS Sighting & Alert -> preserved in DB & registry after Clear History
+    referenced_animal = _make_identity(
+        db_session,
+        animal_code="ELE-702",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/ref_ele.jpg",
+    )
+    _make_embedding_and_match(
+        db_session, storage, identity=referenced_animal, crop_key="reid_crops/ref_ele.jpg"
+    )
+    sighting = Sighting(
+        sighting_code="SGT-REG-702",
+        species="Asian Elephant",
+        timestamp=datetime.now(timezone.utc),
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        location_name="Bandipur Edge",
+        forest_range="Bandipur",
+        observation_details="Verified sighting",
+        observer_name="Ranger B",
+        observer_role="RFO",
+        animal_identity_id=referenced_animal.id,
+    )
+    alert = Alert(
+        title="Elephant boundary alert",
+        message="Movement near corridor",
+        severity="High",
+        species="Asian Elephant",
+        affected_village="Mangala",
+        district="Bandipur Division",
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        alert_time="Just now",
+        triggered_at=datetime.now(timezone.utc),
+        animal_identity_id=referenced_animal.id,
+    )
+    db_session.add_all([sighting, alert])
+
+    # C. Confirmed animal -> NEVER removed even if history is cleared; remains visible in registry
+    confirmed_animal = _make_identity(
+        db_session,
+        animal_code="TIG-703",
+        verification_status="confirmed",
+        primary_crop_key="reid_crops/conf_tig.jpg",
+    )
+    _make_embedding_and_match(
+        db_session, storage, identity=confirmed_animal, crop_key="reid_crops/conf_tig.jpg"
+    )
+
+    # D. Pre-existing empty provisional animal (0 events, 0 refs, 0 sightings) -> excluded from registry list
+    empty_orphan = _make_identity(
+        db_session,
+        animal_code="TIG-704",
+        verification_status="provisional",
+        primary_crop_key=None,
+        total_sightings=0,
+        reference_image_count=0,
+    )
+    db_session.commit()
+
+    # Delete only 1 of 2 detections for partial_animal
+    del_one = client.delete(
+        f"/api/v1/animal-intelligence/animals/{partial_animal.id}/history/{emb_p1.id}",
+        headers=admin_headers,
+    )
+    assert del_one.status_code == 200, del_one.text
+    assert del_one.json()["identity_removed"] is False
+    assert del_one.json()["preserved_identity"] is True
+    assert del_one.json()["remaining_history_count"] == 1
+    assert del_one.json()["updated_reference_image_count"] == 1
+
+    # Clear all history for referenced_animal -> preserved because Sighting & Alert still reference it
+    clear_ref = client.post(
+        f"/api/v1/animal-intelligence/animals/{referenced_animal.id}/history/clear",
+        json={"clear_all": True},
+        headers=admin_headers,
+    )
+    assert clear_ref.status_code == 200, clear_ref.text
+    assert clear_ref.json()["identity_removed"] is False
+    assert clear_ref.json()["preserved_identity"] is True
+
+    # Clear all history for confirmed_animal -> preserved because verification_status == 'confirmed'
+    clear_conf = client.post(
+        f"/api/v1/animal-intelligence/animals/{confirmed_animal.id}/history/clear",
+        json={"clear_all": True},
+        headers=admin_headers,
+    )
+    assert clear_conf.status_code == 200, clear_conf.text
+    assert clear_conf.json()["identity_removed"] is False
+    assert clear_conf.json()["preserved_identity"] is True
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, partial_animal.id) is not None
+    assert db_session.get(AnimalIdentity, referenced_animal.id) is not None
+    assert db_session.get(AnimalIdentity, confirmed_animal.id) is not None
+    # Pre-existing empty orphan is NOT auto-deleted on GET reads, only excluded from the registry list
+    assert db_session.get(AnimalIdentity, empty_orphan.id) is not None
+
+    reg_resp = client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
+    assert reg_resp.status_code == 200
+    reg_body = reg_resp.json()
+    codes = {item["animal_code"] for item in reg_body["items"]}
+    assert reg_body["total"] == 3
+    assert codes == {"TIG-701", "ELE-702", "TIG-703"}
+    assert "TIG-704" not in codes
+    partial_card = next(item for item in reg_body["items"] if item["animal_code"] == "TIG-701")
+    assert partial_card["reference_image_count"] == 1
+

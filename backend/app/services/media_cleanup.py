@@ -21,6 +21,7 @@ from app.models import (
     CctvCamera,
     CctvDetectionEvent,
     IdentityReviewLog,
+    IotEventRecord,
     ReidMatch,
     Sighting,
     VideoDetectionEvent,
@@ -31,6 +32,7 @@ from app.services.storage import ObjectStorageBackend, validate_object_key
 logger = logging.getLogger("wicps.media_cleanup")
 
 ACTIVE_VIDEO_JOB_STATUSES = frozenset({"queued", "processing"})
+CONFIRMED_VERIFICATION_STATUSES = frozenset({"confirmed", "verified"})
 _RETRY_QUEUE_FILENAME = "_cleanup_retry_queue.jsonl"
 _retry_queue_lock = threading.Lock()
 
@@ -103,6 +105,7 @@ class AnimalHistoryCleanupResult:
     cleared_count: int
     skipped_unauthorized_count: int
     preserved_identity: bool
+    identity_removed: bool
     remaining_history_count: int
     updated_reference_image_count: int
     updated_total_sightings: int
@@ -491,6 +494,73 @@ def recalculate_animal_identity_metrics(
     return identity
 
 
+def is_identity_removable_empty_provisional(
+    db: Session,
+    identity: AnimalIdentity,
+) -> bool:
+    """Returns True ONLY if an AnimalIdentity is an unconfirmed provisional/empty record with zero remaining references.
+
+    Always preserves:
+    - Confirmed/verified identities (`verification_status` in {'confirmed', 'verified'})
+    - Merged identities or canonical identities referenced by merged child profiles
+    - Identities with any remaining embedding, Re-ID match, sighting, alert, CCTV event,
+      video detection event, IoT event, compliance review log, or primary crop reference.
+    """
+    if (identity.status or "").strip().lower() == "merged":
+        return False
+    if (identity.verification_status or "").strip().lower() in CONFIRMED_VERIFICATION_STATUSES:
+        return False
+    if identity.primary_crop_object_key:
+        return False
+
+    identity_id = identity.id
+    reference_checks = (
+        select(1).where(AnimalEmbedding.animal_identity_id == identity_id).limit(1),
+        select(1)
+        .where(
+            or_(
+                ReidMatch.matched_animal_id == identity_id,
+                ReidMatch.suggested_animal_id == identity_id,
+            )
+        )
+        .limit(1),
+        select(1).where(Sighting.animal_identity_id == identity_id).limit(1),
+        select(1).where(Alert.animal_identity_id == identity_id).limit(1),
+        select(1).where(CctvDetectionEvent.animal_identity_id == identity_id).limit(1),
+        select(1).where(VideoDetectionEvent.animal_identity_id == identity_id).limit(1),
+        select(1).where(IotEventRecord.animal_identity_id == identity_id).limit(1),
+        select(1)
+        .where(
+            or_(
+                IdentityReviewLog.animal_identity_id == identity_id,
+                IdentityReviewLog.previous_animal_id == identity_id,
+            )
+        )
+        .limit(1),
+        select(1).where(AnimalIdentity.merged_into_identity_id == identity_id).limit(1),
+    )
+    for query in reference_checks:
+        if db.execute(query).first() is not None:
+            return False
+
+    return True
+
+
+def cleanup_empty_provisional_identity_if_unreferenced(
+    db: Session,
+    identity_id: uuid.UUID,
+) -> bool:
+    """Safely removes an empty, unreferenced provisional AnimalIdentity inside the active transaction."""
+    identity = db.get(AnimalIdentity, identity_id)
+    if identity is None:
+        return False
+    if not is_identity_removable_empty_provisional(db, identity):
+        return False
+    db.delete(identity)
+    db.flush()
+    return True
+
+
 def execute_post_commit_storage_cleanup(
     storage: ObjectStorageBackend,
     settings: Settings,
@@ -657,6 +727,9 @@ def delete_image_detection_permanently(
         for identity_id in affected_identity_ids:
             recalculate_animal_identity_metrics(db, identity_id)
         db.flush()
+
+        for identity_id in affected_identity_ids:
+            cleanup_empty_provisional_identity_if_unreferenced(db, identity_id)
 
         # Evaluate storage references AFTER staging all DB deletions and metric updates.
         if source_image_key:
@@ -839,6 +912,9 @@ def delete_video_detection_job_permanently(
             recalculate_animal_identity_metrics(db, identity_id)
         db.flush()
 
+        for identity_id in affected_identity_ids:
+            cleanup_empty_provisional_identity_if_unreferenced(db, identity_id)
+
         for key in [*candidate_video_keys, *candidate_crop_keys]:
             if key in preserved_keys:
                 continue
@@ -911,6 +987,7 @@ def delete_animal_history_items(
     now = datetime.now(timezone.utc)
     _ = reason
 
+    animal_code = identity.animal_code
     stmt = select(AnimalEmbedding).where(AnimalEmbedding.animal_identity_id == animal_id)
     if source_type and source_type.strip().lower() in {"image", "video", "cctv"}:
         stmt = stmt.where(AnimalEmbedding.source_type == source_type.strip().lower())
@@ -919,10 +996,11 @@ def delete_animal_history_items(
         if not requested_ids:
             return AnimalHistoryCleanupResult(
                 animal_id=animal_id,
-                animal_code=identity.animal_code,
+                animal_code=animal_code,
                 cleared_count=0,
                 skipped_unauthorized_count=0,
                 preserved_identity=True,
+                identity_removed=False,
                 remaining_history_count=int(
                     db.execute(
                         select(func.count(AnimalEmbedding.id)).where(
@@ -975,15 +1053,33 @@ def delete_animal_history_items(
             ).scalar_one()
             or 0
         )
+        identity_removed = False
+        updated_ref_count = identity.reference_image_count
+        updated_total_sightings = identity.total_sightings
+        if clear_all and source_type is None and skipped_unauthorized == 0 and remaining_count == 0:
+            try:
+                recalculate_animal_identity_metrics(db, animal_id)
+                db.flush()
+                updated_ref_count = identity.reference_image_count
+                updated_total_sightings = identity.total_sightings
+                identity_removed = cleanup_empty_provisional_identity_if_unreferenced(
+                    db, animal_id
+                )
+                if identity_removed:
+                    db.commit()
+            except Exception:
+                db.rollback()
+                raise
         return AnimalHistoryCleanupResult(
             animal_id=animal_id,
-            animal_code=identity.animal_code,
+            animal_code=animal_code,
             cleared_count=0,
             skipped_unauthorized_count=skipped_unauthorized,
-            preserved_identity=True,
+            preserved_identity=not identity_removed,
+            identity_removed=identity_removed,
             remaining_history_count=remaining_count,
-            updated_reference_image_count=identity.reference_image_count,
-            updated_total_sightings=identity.total_sightings,
+            updated_reference_image_count=updated_ref_count,
+            updated_total_sightings=updated_total_sightings,
             storage_objects_cleaned=0,
             storage_objects_preserved=0,
             storage_cleanup_failed=0,
@@ -1062,9 +1158,13 @@ def delete_animal_history_items(
             db.delete(emb)
         db.flush()
 
-        # Recalculate identity counters/cover crop; NEVER delete AnimalIdentity!
+        # Recalculate identity counters/cover crop, then safely remove only if empty & unreferenced provisional.
         recalculate_animal_identity_metrics(db, animal_id)
         db.flush()
+
+        updated_ref_count = identity.reference_image_count
+        updated_total_sightings = identity.total_sightings
+        identity_removed = cleanup_empty_provisional_identity_if_unreferenced(db, animal_id)
 
         for crop_key in candidate_crop_keys:
             if crop_key in preserved_keys:
@@ -1098,26 +1198,28 @@ def delete_animal_history_items(
     )
 
     logger.info(
-        "Cleared animal history animal=%s (%s) actor=%s cleared=%d skipped=%d remaining=%d storage_cleaned=%d preserved=%d failed=%d",
-        identity.animal_code,
+        "Cleared animal history animal=%s (%s) actor=%s cleared=%d skipped=%d remaining=%d identity_removed=%s storage_cleaned=%d preserved=%d failed=%d",
+        animal_code,
         animal_id,
         principal.audit_label,
         len(eligible),
         skipped_unauthorized,
         remaining_count,
+        identity_removed,
         storage_outcome.cleaned_count,
         storage_outcome.preserved_count,
         storage_outcome.failed_count,
     )
     return AnimalHistoryCleanupResult(
         animal_id=animal_id,
-        animal_code=identity.animal_code,
+        animal_code=animal_code,
         cleared_count=len(eligible),
         skipped_unauthorized_count=skipped_unauthorized,
-        preserved_identity=True,
+        preserved_identity=not identity_removed,
+        identity_removed=identity_removed,
         remaining_history_count=remaining_count,
-        updated_reference_image_count=identity.reference_image_count,
-        updated_total_sightings=identity.total_sightings,
+        updated_reference_image_count=updated_ref_count,
+        updated_total_sightings=updated_total_sightings,
         storage_objects_cleaned=storage_outcome.cleaned_count,
         storage_objects_preserved=storage_outcome.preserved_count,
         storage_cleanup_failed=storage_outcome.failed_count,

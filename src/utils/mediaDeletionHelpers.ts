@@ -103,9 +103,27 @@ export function formatVideoDeleteSuccessMessage(
   return parts.join(' ');
 }
 
+export function resolveNextSelectedAnimalId(
+  currentSelectedId: string | null,
+  refreshedItems: ReadonlyArray<{ id: string }>,
+  removedAnimalId?: string | null
+): string | null {
+  const candidates = removedAnimalId
+    ? refreshedItems.filter((item) => item.id !== removedAnimalId)
+    : refreshedItems;
+  if (candidates.length === 0) return null;
+  if (currentSelectedId && candidates.some((item) => item.id === currentSelectedId)) {
+    return currentSelectedId;
+  }
+  return candidates[0].id;
+}
+
 export function formatAnimalHistoryDeleteMessage(res: AnimalHistoryDeleteResult): string {
+  const identityRemoved = Boolean(res.identityRemoved || !res.preservedIdentity);
   const parts: string[] = [
-    `Permanently deleted 1 detection history record from ${res.animalCode} (animal identity preserved).`,
+    identityRemoved
+      ? `Permanently deleted the last detection record from ${res.animalCode} and removed the empty provisional profile from the registry.`
+      : `Permanently deleted 1 detection history record from ${res.animalCode} (animal identity preserved).`,
   ];
   if (res.storageObjectsCleaned > 0) {
     parts.push(
@@ -124,14 +142,20 @@ export function formatAnimalHistoryDeleteMessage(res: AnimalHistoryDeleteResult)
 }
 
 export function formatAnimalHistoryClearMessage(res: AnimalHistoryClearResult): string {
+  const identityRemoved = Boolean(res.identityRemoved || !res.preservedIdentity);
   if (res.clearedCount === 0) {
+    if (identityRemoved) {
+      return `Removed empty provisional profile ${res.animalCode} from the Unified Animal Registry.`;
+    }
     if (res.skippedUnauthorizedCount > 0) {
       return `No records were cleared: ${res.skippedUnauthorizedCount} record(s) require reviewer or admin permissions.`;
     }
     return `No detection history records matched for ${res.animalCode}.`;
   }
   const parts: string[] = [
-    `Cleared ${res.clearedCount} detection history record${res.clearedCount === 1 ? '' : 's'} from ${res.animalCode} (animal identity preserved).`,
+    identityRemoved
+      ? `Cleared ${res.clearedCount} detection history record${res.clearedCount === 1 ? '' : 's'} from ${res.animalCode} and removed the empty provisional profile from the registry.`
+      : `Cleared ${res.clearedCount} detection history record${res.clearedCount === 1 ? '' : 's'} from ${res.animalCode} (animal identity preserved).`,
   ];
   if (res.storageObjectsCleaned > 0) {
     parts.push(

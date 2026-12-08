@@ -610,6 +610,7 @@ export interface AnimalHistoryDeleteResult {
   animalCode: string;
   historyItemId: string;
   preservedIdentity: boolean;
+  identityRemoved?: boolean;
   remainingHistoryCount: number;
   updatedReferenceImageCount: number;
   updatedTotalSightings: number;
@@ -627,6 +628,7 @@ export interface AnimalHistoryClearResult {
   clearedCount: number;
   skippedUnauthorizedCount: number;
   preservedIdentity: boolean;
+  identityRemoved?: boolean;
   remainingHistoryCount: number;
   updatedReferenceImageCount: number;
   updatedTotalSightings: number;

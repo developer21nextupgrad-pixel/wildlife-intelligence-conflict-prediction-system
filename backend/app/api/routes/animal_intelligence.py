@@ -13,6 +13,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.security import AuthenticatedPrincipal, require_roles
 from app.models import (
+    Alert,
     AlertDeliveryAttempt,
     AlertRule,
     AnimalDetection,
@@ -22,6 +23,7 @@ from app.models import (
     CctvDetectionEvent,
     ForestOfficer,
     IdentityReviewLog,
+    IotEventRecord,
     ReidMatch,
     Sighting,
     VideoDetectionEvent,
@@ -50,6 +52,7 @@ from app.schemas.common import PaginatedResponse
 from app.schemas.sighting import SightingResponse
 from app.services.filters import paginate_select
 from app.services.media_cleanup import (
+    CONFIRMED_VERIFICATION_STATUSES,
     ActiveVideoJobConflictError,
     MediaCleanupNotFoundError,
     MediaCleanupPermissionError,
@@ -456,6 +459,35 @@ def _build_unified_detection_history(
     return history
 
 
+def _has_valid_registry_presence_clause():
+    """SQL predicate retaining confirmed identities and any identity with valid detection or operational records.
+
+    Excludes empty unconfirmed/provisional identities (0 embeddings, 0 sightings, 0 alerts,
+    0 video/CCTV/IoT events) from the Unified Animal Registry list without mutating DB rows.
+    """
+    return or_(
+        func.lower(AnimalIdentity.verification_status).in_(CONFIRMED_VERIFICATION_STATUSES),
+        exists(
+            select(1).where(AnimalEmbedding.animal_identity_id == AnimalIdentity.id)
+        ),
+        exists(
+            select(1).where(Sighting.animal_identity_id == AnimalIdentity.id)
+        ),
+        exists(
+            select(1).where(Alert.animal_identity_id == AnimalIdentity.id)
+        ),
+        exists(
+            select(1).where(CctvDetectionEvent.animal_identity_id == AnimalIdentity.id)
+        ),
+        exists(
+            select(1).where(VideoDetectionEvent.animal_identity_id == AnimalIdentity.id)
+        ),
+        exists(
+            select(1).where(IotEventRecord.animal_identity_id == AnimalIdentity.id)
+        ),
+    )
+
+
 @router.get(
     "/animals",
     response_model=PaginatedResponse[AnimalIdentitySummaryResponse],
@@ -481,6 +513,9 @@ def list_animal_identities(
         stmt = stmt.where(AnimalIdentity.status == status_filter)
     elif not include_merged:
         stmt = stmt.where(AnimalIdentity.status != "merged")
+
+    if status_filter != "merged" and not include_merged:
+        stmt = stmt.where(_has_valid_registry_presence_clause())
 
     if species and species != "All":
         stmt = stmt.where(AnimalIdentity.species.ilike(f"%{species.strip()}%"))
@@ -719,6 +754,7 @@ def delete_animal_history_record(
         animal_code=res.animal_code,
         history_item_id=history_item_id,
         preserved_identity=res.preserved_identity,
+        identity_removed=res.identity_removed,
         remaining_history_count=res.remaining_history_count,
         updated_reference_image_count=res.updated_reference_image_count,
         updated_total_sightings=res.updated_total_sightings,
@@ -782,6 +818,7 @@ def clear_animal_history_records(
         cleared_count=res.cleared_count,
         skipped_unauthorized_count=res.skipped_unauthorized_count,
         preserved_identity=res.preserved_identity,
+        identity_removed=res.identity_removed,
         remaining_history_count=res.remaining_history_count,
         updated_reference_image_count=res.updated_reference_image_count,
         updated_total_sightings=res.updated_total_sightings,

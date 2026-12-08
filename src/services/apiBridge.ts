@@ -451,6 +451,7 @@ interface ApiAnimalHistoryDeleteDto {
   animal_code: string;
   history_item_id: string;
   preserved_identity: boolean;
+  identity_removed?: boolean;
   remaining_history_count: number;
   updated_reference_image_count: number;
   updated_total_sightings: number;
@@ -468,6 +469,7 @@ interface ApiAnimalHistoryClearDto {
   cleared_count: number;
   skipped_unauthorized_count: number;
   preserved_identity: boolean;
+  identity_removed?: boolean;
   remaining_history_count: number;
   updated_reference_image_count: number;
   updated_total_sightings: number;
@@ -1671,6 +1673,7 @@ export const apiBridge = {
       animalCode: dto.animal_code,
       historyItemId: dto.history_item_id,
       preservedIdentity: Boolean(dto.preserved_identity),
+      identityRemoved: Boolean(dto.identity_removed ?? !dto.preserved_identity),
       remainingHistoryCount: Number(dto.remaining_history_count ?? 0),
       updatedReferenceImageCount: Number(dto.updated_reference_image_count ?? 0),
       updatedTotalSightings: Number(dto.updated_total_sightings ?? 0),
@@ -1710,6 +1713,7 @@ export const apiBridge = {
       clearedCount: Number(dto.cleared_count ?? 0),
       skippedUnauthorizedCount: Number(dto.skipped_unauthorized_count ?? 0),
       preservedIdentity: Boolean(dto.preserved_identity),
+      identityRemoved: Boolean(dto.identity_removed ?? !dto.preserved_identity),
       remainingHistoryCount: Number(dto.remaining_history_count ?? 0),
       updatedReferenceImageCount: Number(dto.updated_reference_image_count ?? 0),
       updatedTotalSightings: Number(dto.updated_total_sightings ?? 0),

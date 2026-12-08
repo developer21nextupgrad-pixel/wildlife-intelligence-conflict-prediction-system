@@ -297,6 +297,7 @@ class AnimalHistoryDeleteResponse(BaseModel):
     animal_code: str
     history_item_id: uuid.UUID
     preserved_identity: bool = True
+    identity_removed: bool = False
     remaining_history_count: int = 0
     updated_reference_image_count: int = 0
     updated_total_sightings: int = 0
@@ -314,6 +315,7 @@ class AnimalHistoryClearResponse(BaseModel):
     cleared_count: int = 0
     skipped_unauthorized_count: int = 0
     preserved_identity: bool = True
+    identity_removed: bool = False
     remaining_history_count: int = 0
     updated_reference_image_count: int = 0
     updated_total_sightings: int = 0
