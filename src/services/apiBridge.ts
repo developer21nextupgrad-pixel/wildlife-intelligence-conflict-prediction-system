@@ -4,6 +4,8 @@ import {
   AlertRuleCreateInput,
   AlertRuleRecord,
   AnimalDetectionRecord,
+  AnimalHistoryClearResult,
+  AnimalHistoryDeleteResult,
   AnimalIdentityDetail,
   AnimalIdentitySummary,
   AnimalMergeResult,
@@ -426,6 +428,11 @@ interface ApiAnimalDetectionDeleteDto {
   deleted_by: string;
   storage_cleaned: boolean;
   storage_preserved_reason?: string | null;
+  records_deleted?: number;
+  reid_records_deleted?: number;
+  storage_objects_cleaned?: number;
+  storage_objects_preserved?: number;
+  storage_cleanup_failed?: number;
 }
 
 interface ApiAnimalDetectionClearDto {
@@ -434,6 +441,41 @@ interface ApiAnimalDetectionClearDto {
   skipped_unauthorized_count: number;
   storage_objects_cleaned: number;
   storage_objects_preserved: number;
+  storage_cleanup_failed?: number;
+  permanent?: boolean;
+}
+
+interface ApiAnimalHistoryDeleteDto {
+  status: 'deleted';
+  animal_id: string;
+  animal_code: string;
+  history_item_id: string;
+  preserved_identity: boolean;
+  remaining_history_count: number;
+  updated_reference_image_count: number;
+  updated_total_sightings: number;
+  storage_objects_cleaned: number;
+  storage_objects_preserved: number;
+  storage_cleanup_failed: number;
+  deleted_at: string;
+  deleted_by: string;
+}
+
+interface ApiAnimalHistoryClearDto {
+  status: 'cleared';
+  animal_id: string;
+  animal_code: string;
+  cleared_count: number;
+  skipped_unauthorized_count: number;
+  preserved_identity: boolean;
+  remaining_history_count: number;
+  updated_reference_image_count: number;
+  updated_total_sightings: number;
+  storage_objects_cleaned: number;
+  storage_objects_preserved: number;
+  storage_cleanup_failed: number;
+  deleted_at: string;
+  deleted_by: string;
 }
 
 function mapUserProfileFromApi(dto: ApiAuthenticatedProfileDto): AuthenticatedUserProfile {
@@ -1113,7 +1155,8 @@ export const apiBridge = {
 
   async deleteAnimalDetection(
     detectionId: string,
-    reason?: string
+    reason?: string,
+    permanent: boolean = false
   ): Promise<{
     status: string;
     id: string;
@@ -1122,10 +1165,18 @@ export const apiBridge = {
     deletedBy: string;
     storageCleaned: boolean;
     storagePreservedReason: string | null;
+    recordsDeleted: number;
+    reidRecordsDeleted: number;
+    storageObjectsCleaned: number;
+    storageObjectsPreserved: number;
+    storageCleanupFailed: number;
   }> {
     const qs = new URLSearchParams();
     if (reason && reason.trim()) {
       qs.set('reason', reason.trim());
+    }
+    if (permanent) {
+      qs.set('permanent', 'true');
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await apiRequest<ApiAnimalDetectionDeleteDto>(
@@ -1140,6 +1191,11 @@ export const apiBridge = {
       deletedBy: res.deleted_by,
       storageCleaned: Boolean(res.storage_cleaned),
       storagePreservedReason: res.storage_preserved_reason ?? null,
+      recordsDeleted: Number(res.records_deleted ?? 0),
+      reidRecordsDeleted: Number(res.reid_records_deleted ?? 0),
+      storageObjectsCleaned: Number(res.storage_objects_cleaned ?? (res.storage_cleaned ? 1 : 0)),
+      storageObjectsPreserved: Number(res.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(res.storage_cleanup_failed ?? 0),
     };
   },
 
@@ -1147,12 +1203,15 @@ export const apiBridge = {
     processingStatus?: string;
     search?: string;
     reason?: string;
+    permanent?: boolean;
   } = {}): Promise<{
     status: string;
     clearedCount: number;
     skippedUnauthorizedCount: number;
     storageObjectsCleaned: number;
     storageObjectsPreserved: number;
+    storageCleanupFailed: number;
+    permanent: boolean;
   }> {
     const qs = new URLSearchParams();
     if (params.processingStatus && params.processingStatus !== 'All') {
@@ -1164,6 +1223,9 @@ export const apiBridge = {
     if (params.reason && params.reason.trim()) {
       qs.set('reason', params.reason.trim());
     }
+    if (params.permanent) {
+      qs.set('permanent', 'true');
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await apiRequest<ApiAnimalDetectionClearDto>(`/detections${suffix}`, {
       method: 'DELETE',
@@ -1174,6 +1236,8 @@ export const apiBridge = {
       skippedUnauthorizedCount: res.skipped_unauthorized_count,
       storageObjectsCleaned: res.storage_objects_cleaned,
       storageObjectsPreserved: res.storage_objects_preserved,
+      storageCleanupFailed: Number(res.storage_cleanup_failed ?? 0),
+      permanent: Boolean(res.permanent ?? params.permanent),
     };
   },
 
@@ -1498,14 +1562,29 @@ export const apiBridge = {
     return mapVideoJobFromApi(dto, baseUrl);
   },
 
-  async deleteVideoDetectionJob(jobId: string): Promise<{
+  async deleteVideoDetectionJob(
+    jobId: string,
+    options: { permanent?: boolean; reason?: string } = {}
+  ): Promise<{
     status: string;
     id: string;
     sourceFilename: string;
     deletedAt: string;
     deletedBy: string;
     storageObjectsCleaned: number;
+    storageObjectsPreserved: number;
+    storageCleanupFailed: number;
+    eventsDeleted: number;
+    reidRecordsDeleted: number;
   }> {
+    const qs = new URLSearchParams();
+    if (options.reason && options.reason.trim()) {
+      qs.set('reason', options.reason.trim());
+    }
+    if (options.permanent) {
+      qs.set('permanent', 'true');
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await apiRequest<{
       status: string;
       id: string;
@@ -1513,7 +1592,11 @@ export const apiBridge = {
       deleted_at: string;
       deleted_by: string;
       storage_objects_cleaned: number;
-    }>(`/detections/videos/${jobId}`, {
+      storage_objects_preserved?: number;
+      storage_cleanup_failed?: number;
+      events_deleted?: number;
+      reid_records_deleted?: number;
+    }>(`/detections/videos/${jobId}${suffix}`, {
       method: 'DELETE',
     });
     return {
@@ -1523,6 +1606,10 @@ export const apiBridge = {
       deletedAt: res.deleted_at,
       deletedBy: res.deleted_by,
       storageObjectsCleaned: Number(res.storage_objects_cleaned ?? 0),
+      storageObjectsPreserved: Number(res.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(res.storage_cleanup_failed ?? 0),
+      eventsDeleted: Number(res.events_deleted ?? 0),
+      reidRecordsDeleted: Number(res.reid_records_deleted ?? 0),
     };
   },
 
@@ -1562,6 +1649,76 @@ export const apiBridge = {
       `/animal-intelligence/animals/${animalId}`
     );
     return mapAnimalIdentityDetailFromApi(dto, baseUrl);
+  },
+
+  async deleteAnimalHistoryItem(
+    animalId: string,
+    historyItemId: string,
+    reason?: string
+  ): Promise<AnimalHistoryDeleteResult> {
+    const qs = new URLSearchParams();
+    if (reason && reason.trim()) {
+      qs.set('reason', reason.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const dto = await apiRequest<ApiAnimalHistoryDeleteDto>(
+      `/animal-intelligence/animals/${animalId}/history/${historyItemId}${suffix}`,
+      { method: 'DELETE' }
+    );
+    return {
+      status: dto.status,
+      animalId: dto.animal_id,
+      animalCode: dto.animal_code,
+      historyItemId: dto.history_item_id,
+      preservedIdentity: Boolean(dto.preserved_identity),
+      remainingHistoryCount: Number(dto.remaining_history_count ?? 0),
+      updatedReferenceImageCount: Number(dto.updated_reference_image_count ?? 0),
+      updatedTotalSightings: Number(dto.updated_total_sightings ?? 0),
+      storageObjectsCleaned: Number(dto.storage_objects_cleaned ?? 0),
+      storageObjectsPreserved: Number(dto.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(dto.storage_cleanup_failed ?? 0),
+      deletedAt: dto.deleted_at,
+      deletedBy: dto.deleted_by,
+    };
+  },
+
+  async clearAnimalIdentityHistory(
+    animalId: string,
+    payload: {
+      historyItemIds?: string[];
+      clearAll?: boolean;
+      sourceType?: 'image' | 'video' | 'cctv';
+      reason?: string;
+    }
+  ): Promise<AnimalHistoryClearResult> {
+    const dto = await apiRequest<ApiAnimalHistoryClearDto>(
+      `/animal-intelligence/animals/${animalId}/history/clear`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          history_item_ids: payload.historyItemIds ?? [],
+          clear_all: Boolean(payload.clearAll),
+          source_type: payload.sourceType ?? null,
+          reason: payload.reason?.trim() || null,
+        }),
+      }
+    );
+    return {
+      status: dto.status,
+      animalId: dto.animal_id,
+      animalCode: dto.animal_code,
+      clearedCount: Number(dto.cleared_count ?? 0),
+      skippedUnauthorizedCount: Number(dto.skipped_unauthorized_count ?? 0),
+      preservedIdentity: Boolean(dto.preserved_identity),
+      remainingHistoryCount: Number(dto.remaining_history_count ?? 0),
+      updatedReferenceImageCount: Number(dto.updated_reference_image_count ?? 0),
+      updatedTotalSightings: Number(dto.updated_total_sightings ?? 0),
+      storageObjectsCleaned: Number(dto.storage_objects_cleaned ?? 0),
+      storageObjectsPreserved: Number(dto.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(dto.storage_cleanup_failed ?? 0),
+      deletedAt: dto.deleted_at,
+      deletedBy: dto.deleted_by,
+    };
   },
 
   async getAnimalIdentitySightings(animalId: string): Promise<AnimalSighting[]> {

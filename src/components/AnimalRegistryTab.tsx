@@ -4,6 +4,7 @@ import {
   AnimalIdentitySummary,
   AnimalSighting,
   DetectionSourceType,
+  UnifiedDetectionHistoryItem,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
 import { AuthenticatedUserProfile, canReviewReid } from '../utils/authStorage';
@@ -14,6 +15,13 @@ import {
   getEligibleMergeTargets,
   validateMergeSelection,
 } from '../utils/unifiedIdentityHelpers';
+import {
+  formatAnimalHistoryClearMessage,
+  formatAnimalHistoryDeleteMessage,
+  pruneHistorySelection,
+  toggleHistorySelection,
+  toggleSelectAllHistory,
+} from '../utils/mediaDeletionHelpers';
 import { formatVideoTimestamp } from '../utils/videoDetectionHelpers';
 import { AuthImage } from './AuthImage';
 import {
@@ -30,6 +38,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
   X,
 } from 'lucide-react';
 
@@ -89,11 +98,24 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
   const [isMerging, setIsMerging] = useState<boolean>(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
 
+  // Detection history deletion & clear-history state
+  const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([]);
+  const [singleHistoryDeleteTarget, setSingleHistoryDeleteTarget] =
+    useState<UnifiedDetectionHistoryItem | null>(null);
+  const [clearHistoryScope, setClearHistoryScope] = useState<'selected' | 'all' | null>(null);
+  const [isDeletingHistory, setIsDeletingHistory] = useState<boolean>(false);
+
   useEffect(() => {
     if (selectedAnimalId) {
       setSelectedId(selectedAnimalId);
     }
   }, [selectedAnimalId]);
+
+  useEffect(() => {
+    setSelectedHistoryIds([]);
+    setSingleHistoryDeleteTarget(null);
+    setClearHistoryScope(null);
+  }, [selectedId]);
 
   const loadAnimals = useCallback(async () => {
     setLoading(true);
@@ -286,6 +308,67 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
       setMergeError(err instanceof Error ? err.message : 'Failed to merge animal identities.');
     } finally {
       setIsMerging(false);
+    }
+  };
+
+  const handleConfirmSingleHistoryDelete = async () => {
+    if (!detail || !singleHistoryDeleteTarget) return;
+    setIsDeletingHistory(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiBridge.deleteAnimalHistoryItem(
+        detail.id,
+        singleHistoryDeleteTarget.id,
+        'Permanently deleted detection history record from animal profile'
+      );
+      setSingleHistoryDeleteTarget(null);
+      setSelectedHistoryIds((prev) =>
+        prev.filter((id) => id !== singleHistoryDeleteTarget.id)
+      );
+      setNotice(formatAnimalHistoryDeleteMessage(res));
+      await Promise.all([loadSelectedDetail(detail.id), loadAnimals()]);
+      onDataChanged?.();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to delete detection history record.'
+      );
+      setSingleHistoryDeleteTarget(null);
+    } finally {
+      setIsDeletingHistory(false);
+    }
+  };
+
+  const handleConfirmClearHistory = async () => {
+    if (!detail || !clearHistoryScope) return;
+    setIsDeletingHistory(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const visibleIds = filteredHistory.map((item) => item.id);
+      const effectiveSelected = pruneHistorySelection(selectedHistoryIds, visibleIds);
+      const res = await apiBridge.clearAnimalIdentityHistory(detail.id, {
+        historyItemIds: clearHistoryScope === 'selected' ? effectiveSelected : [],
+        clearAll: clearHistoryScope === 'all',
+        sourceType:
+          clearHistoryScope === 'all' && historySourceFilter !== 'all'
+            ? historySourceFilter
+            : undefined,
+        reason:
+          clearHistoryScope === 'selected'
+            ? 'Permanently cleared selected detection history records from animal profile'
+            : 'Permanently cleared detection history from animal profile',
+      });
+      setClearHistoryScope(null);
+      setSelectedHistoryIds([]);
+      setNotice(formatAnimalHistoryClearMessage(res));
+      await Promise.all([loadSelectedDetail(detail.id), loadAnimals()]);
+      onDataChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear detection history.');
+      setClearHistoryScope(null);
+    } finally {
+      setIsDeletingHistory(false);
     }
   };
 
@@ -662,7 +745,10 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                         <button
                           key={src}
                           type="button"
-                          onClick={() => setHistorySourceFilter(src)}
+                          onClick={() => {
+                            setHistorySourceFilter(src);
+                            setSelectedHistoryIds([]);
+                          }}
                           className={`px-2 py-0.5 rounded-lg text-[10px] font-mono border transition ${
                             active
                               ? 'bg-emerald-950/70 border-emerald-600 text-emerald-200 font-bold'
@@ -676,6 +762,60 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                   </div>
                 </div>
 
+                {filteredHistory.length > 0 && (() => {
+                  const visibleIds = filteredHistory.map((h) => h.id);
+                  const activeSelection = pruneHistorySelection(selectedHistoryIds, visibleIds);
+                  const allVisibleSelected =
+                    visibleIds.length > 0 && activeSelection.length === visibleIds.length;
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 text-[11px]">
+                      <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={() =>
+                            setSelectedHistoryIds((prev) =>
+                              toggleSelectAllHistory(prev, visibleIds)
+                            )
+                          }
+                          aria-label="Select all visible detection history records"
+                          data-testid="select-all-history-checkbox"
+                          className="rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
+                        />
+                        <span>
+                          {activeSelection.length > 0
+                            ? `${activeSelection.length} of ${visibleIds.length} selected`
+                            : 'Select records to remove'}
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        {activeSelection.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setClearHistoryScope('selected')}
+                            disabled={isDeletingHistory}
+                            data-testid="clear-selected-history-btn"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/70 hover:bg-red-900/70 border border-red-800/70 text-red-200 font-semibold transition disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Clear Selected ({activeSelection.length})</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setClearHistoryScope('all')}
+                          disabled={isDeletingHistory}
+                          data-testid="clear-all-animal-history-btn"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-red-950/70 border border-slate-700 hover:border-red-800/70 text-slate-300 hover:text-red-200 font-semibold transition disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Clear History</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {filteredHistory.length === 0 ? (
                   <div className="text-xs text-slate-400 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
                     No observations recorded for this source filter yet.
@@ -685,11 +825,26 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                     {filteredHistory.map((item) => {
                       const meta = getDetectionSourceMeta(item.sourceType);
                       const thumbUrl = item.cropImageUrl || item.thumbnailUrl;
+                      const isChecked = selectedHistoryIds.includes(item.id);
                       return (
                         <div
                           key={item.id}
-                          className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-start gap-3 text-xs"
+                          className={`bg-slate-950 border rounded-xl p-3 flex items-start gap-3 text-xs transition ${
+                            isChecked ? 'border-red-700/70 bg-red-950/10' : 'border-slate-800'
+                          }`}
                         >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() =>
+                              setSelectedHistoryIds((prev) =>
+                                toggleHistorySelection(prev, item.id)
+                              )
+                            }
+                            aria-label={`Select ${meta.shortLabel} observation from ${formatDt(item.observedAt)}`}
+                            data-testid={`select-history-item-${item.id}`}
+                            className="mt-1 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500 shrink-0"
+                          />
                           {thumbUrl ? (
                             <AuthImage
                               src={thumbUrl}
@@ -722,10 +877,23 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                                   </span>
                                 )}
                               </div>
-                              <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
-                                <Clock className="w-3 h-3" />
-                                {formatDt(item.observedAt)}
-                              </span>
+                              <div className="flex items-center gap-2">
+                                <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
+                                  <Clock className="w-3 h-3" />
+                                  {formatDt(item.observedAt)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSingleHistoryDeleteTarget(item)}
+                                  disabled={isDeletingHistory}
+                                  title="Delete this detection history record"
+                                  aria-label={`Delete detection history record ${item.id}`}
+                                  data-testid={`delete-history-item-${item.id}`}
+                                  className="p-1 rounded-lg bg-slate-900 hover:bg-red-950 border border-slate-800 hover:border-red-700 text-slate-400 hover:text-red-300 transition disabled:opacity-40"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
                             </div>
 
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
@@ -993,6 +1161,150 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
               >
                 {isMerging && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 <span>Confirm Merge</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Single Detection History Delete Confirmation Modal */}
+      {singleHistoryDeleteTarget && detail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-history-item-modal-title"
+          data-testid="delete-history-item-modal"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-red-950 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="delete-history-item-modal-title" className="text-sm font-black text-white">
+                    Delete Detection History Record?
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Permanently removes this {getDetectionSourceMeta(singleHistoryDeleteTarget.sourceType).label.toLowerCase()} record from{' '}
+                    <strong className="text-slate-200">{detail.animalCode}</strong> and cleans any unused crop file.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={() => setSingleHistoryDeleteTarget(null)}
+                aria-label="Close history delete dialog"
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-xs text-emerald-200/90 leading-relaxed">
+              The unified animal identity <strong className="font-mono text-emerald-100">{detail.animalCode}</strong>,
+              linked sightings, alerts, CCTV events, compliance audit logs, and shared media assets remain preserved.
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={() => setSingleHistoryDeleteTarget(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={handleConfirmSingleHistoryDelete}
+                data-testid="confirm-delete-history-item-btn"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-bold text-white"
+              >
+                {isDeletingHistory && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Delete Permanently</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Selected / All Detection History Confirmation Modal */}
+      {clearHistoryScope && detail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-animal-history-modal-title"
+          data-testid="clear-animal-history-modal"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-red-950 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="clear-animal-history-modal-title" className="text-sm font-black text-white">
+                    {clearHistoryScope === 'selected'
+                      ? 'Clear Selected Detection History?'
+                      : `Clear Detection History for ${detail.animalCode}?`}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {clearHistoryScope === 'selected'
+                      ? `Permanently deletes ${pruneHistorySelection(
+                          selectedHistoryIds,
+                          filteredHistory.map((h) => h.id)
+                        ).length} selected detection history record(s) and unused crop files.`
+                      : `Permanently deletes ${filteredHistory.length} ${
+                          historySourceFilter === 'all'
+                            ? ''
+                            : `${getDetectionSourceMeta(historySourceFilter).shortLabel} `
+                        }detection history record(s) and unused crop files.`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={() => setClearHistoryScope(null)}
+                aria-label="Close clear history dialog"
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-xs text-emerald-200/90 leading-relaxed">
+              Clearing history does <strong className="text-white">not</strong> delete the animal
+              identity <strong className="font-mono text-emerald-100">{detail.animalCode}</strong>.
+              Unrelated animals, sightings, alerts, CCTV events, compliance audit logs, and shared
+              media files remain intact.
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={() => setClearHistoryScope(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingHistory}
+                onClick={handleConfirmClearHistory}
+                data-testid="confirm-clear-animal-history-btn"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-bold text-white"
+              >
+                {isDeletingHistory && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {clearHistoryScope === 'selected' ? 'Delete Selected' : 'Clear History'}
+                </span>
               </button>
             </div>
           </div>

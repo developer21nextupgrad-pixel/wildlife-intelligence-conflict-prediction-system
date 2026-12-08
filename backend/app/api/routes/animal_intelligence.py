@@ -33,6 +33,9 @@ from app.schemas.animal_intelligence import (
     AlertRuleResponse,
     AlertRuleUpdate,
     AnimalEmbeddingImageResponse,
+    AnimalHistoryClearRequest,
+    AnimalHistoryClearResponse,
+    AnimalHistoryDeleteResponse,
     AnimalIdentityDetailResponse,
     AnimalIdentitySummaryResponse,
     AnimalMergeRequest,
@@ -46,6 +49,12 @@ from app.schemas.animal_intelligence import (
 from app.schemas.common import PaginatedResponse
 from app.schemas.sighting import SightingResponse
 from app.services.filters import paginate_select
+from app.services.media_cleanup import (
+    ActiveVideoJobConflictError,
+    MediaCleanupNotFoundError,
+    MediaCleanupPermissionError,
+    delete_animal_history_items,
+)
 from app.services.reid_service import apply_manual_review, merge_animal_identities
 from app.services.storage import ObjectStorageBackend, get_storage_backend
 
@@ -658,6 +667,129 @@ def get_animal_identity(
         review_logs=[IdentityReviewLogResponse.model_validate(log) for log in review_logs],
         detection_history=detection_history,
         merged_from_codes=merged_from_codes,
+    )
+
+
+@router.delete(
+    "/animals/{animal_id}/history/{history_item_id}",
+    response_model=AnimalHistoryDeleteResponse,
+)
+def delete_animal_history_record(
+    animal_id: uuid.UUID,
+    history_item_id: uuid.UUID,
+    reason: str | None = Query(default=None, max_length=255),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: ObjectStorageBackend = Depends(get_storage_backend),
+) -> AnimalHistoryDeleteResponse:
+    """Permanently deletes a single detection history record for an animal profile without deleting the animal identity."""
+    try:
+        res = delete_animal_history_items(
+            db,
+            animal_id=animal_id,
+            history_item_ids=[history_item_id],
+            clear_all=False,
+            principal=principal,
+            storage=storage,
+            settings=settings,
+            reason=reason,
+            require_exact_match=True,
+        )
+    except MediaCleanupNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except MediaCleanupPermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ActiveVideoJobConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception:
+        logger.exception(
+            "Failed to delete detection history item=%s for animal=%s",
+            history_item_id,
+            animal_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete detection history record. Database changes were rolled back.",
+        )
+
+    return AnimalHistoryDeleteResponse(
+        status="deleted",
+        animal_id=res.animal_id,
+        animal_code=res.animal_code,
+        history_item_id=history_item_id,
+        preserved_identity=res.preserved_identity,
+        remaining_history_count=res.remaining_history_count,
+        updated_reference_image_count=res.updated_reference_image_count,
+        updated_total_sightings=res.updated_total_sightings,
+        storage_objects_cleaned=res.storage_objects_cleaned,
+        storage_objects_preserved=res.storage_objects_preserved,
+        storage_cleanup_failed=res.storage_cleanup_failed,
+        deleted_at=res.deleted_at,
+        deleted_by=res.deleted_by,
+    )
+
+
+@router.post(
+    "/animals/{animal_id}/history/clear",
+    response_model=AnimalHistoryClearResponse,
+)
+def clear_animal_history_records(
+    animal_id: uuid.UUID,
+    payload: AnimalHistoryClearRequest,
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: ObjectStorageBackend = Depends(get_storage_backend),
+) -> AnimalHistoryClearResponse:
+    """Clears selected or all detection history records for an animal profile while preserving the AnimalIdentity."""
+    if not payload.clear_all and not payload.history_item_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Select at least one detection history record or set clear_all=true.",
+        )
+
+    try:
+        res = delete_animal_history_items(
+            db,
+            animal_id=animal_id,
+            history_item_ids=payload.history_item_ids,
+            clear_all=payload.clear_all,
+            source_type=payload.source_type,
+            principal=principal,
+            storage=storage,
+            settings=settings,
+            reason=payload.reason,
+            require_exact_match=False,
+        )
+    except MediaCleanupNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except MediaCleanupPermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ActiveVideoJobConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Failed to clear detection history for animal=%s", animal_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to clear detection history. Database changes were rolled back.",
+        )
+
+    return AnimalHistoryClearResponse(
+        status="cleared",
+        animal_id=res.animal_id,
+        animal_code=res.animal_code,
+        cleared_count=res.cleared_count,
+        skipped_unauthorized_count=res.skipped_unauthorized_count,
+        preserved_identity=res.preserved_identity,
+        remaining_history_count=res.remaining_history_count,
+        updated_reference_image_count=res.updated_reference_image_count,
+        updated_total_sightings=res.updated_total_sightings,
+        storage_objects_cleaned=res.storage_objects_cleaned,
+        storage_objects_preserved=res.storage_objects_preserved,
+        storage_cleanup_failed=res.storage_cleanup_failed,
+        deleted_at=res.deleted_at,
+        deleted_by=res.deleted_by,
     )
 
 

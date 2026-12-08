@@ -49,12 +49,18 @@ import {
 } from '../utils/videoDetectionHelpers';
 import { AuthImage } from './AuthImage';
 import { AuthVideo, AuthVideoHandle } from './AuthVideo';
+import {
+  formatVideoDeleteSuccessMessage,
+  getVideoJobDeleteDisabledReason,
+  isVideoJobDeletable,
+} from '../utils/mediaDeletionHelpers';
 
 interface VideoDetectionTabProps {
   currentUser?: AuthenticatedUserProfile | null;
   villages?: VillageRiskProfile[];
   cameras?: ThermalCamera[];
   onOpenAnimalProfile?: (animalId: string) => void;
+  onDataChanged?: () => void;
 }
 
 const SAMPLE_FPS_OPTIONS = [
@@ -102,6 +108,7 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
   villages = [],
   cameras = [],
   onOpenAnimalProfile,
+  onDataChanged,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoPlayerRef = useRef<AuthVideoHandle | null>(null);
@@ -428,18 +435,34 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    if (!isVideoJobDeletable(deleteTarget)) {
+      setUploadError(
+        getVideoJobDeleteDisabledReason(deleteTarget) ||
+          'This video cannot be deleted while it is processing.'
+      );
+      setDeleteTarget(null);
+      return;
+    }
     setIsDeleting(true);
+    setUploadError(null);
+    setUploadNotice(null);
     try {
-      await apiBridge.deleteVideoDetectionJob(deleteTarget.id);
+      const res = await apiBridge.deleteVideoDetectionJob(deleteTarget.id, {
+        permanent: true,
+        reason: 'Permanently deleted from Video Analysis History by authorized user',
+      });
       const removedId = deleteTarget.id;
+      const removedName = deleteTarget.sourceFilename;
       setDeleteTarget(null);
       if (activeJob?.id === removedId) {
         setActiveJob(null);
       }
-      setUploadNotice(`Archived video analysis "${deleteTarget.sourceFilename}".`);
+      setUploadNotice(formatVideoDeleteSuccessMessage(removedName, res));
       await fetchJobs(true);
+      onDataChanged?.();
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Failed to delete video job.');
+      setDeleteTarget(null);
     } finally {
       setIsDeleting(false);
     }
@@ -1571,16 +1594,23 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                             <span>Retry</span>
                           </button>
                         )}
-                        {job.canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(job)}
-                            aria-label={`Delete ${job.sourceFilename}`}
-                            className="p-1 rounded-lg bg-slate-900 hover:bg-red-950 border border-slate-700 hover:border-red-700 text-slate-400 hover:text-red-300 transition"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
+                        {job.canDelete && (() => {
+                          const deletable = isVideoJobDeletable(job);
+                          const disabledReason = getVideoJobDeleteDisabledReason(job);
+                          return (
+                            <button
+                              type="button"
+                              disabled={!deletable}
+                              onClick={() => deletable && setDeleteTarget(job)}
+                              title={disabledReason || `Permanently delete ${job.sourceFilename}`}
+                              aria-label={`Delete ${job.sourceFilename}`}
+                              data-testid={`delete-video-job-${job.id}`}
+                              className="p-1 rounded-lg bg-slate-900 hover:bg-red-950 border border-slate-700 hover:border-red-700 text-slate-400 hover:text-red-300 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -1624,6 +1654,8 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
         <div
           role="dialog"
           aria-modal="true"
+          aria-labelledby="delete-video-modal-title"
+          data-testid="delete-video-modal"
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
@@ -1632,11 +1664,16 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                 <Trash2 className="w-4 h-4" />
               </div>
               <div className="space-y-1">
-                <h3 className="text-sm font-black text-white">Archive Video Detection?</h3>
+                <h3 id="delete-video-modal-title" className="text-sm font-black text-white">
+                  Permanently Delete Video Detection?
+                </h3>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  This will archive <strong className="text-slate-200">{deleteTarget.sourceFilename}</strong> and remove its stored source, annotated video, and thumbnail objects.
+                  This permanently deletes <strong className="text-slate-200">{deleteTarget.sourceFilename}</strong>, its associated video detection events, and unused original, processed, thumbnail, and crop files from storage.
                 </p>
               </div>
+            </div>
+            <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-xs text-emerald-200/90 leading-relaxed">
+              Unified animal identities, linked sightings, alerts, compliance audit logs, and any shared media assets referenced elsewhere will be preserved.
             </div>
             <div className="flex items-center justify-end gap-2">
               <button
@@ -1651,10 +1688,11 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                 type="button"
                 disabled={isDeleting}
                 onClick={handleConfirmDelete}
+                data-testid="confirm-delete-video-button"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-bold text-white"
               >
                 {isDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Archive Video</span>
+                <span>Delete Permanently</span>
               </button>
             </div>
           </div>

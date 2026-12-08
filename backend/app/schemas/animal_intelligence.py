@@ -282,3 +282,43 @@ class IotEventResponse(BaseModel):
     ack_note: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AnimalHistoryClearRequest(BaseModel):
+    history_item_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
+    clear_all: bool = False
+    source_type: Literal["image", "video", "cctv"] | None = None
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class AnimalHistoryDeleteResponse(BaseModel):
+    status: Literal["deleted"] = "deleted"
+    animal_id: uuid.UUID
+    animal_code: str
+    history_item_id: uuid.UUID
+    preserved_identity: bool = True
+    remaining_history_count: int = 0
+    updated_reference_image_count: int = 0
+    updated_total_sightings: int = 0
+    storage_objects_cleaned: int = 0
+    storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
+    deleted_at: datetime
+    deleted_by: str
+
+
+class AnimalHistoryClearResponse(BaseModel):
+    status: Literal["cleared"] = "cleared"
+    animal_id: uuid.UUID
+    animal_code: str
+    cleared_count: int = 0
+    skipped_unauthorized_count: int = 0
+    preserved_identity: bool = True
+    remaining_history_count: int = 0
+    updated_reference_image_count: int = 0
+    updated_total_sightings: int = 0
+    storage_objects_cleaned: int = 0
+    storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
+    deleted_at: datetime
+    deleted_by: str

@@ -21,6 +21,7 @@ import { AnimalRegistryTab } from './AnimalRegistryTab';
 import { ReidReviewQueueTab } from './ReidReviewQueueTab';
 import { AlertsOfficersIotTab } from './AlertsOfficersIotTab';
 import { VideoDetectionTab } from './VideoDetectionTab';
+import { formatImageDeleteSuccessMessage } from '../utils/mediaDeletionHelpers';
 import { LiveCctvTab } from './LiveCctvTab';
 import { AuthImage } from './AuthImage';
 import { AuthenticatedUserProfile } from '../utils/authStorage';
@@ -297,7 +298,8 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
     try {
       const res = await apiBridge.deleteAnimalDetection(
         deleteTarget.id,
-        'Removed from Previous Detection Results by authorized user'
+        'Permanently deleted from Previous Detection Results by authorized user',
+        true
       );
       const removedId = deleteTarget.id;
       const removedLabel = deleteTarget.primarySpecies || deleteTarget.sourceFilename;
@@ -305,15 +307,12 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
       if (activeRecord?.id === removedId) {
         setActiveRecord(null);
       }
-      setHistoryNotice(
-        res.storagePreservedReason
-          ? `Removed "${removedLabel}" from detection history (linked wildlife evidence preserved).`
-          : `Removed "${removedLabel}" from detection history.`
-      );
+      setHistoryNotice(formatImageDeleteSuccessMessage(removedLabel, res));
       await fetchDetections(false);
+      onDataIntegrated?.();
     } catch (err) {
       setHistoryError(
-        err instanceof Error ? err.message : 'Failed to remove detection record.'
+        err instanceof Error ? err.message : 'Failed to delete detection record.'
       );
     } finally {
       setIsDeletingSingle(false);
@@ -328,7 +327,8 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
       const res = await apiBridge.clearAnimalDetectionHistory({
         processingStatus: statusFilter,
         search: searchQuery,
-        reason: 'Bulk cleared Previous Detection Results by authorized user',
+        reason: 'Bulk permanently cleared Previous Detection Results by authorized user',
+        permanent: true,
       });
       setIsClearAllModalOpen(false);
       setActiveRecord(null);
@@ -336,21 +336,34 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
       if (res.clearedCount === 0) {
         setHistoryNotice('No eligible detection records were available to clear.');
       } else {
+        const cleanedNote =
+          res.storageObjectsCleaned > 0
+            ? ` Cleaned ${res.storageObjectsCleaned} unused media file${
+                res.storageObjectsCleaned === 1 ? '' : 's'
+              } from storage.`
+            : '';
         const preservedNote =
           res.storageObjectsPreserved > 0
-            ? ` Linked sightings, alerts, and Re-ID evidence (${res.storageObjectsPreserved} asset${
+            ? ` Preserved ${res.storageObjectsPreserved} shared or linked evidence asset${
                 res.storageObjectsPreserved === 1 ? '' : 's'
-              }) were preserved.`
+              }.`
             : '';
         const skippedNote =
           res.skippedUnauthorizedCount > 0
             ? ` ${res.skippedUnauthorizedCount} record(s) owned by other operators were left untouched.`
             : '';
+        const failedNote =
+          res.storageCleanupFailed > 0
+            ? ` ${res.storageCleanupFailed} storage cleanup(s) were queued for retry.`
+            : '';
         setHistoryNotice(
-          `Cleared ${res.clearedCount} detection record${res.clearedCount === 1 ? '' : 's'} from history.${preservedNote}${skippedNote}`
+          `Permanently cleared ${res.clearedCount} detection record${
+            res.clearedCount === 1 ? '' : 's'
+          } from photo history.${cleanedNote}${preservedNote}${skippedNote}${failedNote}`
         );
       }
       await fetchDetections(false, 1);
+      onDataIntegrated?.();
     } catch (err) {
       setHistoryError(
         err instanceof Error ? err.message : 'Failed to clear detection history.'
@@ -665,6 +678,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           villages={villages}
           cameras={cameras}
           onOpenAnimalProfile={handleOpenAnimalProfile}
+          onDataChanged={onDataIntegrated}
         />
       )}
       {activeSubTab === 'cctv' && (
@@ -1716,10 +1730,10 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                 </div>
                 <div>
                   <h3 id="delete-detection-modal-title" className="text-sm font-bold text-white">
-                    Remove Detection Record?
+                    Permanently Delete Image Detection?
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    This archives the selected entry from Previous Detection Results.
+                    This permanently deletes the detection record and any unreferenced image or crop files.
                   </p>
                 </div>
               </div>
@@ -1757,8 +1771,8 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
               </div>
 
               <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-emerald-200/90 leading-relaxed">
-                Any linked wildlife sightings, conflict alerts, incidents, and Re-ID profiles remain
-                preserved in the database for audit and conservation integrity.
+                Linked wildlife sightings, conflict alerts, incidents, compliance audit logs, unified
+                animal identities, and any shared media assets referenced elsewhere remain preserved.
               </div>
             </div>
 
@@ -1781,12 +1795,12 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                 {isDeletingSingle ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Removing...</span>
+                    <span>Deleting...</span>
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Remove Record</span>
+                    <span>Delete Permanently</span>
                   </>
                 )}
               </button>
@@ -1812,10 +1826,10 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                 </div>
                 <div>
                   <h3 id="clear-all-detections-modal-title" className="text-sm font-bold text-white">
-                    Clear Detection History?
+                    Permanently Clear Photo Detection History?
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Review the scope before archiving records from Previous Detection Results.
+                    Review the scope before permanently removing records and unused media files.
                   </p>
                 </div>
               </div>
@@ -1832,21 +1846,20 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
 
             <div className="p-5 space-y-3 text-xs">
               <div className="bg-red-950/40 border border-red-800/60 rounded-xl p-3.5 text-red-100 leading-relaxed">
-                This action will remove{' '}
+                This action will permanently delete{' '}
                 <strong className="font-mono text-white" data-testid="clear-all-affected-count">
                   {eligibleClearCount}
                 </strong>{' '}
-                eligible detection record{eligibleClearCount === 1 ? '' : 's'} from your visible
-                history
+                eligible photo detection record{eligibleClearCount === 1 ? '' : 's'}
                 {searchQuery.trim() || statusFilter !== 'All'
                   ? ' matching your active search/status filters'
-                  : ''}
-                .
+                  : ''}{' '}
+                and clean up any unreferenced image or crop files from storage.
               </div>
 
               <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-xl p-3 text-emerald-200/90 leading-relaxed">
-                Records are soft-archived with an audit trail. Linked wildlife sightings, conflict
-                alerts, incidents, and Re-ID evidence remain intact and will not be deleted.
+                Unified animal identities, linked wildlife sightings, conflict alerts, incidents,
+                compliance audit logs, and shared media files referenced elsewhere remain intact.
               </div>
             </div>
 
@@ -1875,7 +1888,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Clear {eligibleClearCount} Record{eligibleClearCount === 1 ? '' : 's'}</span>
+                    <span>Delete {eligibleClearCount} Record{eligibleClearCount === 1 ? '' : 's'}</span>
                   </>
                 )}
               </button>

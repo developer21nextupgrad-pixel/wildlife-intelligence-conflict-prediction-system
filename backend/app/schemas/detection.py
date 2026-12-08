@@ -151,13 +151,18 @@ class AnimalDetectionListResponse(BaseModel):
 
 
 class AnimalDetectionDeleteResponse(BaseModel):
-    status: Literal["archived"] = "archived"
+    status: Literal["archived", "deleted"] = "archived"
     id: uuid.UUID
     source_filename: str
     deleted_at: datetime
     deleted_by: str
     storage_cleaned: bool = False
     storage_preserved_reason: str | None = None
+    records_deleted: int = 0
+    reid_records_deleted: int = 0
+    storage_objects_cleaned: int = 0
+    storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
 
 
 class AnimalDetectionClearResponse(BaseModel):
@@ -166,3 +171,5 @@ class AnimalDetectionClearResponse(BaseModel):
     skipped_unauthorized_count: int = 0
     storage_objects_cleaned: int = 0
     storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
+    permanent: bool = False

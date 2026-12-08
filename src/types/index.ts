@@ -604,6 +604,39 @@ export interface AnimalMergeResult {
   mergedAt: string;
 }
 
+export interface AnimalHistoryDeleteResult {
+  status: 'deleted';
+  animalId: string;
+  animalCode: string;
+  historyItemId: string;
+  preservedIdentity: boolean;
+  remainingHistoryCount: number;
+  updatedReferenceImageCount: number;
+  updatedTotalSightings: number;
+  storageObjectsCleaned: number;
+  storageObjectsPreserved: number;
+  storageCleanupFailed: number;
+  deletedAt: string;
+  deletedBy: string;
+}
+
+export interface AnimalHistoryClearResult {
+  status: 'cleared';
+  animalId: string;
+  animalCode: string;
+  clearedCount: number;
+  skippedUnauthorizedCount: number;
+  preservedIdentity: boolean;
+  remainingHistoryCount: number;
+  updatedReferenceImageCount: number;
+  updatedTotalSightings: number;
+  storageObjectsCleaned: number;
+  storageObjectsPreserved: number;
+  storageCleanupFailed: number;
+  deletedAt: string;
+  deletedBy: string;
+}
+
 export interface AlertRuleRecord {
   id: string;
   name: string;

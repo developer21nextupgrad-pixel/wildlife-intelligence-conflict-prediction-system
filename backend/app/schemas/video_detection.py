@@ -166,9 +166,13 @@ class VideoDetectionEventListResponse(BaseModel):
 
 
 class VideoDetectionDeleteResponse(BaseModel):
-    status: Literal["archived"] = "archived"
+    status: Literal["archived", "deleted"] = "archived"
     id: uuid.UUID
     source_filename: str
     deleted_at: datetime
     deleted_by: str
     storage_objects_cleaned: int = 0
+    storage_objects_preserved: int = 0
+    storage_cleanup_failed: int = 0
+    events_deleted: int = 0
+    reid_records_deleted: int = 0

@@ -45,6 +45,11 @@ from app.services.megadescriptor import (
     MegaDescriptorExtractor,
     get_megadescriptor_extractor,
 )
+from app.services.media_cleanup import (
+    MediaCleanupPermissionError,
+    delete_image_detection_permanently,
+    execute_post_commit_storage_cleanup,
+)
 from app.services.reid_service import run_reid_for_detection
 from app.services.storage import ObjectStorageBackend, get_storage_backend
 from app.services.wildlife_intelligence import (
@@ -620,14 +625,17 @@ def clear_animal_detection_history(
     processing_status: str | None = Query(default=None),
     search: str | None = Query(default=None),
     reason: str | None = Query(default=None, max_length=255),
+    permanent: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     storage: ObjectStorageBackend = Depends(get_storage_backend),
 ) -> AnimalDetectionClearResponse:
-    """Soft-deletes all eligible active detection history records for the authenticated caller.
+    """Deletes or archives all eligible active detection history records for the authenticated caller.
 
-    Preserves linked sightings, alerts, incidents, animal identities, Re-ID embeddings, and crops.
-    Unreferenced source image objects are cleaned from storage only after the DB transaction commits.
+    When permanent=true, permanently removes detection records, orphaned Re-ID links, and unused media
+    while preserving linked sightings, alerts, incidents, compliance logs, animal identities, and shared media.
+    When permanent=false (default), preserves legacy soft-archive behavior.
     """
     base_stmt = _build_detection_filter_stmt(
         processing_status=processing_status,
@@ -645,6 +653,52 @@ def clear_animal_detection_history(
             skipped_unauthorized_count=skipped,
             storage_objects_cleaned=0,
             storage_objects_preserved=0,
+            storage_cleanup_failed=0,
+            permanent=permanent,
+        )
+
+    if permanent:
+        total_cleaned = 0
+        total_preserved = 0
+        total_failed = 0
+        cleared = 0
+        try:
+            for record in eligible:
+                res = delete_image_detection_permanently(
+                    db,
+                    record,
+                    principal=principal,
+                    storage=storage,
+                    settings=settings,
+                    reason=reason,
+                )
+                cleared += res.records_deleted
+                total_cleaned += res.storage_objects_cleaned
+                total_preserved += res.storage_objects_preserved
+                total_failed += res.storage_cleanup_failed
+        except MediaCleanupPermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+        except Exception:
+            logger.exception(
+                "Failed to permanently clear animal detection history for actor=%s",
+                principal.audit_label,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to clear detection history. Database changes were rolled back.",
+            )
+
+        return AnimalDetectionClearResponse(
+            status="cleared",
+            cleared_count=cleared,
+            skipped_unauthorized_count=skipped,
+            storage_objects_cleaned=total_cleaned,
+            storage_objects_preserved=total_preserved,
+            storage_cleanup_failed=total_failed,
+            permanent=True,
         )
 
     now = datetime.now(timezone.utc)
@@ -674,28 +728,31 @@ def clear_animal_detection_history(
             detail="Failed to clear detection history. Database changes were rolled back.",
         )
 
-    cleaned_count = 0
-    for key in unreferenced_keys:
-        try:
-            storage.delete(key)
-            cleaned_count += 1
-        except Exception:
-            logger.warning("Post-commit storage cleanup failed for unreferenced key=%s", key)
+    cleanup_outcome = execute_post_commit_storage_cleanup(
+        storage,
+        settings,
+        unreferenced_keys,
+        context_type="image_detection_clear",
+        context_id=str(principal.user_id or principal.audit_label),
+    )
 
     logger.info(
-        "Cleared animal detection history actor=%s cleared=%d skipped=%d storage_cleaned=%d storage_preserved=%d",
+        "Cleared animal detection history actor=%s cleared=%d skipped=%d storage_cleaned=%d storage_preserved=%d failed=%d",
         principal.audit_label,
         len(eligible),
         skipped,
-        cleaned_count,
+        cleanup_outcome.cleaned_count,
         preserved_count,
+        cleanup_outcome.failed_count,
     )
     return AnimalDetectionClearResponse(
         status="cleared",
         cleared_count=len(eligible),
         skipped_unauthorized_count=skipped,
-        storage_objects_cleaned=cleaned_count,
+        storage_objects_cleaned=cleanup_outcome.cleaned_count,
         storage_objects_preserved=preserved_count,
+        storage_cleanup_failed=cleanup_outcome.failed_count,
+        permanent=False,
     )
 
 
@@ -730,11 +787,13 @@ def get_animal_detection(
 def delete_animal_detection(
     detection_id: uuid.UUID,
     reason: str | None = Query(default=None, max_length=255),
+    permanent: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     storage: ObjectStorageBackend = Depends(get_storage_backend),
 ) -> AnimalDetectionDeleteResponse:
-    """Soft-deletes/archives a single detection record with RBAC and evidence preservation."""
+    """Deletes or archives a single detection record with RBAC and shared-media protection."""
     record = db.get(AnimalDetection, detection_id)
     if not record or record.is_deleted:
         raise HTTPException(
@@ -746,6 +805,43 @@ def delete_animal_detection(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Insufficient permissions. Only the uploader, a reviewer, or an administrator can delete this detection record.",
+        )
+
+    if permanent:
+        try:
+            res = delete_image_detection_permanently(
+                db,
+                record,
+                principal=principal,
+                storage=storage,
+                settings=settings,
+                reason=reason,
+            )
+        except MediaCleanupPermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+        except Exception:
+            logger.exception("Failed to permanently delete animal detection id=%s", detection_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to delete detection record. Database changes were rolled back.",
+            )
+
+        return AnimalDetectionDeleteResponse(
+            status="deleted",
+            id=res.id,
+            source_filename=res.source_filename,
+            deleted_at=res.deleted_at,
+            deleted_by=res.deleted_by,
+            storage_cleaned=res.storage_cleaned,
+            storage_preserved_reason=res.storage_preserved_reason,
+            records_deleted=res.records_deleted,
+            reid_records_deleted=res.reid_records_deleted,
+            storage_objects_cleaned=res.storage_objects_cleaned,
+            storage_objects_preserved=res.storage_objects_preserved,
+            storage_cleanup_failed=res.storage_cleanup_failed,
         )
 
     now = datetime.now(timezone.utc)
@@ -767,17 +863,14 @@ def delete_animal_detection(
             detail="Failed to delete detection record. Database changes were rolled back.",
         )
 
-    storage_cleaned = False
-    if key_to_clean:
-        try:
-            storage.delete(key_to_clean)
-            storage_cleaned = True
-        except Exception:
-            logger.warning(
-                "Post-commit storage cleanup failed for unreferenced detection id=%s key=%s",
-                detection_id,
-                key_to_clean,
-            )
+    cleanup_outcome = execute_post_commit_storage_cleanup(
+        storage,
+        settings,
+        [key_to_clean] if key_to_clean else [],
+        context_type="image_detection_archive",
+        context_id=str(detection_id),
+    )
+    storage_cleaned = cleanup_outcome.cleaned_count > 0
 
     logger.info(
         "Archived animal detection id=%s actor=%s storage_cleaned=%s preserved_reason=%s",
@@ -794,6 +887,9 @@ def delete_animal_detection(
         deleted_by=principal.audit_label,
         storage_cleaned=storage_cleaned,
         storage_preserved_reason=ref_reason,
+        storage_objects_cleaned=cleanup_outcome.cleaned_count,
+        storage_objects_preserved=1 if ref_reason else 0,
+        storage_cleanup_failed=cleanup_outcome.failed_count,
     )
 
 

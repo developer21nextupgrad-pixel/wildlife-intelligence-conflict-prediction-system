@@ -37,6 +37,14 @@ from app.schemas.video_detection import (
 )
 from app.services.animal_detection import AnimalDetectionPipeline, get_animal_detection_pipeline
 from app.services.filters import paginate_select
+from app.services.media_cleanup import (
+    ActiveVideoJobConflictError,
+    MediaCleanupPermissionError,
+    delete_video_detection_job_permanently,
+    ensure_video_job_not_running,
+    execute_post_commit_storage_cleanup,
+    find_storage_key_reference_reason,
+)
 from app.services.storage import ObjectStorageBackend, get_storage_backend
 from app.services.video_detection import (
     SUPPORTED_VIDEO_DETECTION_EXTENSIONS,
@@ -797,8 +805,10 @@ def retry_video_detection_job(
 def delete_video_detection_job(
     job_id: uuid.UUID,
     reason: str | None = Query(default=None, max_length=255),
+    permanent: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     storage: ObjectStorageBackend = Depends(get_storage_backend),
 ) -> VideoDetectionDeleteResponse:
     job = db.get(VideoDetectionJob, job_id)
@@ -814,8 +824,56 @@ def delete_video_detection_job(
             detail="Insufficient permissions. Only the uploader, a reviewer, or an administrator can delete this video detection job.",
         )
 
+    try:
+        ensure_video_job_not_running(job)
+    except ActiveVideoJobConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if permanent:
+        try:
+            res = delete_video_detection_job_permanently(
+                db,
+                job,
+                principal=principal,
+                storage=storage,
+                settings=settings,
+                reason=reason,
+            )
+        except ActiveVideoJobConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        except MediaCleanupPermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+        except Exception:
+            logger.exception("Failed to permanently delete video detection job id=%s", job_id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to delete video detection job. Database changes were rolled back.",
+            )
+
+        return VideoDetectionDeleteResponse(
+            status="deleted",
+            id=res.id,
+            source_filename=res.source_filename,
+            deleted_at=res.deleted_at,
+            deleted_by=res.deleted_by,
+            storage_objects_cleaned=res.storage_objects_cleaned,
+            storage_objects_preserved=res.storage_objects_preserved,
+            storage_cleanup_failed=res.storage_cleanup_failed,
+            events_deleted=res.events_deleted,
+            reid_records_deleted=res.reid_records_deleted,
+        )
+
     now = datetime.now(timezone.utc)
-    keys_to_clean = [
+    candidate_keys = [
         k
         for k in (
             job.source_video_object_key,
@@ -824,19 +882,42 @@ def delete_video_detection_job(
         )
         if k
     ]
-    job.is_deleted = True
-    job.deleted_at = now
-    job.deleted_by = principal.audit_label
-    job.deletion_reason = (reason or "Removed from video detection history").strip()[:255]
-    db.commit()
+    keys_to_clean: list[str] = []
+    preserved_keys: dict[str, str] = {}
 
-    cleaned = 0
-    for key in keys_to_clean:
-        try:
-            storage.delete(key)
-            cleaned += 1
-        except Exception:
-            logger.warning("Post-commit video storage cleanup failed for key=%s", key)
+    try:
+        for key in candidate_keys:
+            ref_reason = find_storage_key_reference_reason(
+                db,
+                key,
+                exclude_video_job_id=job.id,
+            )
+            if ref_reason:
+                preserved_keys[key] = ref_reason
+            else:
+                keys_to_clean.append(key)
+
+        job.is_deleted = True
+        job.deleted_at = now
+        job.deleted_by = principal.audit_label
+        job.deletion_reason = (reason or "Removed from video detection history").strip()[:255]
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to archive video detection job id=%s", job_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete video detection job. Database changes were rolled back.",
+        )
+
+    cleanup_outcome = execute_post_commit_storage_cleanup(
+        storage,
+        settings,
+        keys_to_clean,
+        preserved_keys=preserved_keys,
+        context_type="video_detection_archive",
+        context_id=str(job_id),
+    )
 
     return VideoDetectionDeleteResponse(
         status="archived",
@@ -844,5 +925,7 @@ def delete_video_detection_job(
         source_filename=job.source_filename,
         deleted_at=now,
         deleted_by=principal.audit_label,
-        storage_objects_cleaned=cleaned,
+        storage_objects_cleaned=cleanup_outcome.cleaned_count,
+        storage_objects_preserved=cleanup_outcome.preserved_count,
+        storage_cleanup_failed=cleanup_outcome.failed_count,
     )
