@@ -38,6 +38,7 @@ from app.schemas.animal_intelligence import (
     AnimalHistoryClearRequest,
     AnimalHistoryClearResponse,
     AnimalHistoryDeleteResponse,
+    AnimalIdentityDeleteResponse,
     AnimalIdentityDetailResponse,
     AnimalIdentitySummaryResponse,
     AnimalMergeRequest,
@@ -55,9 +56,12 @@ from app.services.filters import paginate_select
 from app.services.media_cleanup import (
     CONFIRMED_VERIFICATION_STATUSES,
     ActiveVideoJobConflictError,
+    AnimalIdentityDeleteBlockedError,
     MediaCleanupNotFoundError,
     MediaCleanupPermissionError,
+    can_delete_animal_identity,
     delete_animal_history_items,
+    delete_animal_identity_permanently,
     delete_reid_match_permanently,
 )
 from app.services.reid_service import apply_manual_review, merge_animal_identities
@@ -152,6 +156,8 @@ def _identity_to_summary(
     api_prefix: str,
     primary_embedding_id: uuid.UUID | None = None,
     aggregates: dict[str, Any] | None = None,
+    *,
+    can_delete: bool = False,
 ) -> AnimalIdentitySummaryResponse:
     crop_url = (
         f"{api_prefix}/animal-intelligence/crops/{primary_embedding_id}/image"
@@ -183,6 +189,7 @@ def _identity_to_summary(
         total_detection_events=total_events,
         last_location=last_location,
         notes=record.notes,
+        can_delete=can_delete,
         created_at=record.created_at,
         updated_at=record.updated_at,
     )
@@ -492,10 +499,76 @@ def _has_valid_registry_presence_clause():
     )
 
 
+def _resolve_identity_delete_permissions(
+    db: Session,
+    identities: list[AnimalIdentity],
+    principal: AuthenticatedPrincipal,
+) -> dict[uuid.UUID, bool]:
+    """Batch-resolves can_delete for Unified Animal Registry cards without N+1 queries."""
+    if not identities:
+        return {}
+    effective = principal.effective_roles
+    if "admin" in effective or "reviewer" in effective:
+        return {item.id: True for item in identities}
+    if principal.user_id is None:
+        return {item.id: False for item in identities}
+
+    ident_ids = [item.id for item in identities]
+    embs = list(
+        db.execute(
+            select(
+                AnimalEmbedding.animal_identity_id,
+                AnimalEmbedding.detection_id,
+                AnimalEmbedding.video_job_id,
+            ).where(AnimalEmbedding.animal_identity_id.in_(ident_ids))
+        ).all()
+    )
+    det_ids = {det_id for _, det_id, _ in embs if det_id is not None}
+    job_ids = {job_id for _, _, job_id in embs if job_id is not None}
+
+    det_owners: dict[uuid.UUID, uuid.UUID | None] = {}
+    if det_ids:
+        for row_id, owner_id in db.execute(
+            select(AnimalDetection.id, AnimalDetection.uploaded_by_user_id).where(
+                AnimalDetection.id.in_(list(det_ids))
+            )
+        ).all():
+            det_owners[row_id] = owner_id
+
+    job_owners: dict[uuid.UUID, uuid.UUID | None] = {}
+    if job_ids:
+        for row_id, owner_id in db.execute(
+            select(VideoDetectionJob.id, VideoDetectionJob.uploaded_by_user_id).where(
+                VideoDetectionJob.id.in_(list(job_ids))
+            )
+        ).all():
+            job_owners[row_id] = owner_id
+
+    embs_by_ident: dict[uuid.UUID, list[tuple[uuid.UUID | None, uuid.UUID | None]]] = {}
+    for ident_id, det_id, job_id in embs:
+        if ident_id is not None:
+            embs_by_ident.setdefault(ident_id, []).append((det_id, job_id))
+
+    perms: dict[uuid.UUID, bool] = {}
+    for item in identities:
+        item_embs = embs_by_ident.get(item.id) or []
+        if not item_embs:
+            perms[item.id] = False
+            continue
+        allowed = True
+        for det_id, job_id in item_embs:
+            owned_det = det_id is not None and det_owners.get(det_id) == principal.user_id
+            owned_job = job_id is not None and job_owners.get(job_id) == principal.user_id
+            if not (owned_det or owned_job):
+                allowed = False
+                break
+        perms[item.id] = allowed
+    return perms
+
+
 @router.get(
     "/animals",
     response_model=PaginatedResponse[AnimalIdentitySummaryResponse],
-    dependencies=[Depends(require_roles("operator"))],
 )
 def list_animal_identities(
     response: Response,
@@ -510,6 +583,7 @@ def list_animal_identities(
     date_to: datetime | None = Query(default=None),
     include_merged: bool = Query(default=False),
     search: str | None = Query(default=None),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PaginatedResponse[AnimalIdentitySummaryResponse]:
@@ -576,6 +650,7 @@ def list_animal_identities(
     )
     api_prefix = settings.api_v1_prefix.rstrip("/")
     aggregates_map = _resolve_identity_aggregates(db, [item.id for item in items])
+    delete_perms = _resolve_identity_delete_permissions(db, items, principal)
     return PaginatedResponse[AnimalIdentitySummaryResponse](
         items=[
             _identity_to_summary(
@@ -583,6 +658,7 @@ def list_animal_identities(
                 api_prefix,
                 (aggregates_map.get(item.id) or {}).get("primary_embedding_id"),
                 aggregates_map.get(item.id),
+                can_delete=delete_perms.get(item.id, False),
             )
             for item in items
         ],
@@ -628,13 +704,15 @@ def merge_duplicate_animal_identities(
 @router.get(
     "/animals/{animal_id}",
     response_model=AnimalIdentityDetailResponse,
-    dependencies=[Depends(require_roles("operator"))],
 )
 def get_animal_identity(
     animal_id: uuid.UUID,
+    response: Response,
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> AnimalIdentityDetailResponse:
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     identity = db.get(AnimalIdentity, animal_id)
     if not identity:
         raise HTTPException(
@@ -689,7 +767,13 @@ def get_animal_identity(
     aggregates_map = _resolve_identity_aggregates(db, [animal_id])
     agg = aggregates_map.get(animal_id)
     primary_emb_id = (agg or {}).get("primary_embedding_id") or (embeddings[0].id if embeddings else None)
-    summary = _identity_to_summary(identity, api_prefix, primary_emb_id, agg)
+    summary = _identity_to_summary(
+        identity,
+        api_prefix,
+        primary_emb_id,
+        agg,
+        can_delete=can_delete_animal_identity(db, identity, principal),
+    )
     code_by_id = _resolve_animal_codes_for_matches(db, matches)
     detection_history = _build_unified_detection_history(
         db,
@@ -708,6 +792,61 @@ def get_animal_identity(
         review_logs=[IdentityReviewLogResponse.model_validate(log) for log in review_logs],
         detection_history=detection_history,
         merged_from_codes=merged_from_codes,
+    )
+
+
+@router.delete(
+    "/animals/{animal_id}",
+    response_model=AnimalIdentityDeleteResponse,
+)
+def delete_animal_identity_record(
+    animal_id: uuid.UUID,
+    response: Response,
+    reason: str | None = Query(default=None, max_length=255),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: ObjectStorageBackend = Depends(get_storage_backend),
+) -> AnimalIdentityDeleteResponse:
+    """Validates dependencies and permanently deletes an AnimalIdentity and its exclusive records.
+
+    Blocks with 409 Conflict when protected operational/confirmed references exist.
+    """
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    try:
+        res = delete_animal_identity_permanently(
+            db,
+            animal_id=animal_id,
+            principal=principal,
+            storage=storage,
+            settings=settings,
+            reason=reason,
+        )
+    except MediaCleanupPermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except (AnimalIdentityDeleteBlockedError, ActiveVideoJobConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Failed to permanently delete animal identity id=%s", animal_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete animal identity. Database changes were rolled back.",
+        )
+
+    return AnimalIdentityDeleteResponse(
+        status="already_deleted" if res.status == "already_deleted" else "deleted",
+        id=res.id,
+        animal_code=res.animal_code,
+        species=res.species,
+        records_deleted=res.records_deleted,
+        source_detections_deleted=res.source_detections_deleted,
+        reid_records_deleted=res.reid_records_deleted,
+        storage_objects_cleaned=res.storage_objects_cleaned,
+        storage_objects_preserved=res.storage_objects_preserved,
+        storage_cleanup_failed=res.storage_cleanup_failed,
+        storage_preserved_reason=res.storage_preserved_reason,
+        deleted_at=res.deleted_at,
+        deleted_by=res.deleted_by,
     )
 
 

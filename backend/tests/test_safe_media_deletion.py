@@ -141,14 +141,14 @@ def _make_embedding_and_match(
         cctv_event_id=cctv_event_id,
         source_type=source_type,
         observed_at=now,
-        detection_item_index=0,
+        detection_item_index=1,
         animal_identity_id=identity.id,
         crop_object_key=crop_key,
         species=identity.species,
         model_name="megadescriptor",
         model_version="v1",
         embedding_dim=4,
-        embedding_json=[0.5, 0.5, 0.5, 0.5],
+        embedding=[0.5, 0.5, 0.5, 0.5],
         crop_width=128,
         crop_height=128,
         blur_score=120.0,
@@ -167,16 +167,15 @@ def _make_embedding_and_match(
         source_type=source_type,
         observed_at=now,
         embedding_id=emb.id,
-        detection_item_index=0,
+        detection_item_index=1,
         species=identity.species,
         matched_animal_id=identity.id,
         similarity_score=0.91,
         decision="auto_matched",
         review_status="approved",
-        top_candidates_json=[],
-        crop_object_key=crop_key,
+        top_candidates=[],
         model_version="v1",
-        thresholds_snapshot_json={},
+        thresholds_snapshot={},
     )
     db_session.add(match)
     db_session.flush()
@@ -217,7 +216,6 @@ def _make_video_job(
         source_filename=Path(source_key).name,
         content_type="video/mp4",
         file_size_bytes=15,
-        storage_backend="local",
         source_video_object_key=source_key,
         processed_video_object_key=processed_key,
         thumbnail_object_key=thumb_key,
@@ -340,7 +338,7 @@ def test_permanent_video_delete_removes_job_events_and_unused_files_and_protects
         species_label="Bengal Tiger",
         detector_confidence=0.9,
         species_confidence=0.91,
-        bbox_json={"xmin": 0.1, "ymin": 0.1, "width": 0.3, "height": 0.3},
+        bbox={"xmin": 0.1, "ymin": 0.1, "width": 0.3, "height": 0.3},
         animal_identity_id=identity.id,
         animal_code=identity.animal_code,
     )
@@ -420,8 +418,9 @@ def test_animal_history_individual_delete_and_clear_selected_and_all_preserve_id
         district="Bandipur Division",
         latitude=11.66,
         longitude=76.62,
+        geom="POINT(76.62 11.66)",
         stream_protocol="rtsp",
-        encrypted_stream_url="enc",
+        stream_url_encrypted="enc",
         masked_stream_hint="rtsp://***",
     )
     db_session.add(cam)
@@ -433,7 +432,7 @@ def test_animal_history_individual_delete_and_clear_selected_and_all_preserve_id
         species_label="Bengal Tiger",
         detector_confidence=0.88,
         species_confidence=0.90,
-        bbox_json={},
+        bbox={},
         detected_at=datetime.now(timezone.utc),
         latitude=11.66,
         longitude=76.62,
@@ -442,6 +441,7 @@ def test_animal_history_individual_delete_and_clear_selected_and_all_preserve_id
         snapshot_object_key="cctv/snap1.jpg",
         animal_identity_id=target_animal.id,
         animal_code=target_animal.animal_code,
+        dedup_key="cctv-del-1",
     )
     storage.save_bytes("cctv/snap1.jpg", b"snap-bytes", content_type="image/jpeg")
     db_session.add(cctv_ev)
@@ -1145,7 +1145,7 @@ def test_reid_match_delete_video_preserves_video_files_other_tracks_and_blocks_a
         species_label="Bengal Tiger",
         detector_confidence=0.91,
         species_confidence=0.93,
-        bbox_json={"xmin": 0.1, "ymin": 0.1, "width": 0.2, "height": 0.2},
+        bbox={"xmin": 0.1, "ymin": 0.1, "width": 0.2, "height": 0.2},
         animal_identity_id=track1_identity.id,
         animal_code=track1_identity.animal_code,
     )
@@ -1158,7 +1158,7 @@ def test_reid_match_delete_video_preserves_video_files_other_tracks_and_blocks_a
         species_label="Bengal Tiger",
         detector_confidence=0.88,
         species_confidence=0.90,
-        bbox_json={"xmin": 0.4, "ymin": 0.2, "width": 0.2, "height": 0.2},
+        bbox={"xmin": 0.4, "ymin": 0.2, "width": 0.2, "height": 0.2},
         animal_identity_id=track2_identity.id,
         animal_code=track2_identity.animal_code,
     )
@@ -1289,5 +1289,353 @@ def test_reid_match_delete_rbac_and_storage_failure_retry(
     assert retry_res["remaining"] == 0
     assert storage.exists(img_key) is False
     assert storage.exists(crop_key) is False
+
+
+def test_generated_alert_ids_operational_safety_check_preserves_media_without_500_on_reid_match_delete(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    img_key = "detections/alert_linked_ele.jpg"
+    crop_key = "reid_crops/alert_linked_ele_crop.jpg"
+    identity = _make_identity(
+        db_session,
+        animal_code="ELE-901",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key=crop_key,
+    )
+    alert = Alert(
+        title="Elephant near village boundary",
+        message="Triggered via generated_alert_ids linkage",
+        severity="High",
+        species="Asian Elephant",
+        affected_village="Mangala",
+        district="Bandipur Division",
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        alert_time="Just now",
+        triggered_at=datetime.now(timezone.utc),
+    )
+    db_session.add(alert)
+    db_session.flush()
+
+    det = _make_image_detection(db_session, storage, image_key=img_key)
+    det.generated_alert_ids = [str(alert.id)]
+    _, match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=identity,
+        crop_key=crop_key,
+        source_type="image",
+        detection_id=det.id,
+    )
+    db_session.commit()
+
+    # Must NOT raise AttributeError / 500; must inspect AnimalDetection.generated_alert_ids and preserve source media
+    resp = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match.id}", headers=admin_headers
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "deleted"
+    assert body["storage_objects_preserved"] >= 1
+    assert "linked alert" in (body["storage_preserved_reason"] or "").lower()
+    assert storage.exists(img_key) is True
+    assert storage.exists(crop_key) is False
+    db_session.expire_all()
+    assert db_session.get(Alert, alert.id) is not None
+
+
+def test_registry_identity_permanent_delete_removes_provisional_exclusive_records_and_preserves_shared_and_video(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    owner_id = uuid.uuid4()
+    other_operator_id = uuid.uuid4()
+    owner_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=owner_id)}"
+    }
+    other_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=other_operator_id)}"
+    }
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    # 1. Provisional identity with exclusive image + completed video track + shared crop with unrelated animal
+    exclusive_img = "detections/reg_ele004.jpg"
+    exclusive_crop = "reid_crops/reg_ele004_crop.jpg"
+    shared_crop = "reid_crops/reg_shared_crop.jpg"
+
+    target = _make_identity(
+        db_session,
+        animal_code="ELE-004",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key=exclusive_crop,
+    )
+    unrelated = _make_identity(
+        db_session,
+        animal_code="CAN-002",
+        species="Indian Leopard",
+        verification_status="provisional",
+        primary_crop_key=shared_crop,
+    )
+    det = _make_image_detection(
+        db_session, storage, image_key=exclusive_img, uploader_id=owner_id
+    )
+    emb_img, match_img, review_log = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=target,
+        crop_key=exclusive_crop,
+        source_type="image",
+        detection_id=det.id,
+        with_review_log=True,
+    )
+    video_job = _make_video_job(
+        db_session,
+        storage,
+        status="completed",
+        uploader_id=owner_id,
+        source_key="videos/raw/reg_ele_clip.mp4",
+        processed_key="videos/processed/reg_ele_clip_out.mp4",
+        thumb_key="videos/thumbs/reg_ele_clip.jpg",
+    )
+    vid_ev = VideoDetectionEvent(
+        job_id=video_job.id,
+        track_id=1,
+        frame_index=12,
+        timestamp_seconds=2.0,
+        category="animal",
+        species_label="Asian Elephant",
+        detector_confidence=0.92,
+        species_confidence=0.94,
+        bbox={"xmin": 0.1, "ymin": 0.1, "width": 0.3, "height": 0.3},
+        animal_identity_id=target.id,
+        animal_code=target.animal_code,
+    )
+    db_session.add(vid_ev)
+    db_session.flush()
+    emb_vid, match_vid, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=target,
+        crop_key=shared_crop,
+        source_type="video",
+        video_job_id=video_job.id,
+        video_event_id=vid_ev.id,
+    )
+    vid_ev.embedding_id = emb_vid.id
+    vid_ev.reid_match_id = match_vid.id
+
+    # Unrelated animal also references shared_crop
+    other_emb, other_match, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=unrelated,
+        crop_key=shared_crop,
+        source_type="image",
+    )
+    db_session.commit()
+
+    # Unauthorized operator sees can_delete=False and gets 403
+    other_list = client.get("/api/v1/animal-intelligence/animals", headers=other_headers)
+    assert other_list.status_code == 200
+    other_card = next(item for item in other_list.json()["items"] if item["id"] == str(target.id))
+    assert other_card["can_delete"] is False
+    assert (
+        client.delete(
+            f"/api/v1/animal-intelligence/animals/{target.id}", headers=other_headers
+        ).status_code
+        == 403
+    )
+
+    # Uploader sees can_delete=True and deletes successfully
+    owner_list = client.get("/api/v1/animal-intelligence/animals", headers=owner_headers)
+    assert owner_list.status_code == 200
+    owner_card = next(item for item in owner_list.json()["items"] if item["id"] == str(target.id))
+    assert owner_card["can_delete"] is True
+
+    del_resp = client.delete(
+        f"/api/v1/animal-intelligence/animals/{target.id}", headers=owner_headers
+    )
+    assert del_resp.status_code == 200, del_resp.text
+    assert "no-store" in del_resp.headers.get("cache-control", "").lower()
+    body = del_resp.json()
+    assert body["status"] == "deleted"
+    assert body["animal_code"] == "ELE-004"
+    assert body["source_detections_deleted"] == 1
+    assert body["reid_records_deleted"] == 4
+    assert body["storage_objects_cleaned"] == 2
+    assert body["storage_objects_preserved"] == 1
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, target.id) is None
+    assert db_session.get(AnimalDetection, det.id) is None
+    assert db_session.get(AnimalEmbedding, emb_img.id) is None
+    assert db_session.get(AnimalEmbedding, emb_vid.id) is None
+    assert db_session.get(ReidMatch, match_img.id) is None
+    assert db_session.get(ReidMatch, match_vid.id) is None
+    # Exclusive files deleted; shared crop & video files preserved
+    assert storage.exists(exclusive_img) is False
+    assert storage.exists(exclusive_crop) is False
+    assert storage.exists(shared_crop) is True
+    assert storage.exists("videos/raw/reg_ele_clip.mp4") is True
+    assert storage.exists("videos/processed/reg_ele_clip_out.mp4") is True
+    # Video job, detached video event, unrelated animal, and compliance review log survive
+    assert db_session.get(VideoDetectionJob, video_job.id) is not None
+    refreshed_vev = db_session.get(VideoDetectionEvent, vid_ev.id)
+    assert refreshed_vev is not None
+    assert refreshed_vev.animal_identity_id is None
+    assert db_session.get(AnimalIdentity, unrelated.id) is not None
+    assert db_session.get(AnimalEmbedding, other_emb.id) is not None
+    assert db_session.get(ReidMatch, other_match.id) is not None
+    preserved_log = db_session.get(IdentityReviewLog, review_log.id)
+    assert preserved_log is not None
+    assert preserved_log.animal_identity_id is None
+
+    # Repeat delete is idempotent
+    repeat = client.delete(
+        f"/api/v1/animal-intelligence/animals/{target.id}", headers=admin_headers
+    )
+    assert repeat.status_code == 200
+    assert repeat.json()["status"] == "already_deleted"
+
+
+def test_registry_identity_delete_blocks_protected_confirmed_sighting_alert_cctv_and_active_video(
+    db_session: Session, tmp_path: Path
+):
+    client, storage, settings = _build_client(db_session, tmp_path)
+    admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
+
+    # 1. Confirmed identity with active embedding -> 409 Conflict
+    confirmed = _make_identity(
+        db_session,
+        animal_code="TIG-950",
+        verification_status="confirmed",
+        primary_crop_key="reid_crops/conf_950.jpg",
+    )
+    _make_embedding_and_match(
+        db_session, storage, identity=confirmed, crop_key="reid_crops/conf_950.jpg"
+    )
+
+    # 2. Provisional identity linked to GIS Sighting + Alert -> 409 Conflict
+    ops_animal = _make_identity(
+        db_session,
+        animal_code="ELE-951",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/ops_951.jpg",
+    )
+    _make_embedding_and_match(
+        db_session, storage, identity=ops_animal, crop_key="reid_crops/ops_951.jpg"
+    )
+    sighting = Sighting(
+        sighting_code="SGT-BLK-951",
+        species="Asian Elephant",
+        timestamp=datetime.now(timezone.utc),
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        location_name="Bandipur Corridor",
+        forest_range="Bandipur",
+        observation_details="Active herd sighting",
+        observer_name="Ranger K",
+        observer_role="RFO",
+        animal_identity_id=ops_animal.id,
+    )
+    alert = Alert(
+        title="Corridor movement alert",
+        message="Elephant near perimeter",
+        severity="High",
+        species="Asian Elephant",
+        affected_village="Mangala",
+        district="Bandipur Division",
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        alert_time="Just now",
+        triggered_at=datetime.now(timezone.utc),
+        animal_identity_id=ops_animal.id,
+    )
+    db_session.add_all([sighting, alert])
+
+    # 3. Provisional identity linked to CCTV event -> 409 Conflict
+    cctv_animal = _make_identity(
+        db_session,
+        animal_code="LEO-952",
+        species="Indian Leopard",
+        verification_status="provisional",
+        primary_crop_key="reid_crops/cctv_952.jpg",
+    )
+    cam = CctvCamera(
+        camera_code="CAM-BLK-952",
+        name="East Gate Cam",
+        location_name="East Gate",
+        forest_range="Bandipur",
+        district="Bandipur Division",
+        latitude=11.66,
+        longitude=76.62,
+        geom="POINT(76.62 11.66)",
+        stream_protocol="rtsp",
+        stream_url_encrypted="enc",
+        masked_stream_hint="rtsp://***",
+    )
+    db_session.add(cam)
+    db_session.flush()
+    cctv_ev = CctvDetectionEvent(
+        cctv_camera_id=cam.id,
+        track_id=9,
+        category="animal",
+        species_label="Indian Leopard",
+        detector_confidence=0.90,
+        species_confidence=0.92,
+        bbox={},
+        detected_at=datetime.now(timezone.utc),
+        latitude=11.66,
+        longitude=76.62,
+        location_name="East Gate",
+        forest_range="Bandipur",
+        snapshot_object_key="cctv/blk_snap.jpg",
+        animal_identity_id=cctv_animal.id,
+        animal_code=cctv_animal.animal_code,
+        dedup_key="cctv-blk-952",
+    )
+    db_session.add(cctv_ev)
+    db_session.commit()
+
+    r1 = client.delete(
+        f"/api/v1/animal-intelligence/animals/{confirmed.id}", headers=admin_headers
+    )
+    assert r1.status_code == 409
+    assert "confirmed animal identity protection" in r1.json()["detail"].lower()
+
+    r2 = client.delete(
+        f"/api/v1/animal-intelligence/animals/{ops_animal.id}", headers=admin_headers
+    )
+    assert r2.status_code == 409
+    detail2 = r2.json()["detail"].lower()
+    assert "gis sighting" in detail2
+    assert "conflict alert" in detail2
+
+    r3 = client.delete(
+        f"/api/v1/animal-intelligence/animals/{cctv_animal.id}", headers=admin_headers
+    )
+    assert r3.status_code == 409
+    assert "cctv" in r3.json()["detail"].lower()
+
+    # Every protected identity, sighting, alert, CCTV event, and crop MUST remain intact
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, confirmed.id) is not None
+    assert db_session.get(AnimalIdentity, ops_animal.id) is not None
+    assert db_session.get(AnimalIdentity, cctv_animal.id) is not None
+    assert db_session.get(Sighting, sighting.id) is not None
+    assert db_session.get(Alert, alert.id) is not None
+    assert db_session.get(CctvDetectionEvent, cctv_ev.id) is not None
+    assert storage.exists("reid_crops/conf_950.jpg") is True
+    assert storage.exists("reid_crops/ops_951.jpg") is True
+
 
 

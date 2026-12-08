@@ -49,6 +49,10 @@ class MediaCleanupNotFoundError(LookupError):
     """Raised when a target record or animal identity cannot be found."""
 
 
+class AnimalIdentityDeleteBlockedError(RuntimeError):
+    """Raised when an AnimalIdentity cannot be permanently deleted due to protected dependencies."""
+
+
 @dataclass
 class StorageCleanupOutcome:
     cleaned_keys: list[str] = field(default_factory=list)
@@ -131,6 +135,23 @@ class ReidMatchPermanentDeleteResult:
     removed_identity_ids: list[uuid.UUID]
     preserved_identity: bool
     identity_removed: bool
+    storage_objects_cleaned: int
+    storage_objects_preserved: int
+    storage_cleanup_failed: int
+    storage_preserved_reason: str | None
+    deleted_at: datetime
+    deleted_by: str
+
+
+@dataclass
+class AnimalIdentityPermanentDeleteResult:
+    id: uuid.UUID
+    status: str
+    animal_code: str
+    species: str
+    records_deleted: int
+    source_detections_deleted: int
+    reid_records_deleted: int
     storage_objects_cleaned: int
     storage_objects_preserved: int
     storage_cleanup_failed: int
@@ -308,6 +329,35 @@ def can_delete_reid_match(
     return False
 
 
+def can_delete_animal_identity(
+    db: Session,
+    identity: AnimalIdentity,
+    principal: AuthenticatedPrincipal,
+) -> bool:
+    """Checks whether the authenticated principal can permanently delete an AnimalIdentity."""
+    effective = principal.effective_roles
+    if "admin" in effective or "reviewer" in effective:
+        return True
+    if principal.user_id is None:
+        return False
+
+    # Operators may only delete an identity when every linked embedding belongs to
+    # an image/video they uploaded themselves (and no CCTV records are attached).
+    embeddings = list(
+        db.execute(
+            select(AnimalEmbedding).where(AnimalEmbedding.animal_identity_id == identity.id)
+        )
+        .scalars()
+        .all()
+    )
+    if not embeddings:
+        return False
+    for emb in embeddings:
+        if not can_delete_history_embedding(db, emb, principal):
+            return False
+    return True
+
+
 def ensure_video_job_not_running(job: VideoDetectionJob) -> None:
     if (job.status or "").strip().lower() in ACTIVE_VIDEO_JOB_STATUSES:
         raise ActiveVideoJobConflictError(
@@ -449,7 +499,14 @@ def _find_detection_linked_operational_reason(
         reasons.append("linked sighting record(s)")
 
     alert_id_uuids: list[uuid.UUID] = []
-    for raw_id in record.generated_alert_ids_json or []:
+    raw_alert_ids = record.generated_alert_ids
+    if isinstance(raw_alert_ids, (list, tuple, set)):
+        iterable_alert_ids = raw_alert_ids
+    elif raw_alert_ids is not None:
+        iterable_alert_ids = (raw_alert_ids,)
+    else:
+        iterable_alert_ids = ()
+    for raw_id in iterable_alert_ids:
         try:
             alert_id_uuids.append(uuid.UUID(str(raw_id)))
         except (ValueError, TypeError):
@@ -1431,8 +1488,6 @@ def delete_reid_match_permanently(
         candidate_crop_keys: list[str] = []
         if emb is not None and can_delete_emb and emb.crop_object_key:
             candidate_crop_keys.append(emb.crop_object_key)
-        elif match.crop_object_key:
-            candidate_crop_keys.append(match.crop_object_key)
 
         # Preserve compliance audit review logs before deleting ReidMatch.
         preserve_review_logs_for_matches(db, [match.id])
@@ -1570,6 +1625,404 @@ def delete_reid_match_permanently(
         removed_identity_ids=removed_identity_ids,
         preserved_identity=not bool(removed_identity_ids),
         identity_removed=bool(removed_identity_ids),
+        storage_objects_cleaned=storage_outcome.cleaned_count,
+        storage_objects_preserved=storage_outcome.preserved_count,
+        storage_cleanup_failed=storage_outcome.failed_count,
+        storage_preserved_reason=preserved_reason,
+        deleted_at=now,
+        deleted_by=principal.audit_label,
+    )
+
+
+def _find_identity_blocking_dependencies(
+    db: Session,
+    identity: AnimalIdentity,
+) -> list[str]:
+    """Returns human-readable blocking dependency reasons preventing permanent deletion of an AnimalIdentity."""
+    reasons: list[str] = []
+    identity_id = identity.id
+
+    merged_children_count = int(
+        db.execute(
+            select(func.count(AnimalIdentity.id)).where(
+                AnimalIdentity.merged_into_identity_id == identity_id
+            )
+        ).scalar_one()
+        or 0
+    )
+    if merged_children_count > 0:
+        reasons.append(f"{merged_children_count} merged duplicate profile(s)")
+
+    sighting_count = int(
+        db.execute(
+            select(func.count(Sighting.id)).where(Sighting.animal_identity_id == identity_id)
+        ).scalar_one()
+        or 0
+    )
+    if sighting_count > 0:
+        reasons.append(f"{sighting_count} linked GIS sighting(s)")
+
+    alert_count = int(
+        db.execute(
+            select(func.count(Alert.id)).where(Alert.animal_identity_id == identity_id)
+        ).scalar_one()
+        or 0
+    )
+    if alert_count > 0:
+        reasons.append(f"{alert_count} linked conflict alert(s)")
+
+    iot_count = int(
+        db.execute(
+            select(func.count(IotEventRecord.id)).where(
+                IotEventRecord.animal_identity_id == identity_id
+            )
+        ).scalar_one()
+        or 0
+    )
+    if iot_count > 0:
+        reasons.append(f"{iot_count} linked IoT boundary event(s)")
+
+    cctv_count = int(
+        db.execute(
+            select(func.count(CctvDetectionEvent.id)).where(
+                CctvDetectionEvent.animal_identity_id == identity_id
+            )
+        ).scalar_one()
+        or 0
+    )
+    if cctv_count > 0:
+        reasons.append(f"{cctv_count} linked live CCTV detection event(s)")
+
+    # Block if any linked uploaded video job is actively queued or processing.
+    emb_job_ids = set(
+        db.execute(
+            select(AnimalEmbedding.video_job_id).where(
+                AnimalEmbedding.animal_identity_id == identity_id,
+                AnimalEmbedding.video_job_id.is_not(None),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    match_job_ids = set(
+        db.execute(
+            select(ReidMatch.video_job_id).where(
+                or_(
+                    ReidMatch.matched_animal_id == identity_id,
+                    ReidMatch.suggested_animal_id == identity_id,
+                ),
+                ReidMatch.video_job_id.is_not(None),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    linked_job_ids = [jid for jid in (emb_job_ids | match_job_ids) if jid is not None]
+    if linked_job_ids:
+        active_jobs_count = int(
+            db.execute(
+                select(func.count(VideoDetectionJob.id)).where(
+                    VideoDetectionJob.id.in_(linked_job_ids),
+                    func.lower(VideoDetectionJob.status).in_(ACTIVE_VIDEO_JOB_STATUSES),
+                )
+            ).scalar_one()
+            or 0
+        )
+        if active_jobs_count > 0:
+            reasons.append(f"{active_jobs_count} actively processing video job(s)")
+
+    # Protect human-confirmed identities that have valid operational, detection, or audit references.
+    is_confirmed = (identity.verification_status or "").strip().lower() in CONFIRMED_VERIFICATION_STATUSES
+    if is_confirmed:
+        emb_count = int(
+            db.execute(
+                select(func.count(AnimalEmbedding.id)).where(
+                    AnimalEmbedding.animal_identity_id == identity_id
+                )
+            ).scalar_one()
+            or 0
+        )
+        video_event_count = int(
+            db.execute(
+                select(func.count(VideoDetectionEvent.id)).where(
+                    VideoDetectionEvent.animal_identity_id == identity_id
+                )
+            ).scalar_one()
+            or 0
+        )
+        review_log_count = int(
+            db.execute(
+                select(func.count(IdentityReviewLog.id)).where(
+                    or_(
+                        IdentityReviewLog.animal_identity_id == identity_id,
+                        IdentityReviewLog.previous_animal_id == identity_id,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if reasons or emb_count > 0 or video_event_count > 0 or review_log_count > 0:
+            evidence_parts: list[str] = []
+            if emb_count > 0:
+                evidence_parts.append(f"{emb_count} reference/detection embedding(s)")
+            if video_event_count > 0:
+                evidence_parts.append(f"{video_event_count} video detection event(s)")
+            if review_log_count > 0:
+                evidence_parts.append(f"{review_log_count} audit review log(s)")
+            reasons.insert(
+                0,
+                "confirmed animal identity protection"
+                + (f" ({', '.join(evidence_parts)})" if evidence_parts else ""),
+            )
+
+    return reasons
+
+
+def delete_animal_identity_permanently(
+    db: Session,
+    *,
+    animal_id: uuid.UUID,
+    principal: AuthenticatedPrincipal,
+    storage: ObjectStorageBackend,
+    settings: Settings,
+    reason: str | None = None,
+) -> AnimalIdentityPermanentDeleteResult:
+    """Safely validates dependencies and permanently deletes an AnimalIdentity and its exclusive records.
+
+    Critical data safety guarantees:
+    - Blocks deletion with AnimalIdentityDeleteBlockedError (HTTP 409) when the identity is linked
+      to GIS sightings, conflict alerts, IoT events, live CCTV events, merged child profiles,
+      actively processing video jobs, or is a human-confirmed identity with valid references.
+    - Never deletes shared media files, unrelated animal detections, multi-animal photos,
+      video detection jobs/files, or compliance IdentityReviewLog audit records.
+    - Permanently deletes only exclusively associated embeddings, Re-ID matches, exclusively owned
+      unlinked image detections, the AnimalIdentity record itself, and unused media files post-commit.
+    - Idempotent: returns status='already_deleted' if `animal_id` no longer exists.
+    """
+    now = datetime.now(timezone.utc)
+    _ = reason
+    identity = db.get(AnimalIdentity, animal_id)
+    if identity is None:
+        return AnimalIdentityPermanentDeleteResult(
+            id=animal_id,
+            status="already_deleted",
+            animal_code="",
+            species="",
+            records_deleted=0,
+            source_detections_deleted=0,
+            reid_records_deleted=0,
+            storage_objects_cleaned=0,
+            storage_objects_preserved=0,
+            storage_cleanup_failed=0,
+            storage_preserved_reason=None,
+            deleted_at=now,
+            deleted_by=principal.audit_label,
+        )
+
+    if not can_delete_animal_identity(db, identity, principal):
+        raise MediaCleanupPermissionError(
+            "Insufficient permissions. Only a reviewer, an administrator, or the sole uploader "
+            "of this animal's detections can permanently delete this registry profile."
+        )
+
+    blocking_reasons = _find_identity_blocking_dependencies(db, identity)
+    if blocking_reasons:
+        raise AnimalIdentityDeleteBlockedError(
+            f"Cannot permanently delete animal identity {identity.animal_code} because it has "
+            f"protected dependencies: {', '.join(blocking_reasons)}. "
+            "Clear or unlink non-protected detections instead, or merge duplicate profiles."
+        )
+
+    animal_code = identity.animal_code
+    species = identity.species
+    preserved_keys: dict[str, str] = {}
+    keys_to_delete: list[str] = []
+    source_detections_deleted = 0
+    reid_records_deleted = 0
+
+    try:
+        embeddings = list(
+            db.execute(
+                select(AnimalEmbedding).where(AnimalEmbedding.animal_identity_id == animal_id)
+            )
+            .scalars()
+            .all()
+        )
+        emb_ids = [e.id for e in embeddings]
+        emb_id_strs = {str(eid) for eid in emb_ids}
+        candidate_crop_keys: list[str] = [
+            e.crop_object_key for e in embeddings if e.crop_object_key
+        ]
+        if identity.primary_crop_object_key:
+            candidate_crop_keys.append(identity.primary_crop_object_key)
+        linked_det_ids = sorted(
+            {e.detection_id for e in embeddings if e.detection_id is not None}, key=str
+        )
+
+        # Matches owned by this identity (either via its embeddings or matched_animal_id).
+        match_conditions = [ReidMatch.matched_animal_id == animal_id]
+        if emb_ids:
+            match_conditions.append(ReidMatch.embedding_id.in_(emb_ids))
+        matches = list(
+            db.execute(select(ReidMatch).where(or_(*match_conditions))).scalars().all()
+        )
+        match_ids = [m.id for m in matches]
+        match_id_strs = {str(mid) for mid in match_ids}
+
+        # Preserve compliance audit records without deleting any IdentityReviewLog rows.
+        preserve_review_logs_for_matches(db, match_ids)
+        db.execute(
+            update(IdentityReviewLog)
+            .where(IdentityReviewLog.animal_identity_id == animal_id)
+            .values(animal_identity_id=None)
+        )
+        db.execute(
+            update(IdentityReviewLog)
+            .where(IdentityReviewLog.previous_animal_id == animal_id)
+            .values(previous_animal_id=None)
+        )
+
+        # Detach any unrelated matches that merely listed this identity as suggested_animal_id.
+        db.execute(
+            update(ReidMatch)
+            .where(
+                ReidMatch.suggested_animal_id == animal_id,
+                ReidMatch.id.notin_(match_ids) if match_ids else True,
+            )
+            .values(suggested_animal_id=None)
+        )
+
+        # Detach VideoDetectionEvent Re-ID pointers without deleting VideoDetectionJob or video files.
+        video_ev_conditions = [VideoDetectionEvent.animal_identity_id == animal_id]
+        if emb_ids:
+            video_ev_conditions.append(VideoDetectionEvent.embedding_id.in_(emb_ids))
+        if match_ids:
+            video_ev_conditions.append(VideoDetectionEvent.reid_match_id.in_(match_ids))
+        db.execute(
+            update(VideoDetectionEvent)
+            .where(or_(*video_ev_conditions))
+            .values(
+                embedding_id=None,
+                reid_match_id=None,
+                animal_identity_id=None,
+                animal_code=None,
+            )
+        )
+
+        for match in matches:
+            db.delete(match)
+        for emb in embeddings:
+            db.delete(emb)
+        reid_records_deleted = len(matches) + len(embeddings)
+        db.flush()
+
+        # Evaluate linked uploaded image detections: delete ONLY if exclusively owned by this
+        # deleted identity and unreferenced by operational Sighting/Alert records.
+        candidate_source_image_keys: list[str] = []
+        for det_id in linked_det_ids:
+            det = db.get(AnimalDetection, det_id)
+            if det is None:
+                continue
+            remaining_det_embs = int(
+                db.execute(
+                    select(func.count(AnimalEmbedding.id)).where(
+                        AnimalEmbedding.detection_id == det_id
+                    )
+                ).scalar_one()
+                or 0
+            )
+            remaining_det_matches = int(
+                db.execute(
+                    select(func.count(ReidMatch.id)).where(ReidMatch.detection_id == det_id)
+                ).scalar_one()
+                or 0
+            )
+            operational_reason = _find_detection_linked_operational_reason(db, det)
+            if remaining_det_embs == 0 and remaining_det_matches == 0 and operational_reason is None:
+                if det.image_object_key:
+                    candidate_source_image_keys.append(det.image_object_key)
+                db.execute(
+                    update(VideoDetectionJob)
+                    .where(VideoDetectionJob.summary_detection_id == det_id)
+                    .values(summary_detection_id=None)
+                )
+                db.delete(det)
+                source_detections_deleted += 1
+            else:
+                if det.image_object_key and operational_reason:
+                    preserved_keys[det.image_object_key] = operational_reason
+                if isinstance(det.detections, list):
+                    updated_items = []
+                    changed = False
+                    animal_id_str = str(animal_id)
+                    for entry in det.detections:
+                        if isinstance(entry, dict) and (
+                            str(entry.get("animal_identity_id") or "") == animal_id_str
+                            or str(entry.get("reid_match_id") or "") in match_id_strs
+                            or str(entry.get("embedding_id") or "") in emb_id_strs
+                        ):
+                            cleaned = dict(entry)
+                            cleaned["reid_match_id"] = None
+                            cleaned["embedding_id"] = None
+                            cleaned["crop_object_key"] = None
+                            cleaned["animal_identity_id"] = None
+                            cleaned["animal_code"] = None
+                            cleaned["reid_decision"] = None
+                            cleaned["reid_review_status"] = None
+                            updated_items.append(cleaned)
+                            changed = True
+                        else:
+                            updated_items.append(entry)
+                    if changed:
+                        det.detections = updated_items
+
+        db.delete(identity)
+        db.flush()
+
+        # Evaluate storage references AFTER staging all DB deletions so shared media is never deleted.
+        for key in [*candidate_source_image_keys, *candidate_crop_keys]:
+            if not key or key in preserved_keys:
+                continue
+            shared_reason = find_storage_key_reference_reason(db, key)
+            if shared_reason:
+                preserved_keys[key] = shared_reason
+            else:
+                keys_to_delete.append(key)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    storage_outcome = execute_post_commit_storage_cleanup(
+        storage,
+        settings,
+        keys_to_delete,
+        preserved_keys=preserved_keys,
+        context_type="animal_identity",
+        context_id=str(animal_id),
+    )
+    preserved_reason = next(iter(preserved_keys.values()), None)
+
+    logger.info(
+        "Permanently deleted animal identity code=%s id=%s actor=%s reid_deleted=%d source_det_deleted=%d storage_cleaned=%d preserved=%d failed=%d",
+        animal_code,
+        animal_id,
+        principal.audit_label,
+        reid_records_deleted,
+        source_detections_deleted,
+        storage_outcome.cleaned_count,
+        storage_outcome.preserved_count,
+        storage_outcome.failed_count,
+    )
+    return AnimalIdentityPermanentDeleteResult(
+        id=animal_id,
+        status="deleted",
+        animal_code=animal_code,
+        species=species,
+        records_deleted=1 + source_detections_deleted,
+        source_detections_deleted=source_detections_deleted,
+        reid_records_deleted=reid_records_deleted,
         storage_objects_cleaned=storage_outcome.cleaned_count,
         storage_objects_preserved=storage_outcome.preserved_count,
         storage_cleanup_failed=storage_outcome.failed_count,

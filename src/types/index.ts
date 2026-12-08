@@ -514,6 +514,7 @@ export interface AnimalIdentitySummary {
   totalDetectionEvents: number;
   lastLocation?: string | null;
   notes?: string | null;
+  canDelete?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -652,6 +653,22 @@ export interface ReidMatchDeleteResult {
   removedIdentityIds: string[];
   preservedIdentity: boolean;
   identityRemoved: boolean;
+  storageObjectsCleaned: number;
+  storageObjectsPreserved: number;
+  storageCleanupFailed: number;
+  storagePreservedReason: string | null;
+  deletedAt: string;
+  deletedBy: string;
+}
+
+export interface AnimalIdentityDeleteResult {
+  status: 'deleted' | 'already_deleted';
+  id: string;
+  animalCode: string;
+  species: string;
+  recordsDeleted: number;
+  sourceDetectionsDeleted: number;
+  reidRecordsDeleted: number;
   storageObjectsCleaned: number;
   storageObjectsPreserved: number;
   storageCleanupFailed: number;

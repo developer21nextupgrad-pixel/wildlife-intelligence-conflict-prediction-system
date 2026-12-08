@@ -6,6 +6,7 @@ import {
   AnimalDetectionRecord,
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
+  AnimalIdentityDeleteResult,
   AnimalIdentityDetail,
   AnimalIdentitySummary,
   AnimalMergeResult,
@@ -1670,9 +1671,54 @@ export const apiBridge = {
   async getAnimalIdentityDetail(animalId: string): Promise<AnimalIdentityDetail> {
     const baseUrl = getConfiguredApiBaseUrl();
     const dto = await apiRequest<ApiAnimalIdentityDetailDto>(
-      `/animal-intelligence/animals/${animalId}`
+      `/animal-intelligence/animals/${animalId}`,
+      { cache: 'no-store' }
     );
     return mapAnimalIdentityDetailFromApi(dto, baseUrl);
+  },
+
+  async deleteAnimalIdentity(
+    animalId: string,
+    reason?: string
+  ): Promise<AnimalIdentityDeleteResult> {
+    const qs = new URLSearchParams();
+    if (reason && reason.trim()) {
+      qs.set('reason', reason.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const dto = await apiRequest<{
+      status: 'deleted' | 'already_deleted';
+      id: string;
+      animal_code?: string;
+      species?: string;
+      records_deleted?: number;
+      source_detections_deleted?: number;
+      reid_records_deleted?: number;
+      storage_objects_cleaned?: number;
+      storage_objects_preserved?: number;
+      storage_cleanup_failed?: number;
+      storage_preserved_reason?: string | null;
+      deleted_at: string;
+      deleted_by: string;
+    }>(`/animal-intelligence/animals/${animalId}${suffix}`, {
+      method: 'DELETE',
+      cache: 'no-store',
+    });
+    return {
+      status: dto.status === 'already_deleted' ? 'already_deleted' : 'deleted',
+      id: dto.id,
+      animalCode: dto.animal_code || '',
+      species: dto.species || '',
+      recordsDeleted: Number(dto.records_deleted ?? 0),
+      sourceDetectionsDeleted: Number(dto.source_detections_deleted ?? 0),
+      reidRecordsDeleted: Number(dto.reid_records_deleted ?? 0),
+      storageObjectsCleaned: Number(dto.storage_objects_cleaned ?? 0),
+      storageObjectsPreserved: Number(dto.storage_objects_preserved ?? 0),
+      storageCleanupFailed: Number(dto.storage_cleanup_failed ?? 0),
+      storagePreservedReason: dto.storage_preserved_reason ?? null,
+      deletedAt: dto.deleted_at,
+      deletedBy: dto.deleted_by,
+    };
   },
 
   async deleteAnimalHistoryItem(

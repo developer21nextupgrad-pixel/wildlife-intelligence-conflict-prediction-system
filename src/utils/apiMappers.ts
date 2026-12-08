@@ -1327,6 +1327,7 @@ export interface ApiAnimalIdentitySummaryDto {
   total_detection_events?: number;
   last_location?: string | null;
   notes?: string | null;
+  can_delete?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1555,6 +1556,7 @@ export function mapAnimalIdentitySummaryFromApi(
     totalDetectionEvents: Number(dto.total_detection_events ?? dto.total_sightings ?? 0),
     lastLocation: dto.last_location ?? null,
     notes: dto.notes ?? null,
+    canDelete: Boolean(dto.can_delete ?? false),
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  canDeleteAnimalIdentityCard,
   canDeleteReidMatchCard,
   formatAnimalHistoryClearMessage,
   formatAnimalHistoryDeleteMessage,
+  formatAnimalIdentityDeleteMessage,
   formatImageDeleteSuccessMessage,
   formatReidMatchDeleteMessage,
   formatVideoDeleteSuccessMessage,
@@ -250,4 +252,73 @@ test('formatReidMatchDeleteMessage covers image deletion, video preservation, id
   );
   assert.match(idempotentMsg, /Record "Equidae Family" was already deleted/);
 });
+
+test('canDeleteAnimalIdentityCard honors server permission and reviewer/admin override', () => {
+  assert.equal(canDeleteAnimalIdentityCard({ canDelete: true }, false), true);
+  assert.equal(canDeleteAnimalIdentityCard({ canDelete: false }, false), false);
+  assert.equal(canDeleteAnimalIdentityCard({ canDelete: false }, true), true);
+  assert.equal(canDeleteAnimalIdentityCard({}, false), false);
+  assert.equal(canDeleteAnimalIdentityCard({}, true), true);
+});
+
+test('formatAnimalIdentityDeleteMessage summarizes registry deletion, preserved media, retries, and idempotency', () => {
+  const deletedMsg = formatAnimalIdentityDeleteMessage({
+    status: 'deleted',
+    id: 'ident-1',
+    animalCode: 'ELE-004',
+    species: 'Asian Elephant',
+    recordsDeleted: 2,
+    sourceDetectionsDeleted: 1,
+    reidRecordsDeleted: 2,
+    storageObjectsCleaned: 2,
+    storageObjectsPreserved: 0,
+    storageCleanupFailed: 0,
+    storagePreservedReason: null,
+    deletedAt: '2026-12-08T00:25:00Z',
+    deletedBy: 'admin@wicps.local',
+  });
+  assert.match(deletedMsg, /Permanently deleted animal identity ELE-004 \(Asian Elephant\)/);
+  assert.match(deletedMsg, /Removed 2 exclusive Re-ID records/);
+  assert.match(deletedMsg, /Removed 1 exclusive image detection/);
+  assert.match(deletedMsg, /Cleaned 2 unused media files/);
+
+  const preservedMsg = formatAnimalIdentityDeleteMessage({
+    status: 'deleted',
+    id: 'ident-2',
+    animalCode: 'CAN-002',
+    species: 'Indian Leopard',
+    recordsDeleted: 1,
+    sourceDetectionsDeleted: 0,
+    reidRecordsDeleted: 2,
+    storageObjectsCleaned: 1,
+    storageObjectsPreserved: 1,
+    storageCleanupFailed: 1,
+    storagePreservedReason: 'Shared asset preserved.',
+    deletedAt: '2026-12-08T00:25:00Z',
+    deletedBy: 'reviewer@wicps.local',
+  });
+  assert.match(preservedMsg, /Shared or linked wildlife evidence was preserved/);
+  assert.match(preservedMsg, /1 storage cleanup\(s\) queued for retry/);
+
+  const idempotentMsg = formatAnimalIdentityDeleteMessage(
+    {
+      status: 'already_deleted',
+      id: 'ident-3',
+      animalCode: '',
+      species: '',
+      recordsDeleted: 0,
+      sourceDetectionsDeleted: 0,
+      reidRecordsDeleted: 0,
+      storageObjectsCleaned: 0,
+      storageObjectsPreserved: 0,
+      storageCleanupFailed: 0,
+      storagePreservedReason: null,
+      deletedAt: '2026-12-08T00:25:00Z',
+      deletedBy: 'admin@wicps.local',
+    },
+    'TIG-009'
+  );
+  assert.match(idempotentMsg, /Animal identity "TIG-009" was already deleted/);
+});
+
 

@@ -1,6 +1,8 @@
 import {
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
+  AnimalIdentityDeleteResult,
+  AnimalIdentitySummary,
   ReidMatchDeleteResult,
   ReidMatchRecord,
   VideoDetectionJob,
@@ -204,6 +206,49 @@ export function formatReidMatchDeleteMessage(
     const count = Math.max(1, res.removedIdentityIds.length);
     parts.push(
       `Removed ${count} empty provisional profile${count === 1 ? '' : 's'} with no remaining references.`
+    );
+  }
+  if (res.storageObjectsCleaned > 0) {
+    parts.push(
+      `Cleaned ${res.storageObjectsCleaned} unused media file${res.storageObjectsCleaned === 1 ? '' : 's'} from storage.`
+    );
+  }
+  if (res.storageObjectsPreserved > 0 || res.storagePreservedReason) {
+    parts.push('Shared or linked wildlife evidence was preserved.');
+  }
+  if (res.storageCleanupFailed > 0) {
+    parts.push(`${res.storageCleanupFailed} storage cleanup(s) queued for retry.`);
+  }
+  return parts.join(' ');
+}
+
+export function canDeleteAnimalIdentityCard(
+  identity: Pick<AnimalIdentitySummary, 'canDelete'>,
+  isReviewerOrAdmin: boolean
+): boolean {
+  return Boolean(identity.canDelete || isReviewerOrAdmin);
+}
+
+export function formatAnimalIdentityDeleteMessage(
+  res: AnimalIdentityDeleteResult,
+  fallbackCode?: string
+): string {
+  const code = (res.animalCode || fallbackCode || 'animal profile').trim();
+  if (res.status === 'already_deleted') {
+    return `Animal identity "${code}" was already deleted. Registry refreshed.`;
+  }
+  const speciesSuffix = res.species ? ` (${res.species})` : '';
+  const parts: string[] = [
+    `Permanently deleted animal identity ${code}${speciesSuffix} from the Unified Animal Registry.`,
+  ];
+  if (res.reidRecordsDeleted > 0) {
+    parts.push(
+      `Removed ${res.reidRecordsDeleted} exclusive Re-ID record${res.reidRecordsDeleted === 1 ? '' : 's'}.`
+    );
+  }
+  if (res.sourceDetectionsDeleted > 0) {
+    parts.push(
+      `Removed ${res.sourceDetectionsDeleted} exclusive image detection${res.sourceDetectionsDeleted === 1 ? '' : 's'}.`
     );
   }
   if (res.storageObjectsCleaned > 0) {
