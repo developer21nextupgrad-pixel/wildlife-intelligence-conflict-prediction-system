@@ -397,14 +397,15 @@ def test_migration_0011_uuid_fk_matches_users_id():
         Path(__file__).resolve().parents[1]
         / "alembic"
         / "versions"
-        / "0011_movement_and_conflict_prediction.py"
+        / "0011_movement_conflict.py"
     )
     spec = importlib.util.spec_from_file_location("mig_0011", mig_path)
     assert spec and spec.loader
     mig = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mig)
 
-    assert mig.revision == "0011_movement_and_conflict_prediction"
+    assert mig.revision == "0011_movement_conflict"
+    assert len(mig.revision) <= 32
     assert mig.down_revision == "0010_unified_animal_identity"
 
     captured_tables = []

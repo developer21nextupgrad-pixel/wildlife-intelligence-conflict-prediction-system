@@ -1,6 +1,6 @@
 """Add patrol recommendation audit actions and movement/conflict spatial-temporal indexes.
 
-Revision ID: 0011_movement_and_conflict_prediction
+Revision ID: 0011_movement_conflict
 Revises: 0010_unified_animal_identity
 Create Date: 2026-04-20
 """
@@ -14,7 +14,7 @@ from sqlalchemy import inspect
 from app.models.base import GUID
 
 
-revision: str = "0011_movement_and_conflict_prediction"
+revision: str = "0011_movement_conflict"
 down_revision: Union[str, None] = "0010_unified_animal_identity"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
