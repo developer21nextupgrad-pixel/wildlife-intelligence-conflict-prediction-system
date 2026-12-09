@@ -463,3 +463,51 @@ def test_migration_0011_uuid_fk_matches_users_id():
     assert "REFERENCES users (id) ON DELETE SET NULL" in mig_ddl
     assert "VARCHAR(36)" not in mig_ddl
 
+
+def test_conflict_prediction_horizon_hours_query_validation(client, auth_headers):
+    """Regression test: URL query strings ?horizon_hours=24|48|72 must parse as int without 422,
+    while invalid values (12, 36, 96, non-int) must be rejected with HTTP 422 on all GET endpoints.
+    """
+    endpoints = [
+        "/api/v1/conflict-prediction/forecast",
+        "/api/v1/conflict-prediction/patrol-recommendations",
+        "/api/v1/conflict-prediction/risk-zones",
+    ]
+
+    for endpoint in endpoints:
+        # Omitted horizon_hours defaults cleanly to 24
+        default_res = client.get(endpoint, headers=auth_headers)
+        assert default_res.status_code == 200, f"{endpoint} default failed: {default_res.text}"
+        assert default_res.json()["horizon_hours"] == 24
+
+        # Valid explicit string query params: 24, 48, 72
+        for valid_horizon in ("24", "48", "72"):
+            extra = "&include_overlays=true" if endpoint.endswith("/forecast") else ""
+            res = client.get(
+                f"{endpoint}?horizon_hours={valid_horizon}{extra}",
+                headers=auth_headers,
+            )
+            assert res.status_code == 200, (
+                f"{endpoint}?horizon_hours={valid_horizon} failed with {res.status_code}: {res.text}"
+            )
+            body = res.json()
+            assert body["horizon_hours"] == int(valid_horizon)
+            assert isinstance(body["horizon_hours"], int)
+
+        # Invalid numeric and non-numeric horizon_hours values must return 422
+        for invalid_horizon in ("12", "36", "96", "0", "-24", "abc"):
+            res = client.get(
+                f"{endpoint}?horizon_hours={invalid_horizon}",
+                headers=auth_headers,
+            )
+            assert res.status_code == 422, (
+                f"Expected 422 for {endpoint}?horizon_hours={invalid_horizon}, got {res.status_code}: {res.text}"
+            )
+            err_body = res.json()
+            assert err_body.get("error") == "validation_error"
+            assert any(
+                "horizon_hours" in str(item.get("field", ""))
+                for item in err_body.get("errors", [])
+            ), f"Unexpected 422 payload: {err_body}"
+
+

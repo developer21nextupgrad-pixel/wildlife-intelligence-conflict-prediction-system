@@ -28,6 +28,7 @@ from app.services.spatial_algorithms import (  # noqa: E402
     exponential_time_decay,
     is_valid_coordinate,
     score_conflict_risk_zone,
+    validate_horizon_hours,
 )
 
 
@@ -262,6 +263,16 @@ class ExplainableConflictPredictionAlgorithmsTest(unittest.TestCase):
         self.assertEqual(classify_risk_category(35), "Medium")
         self.assertEqual(classify_risk_category(65), "High")
         self.assertEqual(classify_risk_category(85), "Critical")
+
+    def test_validate_horizon_hours_accepts_24_48_72_and_rejects_invalid(self) -> None:
+        for valid in (24, 48, 72):
+            result = validate_horizon_hours(valid)
+            self.assertEqual(result, valid)
+            self.assertIs(type(result), int)
+
+        for invalid in (0, -24, 12, 36, 96, 120, True, False):
+            with self.assertRaises(ValueError):
+                validate_horizon_hours(invalid)
 
 
 if __name__ == "__main__":

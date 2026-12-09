@@ -16,6 +16,14 @@ from typing import Any, Mapping, Sequence
 
 SCORING_VERSION = "wicps-explainable-baseline-v1.0"
 INFERRED_ROUTE_LABEL = "Inferred displacement between observations (not verified GPS tracking)"
+ALLOWED_HORIZON_HOURS: tuple[int, ...] = (24, 48, 72)
+
+
+def validate_horizon_hours(value: int) -> int:
+    """Validate that a parsed forecast horizon integer is strictly 24, 48, or 72."""
+    if isinstance(value, bool) or value not in ALLOWED_HORIZON_HOURS:
+        raise ValueError("Input should be 24, 48 or 72")
+    return value
 
 # Default configurable scoring weights (sum to 100 max raw points before calibration/clamping)
 DEFAULT_RISK_WEIGHTS: dict[str, float] = {

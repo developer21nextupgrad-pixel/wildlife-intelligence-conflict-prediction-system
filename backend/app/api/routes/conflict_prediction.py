@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
-from typing import Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -24,9 +25,20 @@ from app.services.conflict_prediction_service import (
     list_predicted_risk_zones,
     record_patrol_recommendation_action,
 )
+from app.services.spatial_algorithms import validate_horizon_hours
 
 logger = logging.getLogger("wicps.conflict_prediction")
 router = APIRouter(prefix="/conflict-prediction", tags=["Conflict Prediction"])
+
+# Pydantic v2 validates Literal[24, 48, 72] without string-to-int coercion, causing URL query
+# strings like ?horizon_hours=24 to fail with HTTP 422. Parsing as `int` first and checking
+# membership via AfterValidator coerces valid integer query strings while strictly rejecting
+# anything other than 24, 48, or 72.
+HorizonHoursQuery = Annotated[
+    int,
+    AfterValidator(validate_horizon_hours),
+    Query(description="Forecast horizon in hours (24, 48, or 72)."),
+]
 
 
 @router.get(
@@ -36,7 +48,7 @@ router = APIRouter(prefix="/conflict-prediction", tags=["Conflict Prediction"])
 )
 def get_conflict_forecast(
     response: Response,
-    horizon_hours: Literal[24, 48, 72] = Query(default=24),
+    horizon_hours: HorizonHoursQuery = 24,
     division: str | None = Query(default=None),
     district: str | None = Query(default=None),
     species: str | None = Query(default=None),
@@ -68,7 +80,7 @@ def get_conflict_forecast(
 )
 def get_conflict_risk_zones(
     response: Response,
-    horizon_hours: Literal[24, 48, 72] = Query(default=24),
+    horizon_hours: HorizonHoursQuery = 24,
     division: str | None = Query(default=None),
     district: str | None = Query(default=None),
     species: str | None = Query(default=None),
@@ -103,7 +115,7 @@ def get_conflict_risk_zones(
 def get_conflict_risk_zone_detail(
     response: Response,
     zone_id: str = Path(..., min_length=2, max_length=120),
-    horizon_hours: Literal[24, 48, 72] = Query(default=24),
+    horizon_hours: HorizonHoursQuery = 24,
     division: str | None = Query(default=None),
     district: str | None = Query(default=None),
     species: str | None = Query(default=None),
@@ -137,7 +149,7 @@ def get_conflict_risk_zone_detail(
 )
 def get_conflict_patrol_recommendations(
     response: Response,
-    horizon_hours: Literal[24, 48, 72] = Query(default=24),
+    horizon_hours: HorizonHoursQuery = 24,
     division: str | None = Query(default=None),
     district: str | None = Query(default=None),
     species: str | None = Query(default=None),
