@@ -353,3 +353,112 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     assert db_session.query(Patrol).count() == patrols_before
     assert db_session.query(Incident).count() == incidents_before
     assert db_session.query(PatrolRecommendationAction).count() >= 1
+
+
+def test_migration_0011_uuid_fk_matches_users_id():
+    """Ensure PatrolRecommendationAction and Alembic 0011 match users.id native PostgreSQL UUID."""
+    import importlib.util
+    from pathlib import Path
+
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    from app.models.base import GUID
+    from app.models.user import UserAccount
+
+    pg_dialect = postgresql.dialect()
+
+    # 1. SQLAlchemy model column types & FK match users.id
+    user_id_col = UserAccount.__table__.c.id
+    action_id_col = PatrolRecommendationAction.__table__.c.id
+    acted_by_col = PatrolRecommendationAction.__table__.c.acted_by_user_id
+
+    assert isinstance(user_id_col.type, GUID)
+    assert isinstance(action_id_col.type, GUID)
+    assert isinstance(acted_by_col.type, GUID)
+
+    assert user_id_col.type.compile(dialect=pg_dialect) == "UUID"
+    assert action_id_col.type.compile(dialect=pg_dialect) == "UUID"
+    assert acted_by_col.type.compile(dialect=pg_dialect) == "UUID"
+
+    fks = list(acted_by_col.foreign_keys)
+    assert len(fks) == 1
+    assert fks[0].target_fullname == "users.id"
+    assert (fks[0].ondelete or "").upper() == "SET NULL"
+
+    ddl = str(CreateTable(PatrolRecommendationAction.__table__).compile(dialect=pg_dialect))
+    assert "id UUID NOT NULL" in ddl
+    assert "acted_by_user_id UUID" in ddl
+    assert "REFERENCES users (id) ON DELETE SET NULL" in ddl
+    assert "VARCHAR(36)" not in ddl
+
+    # 2. Verify Alembic migration 0011 captures identical PostgreSQL UUID DDL for create_table
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "0011_movement_and_conflict_prediction.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_0011", mig_path)
+    assert spec and spec.loader
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    assert mig.revision == "0011_movement_and_conflict_prediction"
+    assert mig.down_revision == "0010_unified_animal_identity"
+
+    captured_tables = []
+
+    class _FakeInspector:
+        def get_table_names(self):
+            return ["users", "animal_embeddings", "reid_matches", "sightings", "incidents"]
+
+        def get_columns(self, table_name):
+            return []
+
+        def get_indexes(self, table_name):
+            return []
+
+    class _FakeBind:
+        dialect = pg_dialect
+
+        def execute(self, *_args, **_kwargs):
+            class _Res:
+                def first(self):
+                    return None
+
+            return _Res()
+
+    orig_get_bind = mig.op.get_bind
+    orig_create_table = mig.op.create_table
+    orig_create_index = mig.op.create_index
+    orig_inspect = mig.inspect
+    try:
+        mig.op.get_bind = lambda: _FakeBind()
+        mig.inspect = lambda _bind: _FakeInspector()
+        mig.op.create_index = lambda *a, **kw: None
+
+        def _capture_create_table(name, *columns, **kwargs):
+            import sqlalchemy as sa
+
+            md = sa.MetaData()
+            sa.Table("users", md, sa.Column("id", GUID(), primary_key=True))
+            tbl = sa.Table(name, md, *columns, **kwargs)
+            captured_tables.append(tbl)
+            return tbl
+
+        mig.op.create_table = _capture_create_table
+        mig.upgrade()
+    finally:
+        mig.op.get_bind = orig_get_bind
+        mig.op.create_table = orig_create_table
+        mig.op.create_index = orig_create_index
+        mig.inspect = orig_inspect
+
+    assert len(captured_tables) == 1
+    mig_ddl = str(CreateTable(captured_tables[0]).compile(dialect=pg_dialect))
+    assert "id UUID NOT NULL" in mig_ddl
+    assert "acted_by_user_id UUID" in mig_ddl
+    assert "REFERENCES users (id) ON DELETE SET NULL" in mig_ddl
+    assert "VARCHAR(36)" not in mig_ddl
+

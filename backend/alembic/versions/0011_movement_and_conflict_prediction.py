@@ -5,19 +5,30 @@ Revises: 0010_unified_animal_identity
 Create Date: 2026-04-20
 """
 
+from typing import Sequence, Union
+
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
+from app.models.base import GUID
 
-revision = "0011_movement_and_conflict_prediction"
-down_revision = "0010_unified_animal_identity"
-branch_labels = None
-depends_on = None
+
+revision: str = "0011_movement_and_conflict_prediction"
+down_revision: Union[str, None] = "0010_unified_animal_identity"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
 
 
 def _has_table(bind, table_name: str) -> bool:
     return table_name in inspect(bind).get_table_names()
+
+
+def _has_columns(bind, table_name: str, columns: Sequence[str]) -> bool:
+    if not _has_table(bind, table_name):
+        return False
+    existing = {col.get("name") for col in inspect(bind).get_columns(table_name)}
+    return all(col in existing for col in columns)
 
 
 def _has_index(bind, table_name: str, index_name: str) -> bool:
@@ -26,8 +37,27 @@ def _has_index(bind, table_name: str, index_name: str) -> bool:
     return any(idx.get("name") == index_name for idx in inspect(bind).get_indexes(table_name))
 
 
+def _has_index_on_columns(bind, table_name: str, columns: Sequence[str]) -> bool:
+    if not _has_table(bind, table_name):
+        return False
+    target = list(columns)
+    return any(
+        list(idx.get("column_names") or []) == target
+        for idx in inspect(bind).get_indexes(table_name)
+    )
+
+
 def _is_postgres(bind) -> bool:
     return bind.dialect.name == "postgresql"
+
+
+def _has_postgis(bind) -> bool:
+    if not _is_postgres(bind):
+        return False
+    row = bind.execute(
+        sa.text("SELECT 1 FROM pg_extension WHERE extname = 'postgis'")
+    ).first()
+    return row is not None
 
 
 def upgrade() -> None:
@@ -36,13 +66,13 @@ def upgrade() -> None:
     if not _has_table(bind, "patrol_recommendation_actions"):
         op.create_table(
             "patrol_recommendation_actions",
-            sa.Column("id", sa.String(length=36), primary_key=True, nullable=False),
+            sa.Column("id", GUID(), primary_key=True, nullable=False),
             sa.Column("recommendation_key", sa.String(length=160), nullable=False),
             sa.Column("zone_id", sa.String(length=120), nullable=False),
             sa.Column("zone_name", sa.String(length=200), nullable=False),
             sa.Column("horizon_hours", sa.Integer(), nullable=False),
             sa.Column("species", sa.String(length=120), nullable=True),
-            sa.Column("risk_score", sa.Float(), nullable=False, server_default="0"),
+            sa.Column("risk_score", sa.Float(), nullable=False, server_default=sa.text("0")),
             sa.Column("risk_category", sa.String(length=24), nullable=False, server_default="Low"),
             sa.Column("status", sa.String(length=24), nullable=False),
             sa.Column("reason", sa.String(length=500), nullable=True),
@@ -50,8 +80,12 @@ def upgrade() -> None:
             sa.Column("acted_by", sa.String(length=160), nullable=False),
             sa.Column(
                 "acted_by_user_id",
-                sa.String(length=36),
-                sa.ForeignKey("users.id", ondelete="SET NULL"),
+                GUID(),
+                sa.ForeignKey(
+                    "users.id",
+                    ondelete="SET NULL",
+                    name="fk_patrol_rec_actions_acted_by_user_id",
+                ),
                 nullable=True,
             ),
             sa.Column(
@@ -105,9 +139,15 @@ def upgrade() -> None:
             ["status"],
         )
 
-    # Additive temporal & identity lookup indexes (backward-compatible, idempotent)
-    if _has_table(bind, "animal_embeddings") and not _has_index(
-        bind, "animal_embeddings", "ix_animal_embeddings_identity_observed"
+    # Additive temporal & identity lookup indexes (backward-compatible, idempotent).
+    # Skip animal_embeddings(animal_identity_id, observed_at) if already covered by
+    # 0010_unified_animal_identity's ix_animal_embeddings_identity_obs.
+    if (
+        _has_columns(bind, "animal_embeddings", ["animal_identity_id", "observed_at"])
+        and not _has_index(bind, "animal_embeddings", "ix_animal_embeddings_identity_observed")
+        and not _has_index_on_columns(
+            bind, "animal_embeddings", ["animal_identity_id", "observed_at"]
+        )
     ):
         op.create_index(
             "ix_animal_embeddings_identity_observed",
@@ -116,21 +156,28 @@ def upgrade() -> None:
         )
 
     if _has_table(bind, "reid_matches"):
-        if not _has_index(bind, "reid_matches", "ix_reid_matches_matched_review"):
+        if (
+            _has_columns(bind, "reid_matches", ["matched_animal_id", "review_status"])
+            and not _has_index(bind, "reid_matches", "ix_reid_matches_matched_review")
+        ):
             op.create_index(
                 "ix_reid_matches_matched_review",
                 "reid_matches",
                 ["matched_animal_id", "review_status"],
             )
-        if not _has_index(bind, "reid_matches", "ix_reid_matches_suggested_review"):
+        if (
+            _has_columns(bind, "reid_matches", ["suggested_animal_id", "review_status"])
+            and not _has_index(bind, "reid_matches", "ix_reid_matches_suggested_review")
+        ):
             op.create_index(
                 "ix_reid_matches_suggested_review",
                 "reid_matches",
                 ["suggested_animal_id", "review_status"],
             )
 
-    if _has_table(bind, "sightings") and not _has_index(
-        bind, "sightings", "ix_sightings_identity_timestamp"
+    if (
+        _has_columns(bind, "sightings", ["animal_identity_id", "timestamp"])
+        and not _has_index(bind, "sightings", "ix_sightings_identity_timestamp")
     ):
         op.create_index(
             "ix_sightings_identity_timestamp",
@@ -138,8 +185,9 @@ def upgrade() -> None:
             ["animal_identity_id", "timestamp"],
         )
 
-    if _has_table(bind, "incidents") and not _has_index(
-        bind, "incidents", "ix_incidents_species_datetime"
+    if (
+        _has_columns(bind, "incidents", ["species", "date_time"])
+        and not _has_index(bind, "incidents", "ix_incidents_species_datetime")
     ):
         op.create_index(
             "ix_incidents_species_datetime",
@@ -148,7 +196,9 @@ def upgrade() -> None:
         )
 
     # PostgreSQL / PostGIS expression GiST index on animal_embeddings coordinates
-    if _is_postgres(bind) and _has_table(bind, "animal_embeddings"):
+    if _has_postgis(bind) and _has_columns(
+        bind, "animal_embeddings", ["latitude", "longitude"]
+    ):
         op.execute(
             sa.text(
                 """

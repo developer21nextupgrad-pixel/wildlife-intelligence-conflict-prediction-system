@@ -65,7 +65,13 @@ class PatrolRecommendationAction(TimestampMixin, Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     acted_by: Mapped[str] = mapped_column(String(160), nullable=False)
     acted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        GUID(),
+        ForeignKey(
+            "users.id",
+            ondelete="SET NULL",
+            name="fk_patrol_rec_actions_acted_by_user_id",
+        ),
+        nullable=True,
     )
     acted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
