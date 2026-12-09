@@ -1,0 +1,355 @@
+"""FastAPI + SQLAlchemy integration tests for Individual Animal Movement Intelligence
+and Explainable Human-Wildlife Conflict Prediction (24h / 48h / 72h).
+
+Run in the project's Python virtualenv:
+    backend/.venv312/Scripts/python.exe -m pytest backend/tests/test_movement_and_conflict_prediction.py -q
+"""
+
+from datetime import datetime, timedelta, timezone
+import uuid
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from app.models import (
+    AnimalEmbedding,
+    AnimalIdentity,
+    Incident,
+    Patrol,
+    PatrolRecommendationAction,
+    ReidMatch,
+    Sighting,
+    Village,
+)
+
+
+def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.UUID, uuid.UUID]:
+    now = datetime.now(timezone.utc)
+    ident = AnimalIdentity(
+        animal_code=f"TIG-MOV-{uuid.uuid4().hex[:4].upper()}",
+        species="Bengal Tiger",
+        species_family="felidae",
+        species_prefix="TIG",
+        scientific_name="Panthera tigris",
+        status="active",
+        verification_status="confirmed",
+        first_seen_at=now - timedelta(days=3),
+        last_seen_at=now - timedelta(hours=2),
+        total_sightings=2,
+        reference_image_count=2,
+    )
+    db.add(ident)
+    db.flush()
+
+    # 2 confirmed embeddings across image & cctv + 1 duplicate + 1 invalid coordinate
+    emb1 = AnimalEmbedding(
+        source_type="image",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=30),
+        location_name="Dudhwa North Trail",
+        latitude=28.485,
+        longitude=80.580,
+        source_dedup_key=f"dedup-1-{ident.id}",
+        crop_object_key="crops/test1.jpg",
+        species="Bengal Tiger",
+        is_reference=True,
+    )
+    emb1_dup = AnimalEmbedding(
+        source_type="image",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=30),
+        location_name="Dudhwa North Trail",
+        latitude=28.485,
+        longitude=80.580,
+        source_dedup_key=f"dedup-1-{ident.id}",
+        crop_object_key="crops/test1_dup.jpg",
+        species="Bengal Tiger",
+        is_reference=False,
+    )
+    emb2 = AnimalEmbedding(
+        source_type="cctv",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=12),
+        location_name="Katarniaghat Corridor Cam-2",
+        latitude=28.515,
+        longitude=80.605,
+        source_dedup_key=f"dedup-2-{ident.id}",
+        crop_object_key="crops/test2.jpg",
+        species="Bengal Tiger",
+        is_reference=True,
+    )
+    emb_invalid = AnimalEmbedding(
+        source_type="video",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=8),
+        location_name="Missing GPS Upload",
+        latitude=0.0,
+        longitude=0.0,
+        crop_object_key="crops/test_invalid.jpg",
+        species="Bengal Tiger",
+        is_reference=False,
+    )
+    emb_provisional = AnimalEmbedding(
+        source_type="video",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=4),
+        location_name="Buffer Canal Camera",
+        latitude=28.532,
+        longitude=80.618,
+        crop_object_key="crops/test_prov.jpg",
+        species="Bengal Tiger",
+        is_reference=False,
+    )
+    emb_rejected = AnimalEmbedding(
+        source_type="image",
+        animal_identity_id=ident.id,
+        observed_at=now - timedelta(hours=2),
+        location_name="False Positive Crop",
+        latitude=28.900,
+        longitude=80.900,
+        crop_object_key="crops/test_rej.jpg",
+        species="Bengal Tiger",
+        is_reference=False,
+    )
+    db.add_all([emb1, emb1_dup, emb2, emb_invalid, emb_provisional, emb_rejected])
+    db.flush()
+
+    m1 = ReidMatch(
+        embedding_id=emb1.id,
+        source_type="image",
+        species="Bengal Tiger",
+        matched_animal_id=ident.id,
+        similarity_score=0.93,
+        decision="auto_matched",
+        review_status="confirmed",
+        observed_at=emb1.observed_at,
+    )
+    m2 = ReidMatch(
+        embedding_id=emb2.id,
+        source_type="cctv",
+        species="Bengal Tiger",
+        matched_animal_id=ident.id,
+        similarity_score=0.91,
+        decision="auto_matched",
+        review_status="confirmed",
+        observed_at=emb2.observed_at,
+    )
+    m_prov = ReidMatch(
+        embedding_id=emb_provisional.id,
+        source_type="video",
+        species="Bengal Tiger",
+        matched_animal_id=ident.id,
+        similarity_score=0.68,
+        decision="needs_review",
+        review_status="pending",
+        observed_at=emb_provisional.observed_at,
+    )
+    m_rej = ReidMatch(
+        embedding_id=emb_rejected.id,
+        source_type="image",
+        species="Bengal Tiger",
+        matched_animal_id=ident.id,
+        similarity_score=0.41,
+        decision="needs_review",
+        review_status="rejected",
+        observed_at=emb_rejected.observed_at,
+    )
+    db.add_all([m1, m2, m_prov, m_rej])
+    db.commit()
+    return ident, emb_provisional.id, emb_rejected.id
+
+
+def test_movement_intelligence_separates_confirmed_provisional_and_rejected(
+    client: TestClient,
+    db_session: Session,
+    auth_headers: dict[str, str],
+) -> None:
+    ident, prov_emb_id, rej_emb_id = _create_animal_with_observations(db_session)
+
+    res = client.get(
+        f"/api/v1/animal-intelligence/animals/{ident.id}/movement",
+        headers=auth_headers,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+
+    assert body["animal_code"] == ident.animal_code
+    assert body["confirmed_mapped_count"] == 2
+    assert body["provisional_mapped_count"] == 1
+    assert body["rejected_or_uncertain_excluded_count"] == 1
+    assert body["invalid_coordinates_excluded_count"] >= 1
+    assert body["deduplicated_events_count"] >= 1
+    assert body["insufficient_observations"] is False
+    assert "not verified GPS tracking" in body["route_label"]
+    assert len(body["trajectory_segments"]) == 1
+
+    # Confirmed trajectory must NOT contain the provisional or rejected observations
+    confirmed_ids = {p["observation_id"] for p in body["confirmed_points"]}
+    provisional_ids = {p["observation_id"] for p in body["provisional_points"]}
+    assert f"emb:{prov_emb_id}" not in confirmed_ids
+    assert f"emb:{prov_emb_id}" in provisional_ids
+    assert f"emb:{rej_emb_id}" not in confirmed_ids
+    assert f"emb:{rej_emb_id}" not in provisional_ids
+
+
+def test_movement_observations_endpoint_requires_auth_and_paginates(
+    client: TestClient,
+    db_session: Session,
+    auth_headers: dict[str, str],
+) -> None:
+    unauth = client.get("/api/v1/animal-intelligence/movement/observations")
+    assert unauth.status_code in (401, 403)
+
+    _create_animal_with_observations(db_session)
+    res = client.get(
+        "/api/v1/animal-intelligence/movement/observations?page=1&page_size=10",
+        headers=auth_headers,
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["total"] >= 2
+    assert data["page"] == 1
+
+
+def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audit(
+    client: TestClient,
+    db_session: Session,
+    auth_headers: dict[str, str],
+) -> None:
+    # Auth protection check
+    unauth = client.get("/api/v1/conflict-prediction/forecast?horizon_hours=24")
+    assert unauth.status_code in (401, 403)
+
+    # Empty state for unmatched species must NOT fabricate risk zones
+    empty_res = client.get(
+        "/api/v1/conflict-prediction/forecast?horizon_hours=24&species=UnmatchedSpeciesXYZ",
+        headers=auth_headers,
+    )
+    assert empty_res.status_code == 200
+    empty_body = empty_res.json()
+    assert empty_body["risk_zones"] == []
+    assert empty_body["weather_data_available"] is False
+    assert empty_body["is_heuristic_score"] is True
+    assert empty_body["empty_state_reason"] is not None
+
+    # Seed real village, historical incidents, and confirmed sighting
+    now = datetime.now(timezone.utc)
+    v = Village(
+        name="Dudhwa Fringe Settlement",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        population=1800,
+        households=360,
+        forest_distance_km=1.1,
+        latitude=28.486,
+        longitude=80.583,
+        geom="POINT(80.583 28.486)",
+        risk_level="High",
+        risk_score=74,
+        active_solar_fence=True,
+        fence_status="Maintenance Required",
+        assigned_rrt="Dudhwa RRT Alpha",
+    )
+    db_session.add(v)
+    db_session.flush()
+
+    inc1 = Incident(
+        incident_code=f"INC-CP-{uuid.uuid4().hex[:5].upper()}",
+        species="Asian Elephant",
+        date_time=now - timedelta(days=2),
+        latitude=28.485,
+        longitude=80.582,
+        geom="POINT(80.582 28.485)",
+        village_id=v.id,
+        village=v.name,
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        incident_type="Crop Raiding",
+        severity="High",
+        status="Verified",
+        description="Herd entered paddy edge.",
+    )
+    s1 = Sighting(
+        sighting_code=f"SGT-CP-{uuid.uuid4().hex[:5].upper()}",
+        species="Asian Elephant",
+        timestamp=now - timedelta(hours=6),
+        latitude=28.487,
+        longitude=80.584,
+        geom="POINT(80.584 28.487)",
+        location_name="Dudhwa Fringe Canal",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        herd_size=4,
+        movement_direction="East",
+        behavior="Foraging",
+        verified_by_forest_guard=True,
+        village_id=v.id,
+    )
+    db_session.add_all([inc1, s1])
+    db_session.commit()
+
+    # Check 24h, 48h, 72h forecasts return explainable scored zones
+    scores_by_horizon: dict[int, float] = {}
+    zone_id = None
+    for h in (24, 48, 72):
+        f_res = client.get(
+            f"/api/v1/conflict-prediction/forecast?horizon_hours={h}&species=Asian%20Elephant",
+            headers=auth_headers,
+        )
+        assert f_res.status_code == 200, f_res.text
+        f_body = f_res.json()
+        assert len(f_body["risk_zones"]) >= 1
+        top_zone = f_body["risk_zones"][0]
+        assert top_zone["is_heuristic_score"] is True
+        assert top_zone["calibrated_probability"] is None
+        assert len(top_zone["contributing_factors"]) >= 1
+        scores_by_horizon[h] = top_zone["risk_score"]
+        zone_id = top_zone["zone_id"]
+
+    assert zone_id is not None
+
+    # Risk zone detail endpoint with 24h/48h/72h comparison
+    detail_res = client.get(
+        f"/api/v1/conflict-prediction/risk-zones/{zone_id}?horizon_hours=24&species=Asian%20Elephant",
+        headers=auth_headers,
+    )
+    assert detail_res.status_code == 200, detail_res.text
+    assert len(detail_res.json()["horizon_comparison"]) == 3
+
+    # Patrol recommendations + officer acknowledge does NOT mutate patrols or incidents
+    patrols_before = db_session.query(Patrol).count()
+    incidents_before = db_session.query(Incident).count()
+
+    rec_res = client.get(
+        "/api/v1/conflict-prediction/patrol-recommendations?horizon_hours=24&species=Asian%20Elephant",
+        headers=auth_headers,
+    )
+    assert rec_res.status_code == 200, rec_res.text
+    rec_items = rec_res.json()["items"]
+    assert len(rec_items) >= 1
+    first_rec = rec_items[0]
+    assert first_rec["status"] == "pending"
+
+    act_res = client.post(
+        f"/api/v1/conflict-prediction/patrol-recommendations/{first_rec['recommendation_key']}/action",
+        json={
+            "action": "acknowledge",
+            "zone_id": first_rec["zone_id"],
+            "zone_name": first_rec["zone_name"],
+            "horizon_hours": 24,
+            "species": first_rec["dominant_species"],
+            "risk_score": first_rec["risk_score"],
+            "risk_category": first_rec["risk_category"],
+            "reason": "Assigned to beat briefing",
+        },
+        headers=auth_headers,
+    )
+    assert act_res.status_code == 201, act_res.text
+    act_body = act_res.json()
+    assert act_body["status"] == "acknowledged"
+    assert act_body["patrol_table_modified"] is False
+    assert act_body["incident_table_modified"] is False
+
+    assert db_session.query(Patrol).count() == patrols_before
+    assert db_session.query(Incident).count() == incidents_before
+    assert db_session.query(PatrolRecommendationAction).count() >= 1

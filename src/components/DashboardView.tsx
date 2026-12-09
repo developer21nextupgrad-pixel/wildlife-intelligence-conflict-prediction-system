@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   Incident,
@@ -8,7 +8,15 @@ import {
   RiskZone,
   TelemetryCollar,
   PatrolOperation,
+  ConflictForecast,
+  MovementObservationsPage,
 } from '../types';
+import { apiBridge } from '../services/apiBridge';
+import {
+  formatMovementSourceLabel,
+  formatShortTimestamp,
+  getConflictRiskColor,
+} from '../utils/movementConflictHelpers';
 import {
   FileSpreadsheet,
   Eye,
@@ -91,6 +99,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const dynamicLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const [forecastSummary, setForecastSummary] = useState<ConflictForecast | null>(null);
+  const [recentMovement, setRecentMovement] = useState<MovementObservationsPage | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const divArg =
+      selectedDistrict &&
+      selectedDistrict !== 'All Divisions' &&
+      selectedDistrict !== 'Bandipur Division'
+        ? selectedDistrict
+        : undefined;
+    Promise.allSettled([
+      apiBridge.getConflictForecast({
+        horizonHours: 24,
+        division: divArg,
+        includeOverlays: false,
+      }),
+      apiBridge.getMovementObservations({ page: 1, pageSize: 4 }),
+    ]).then(([fRes, mRes]) => {
+      if (cancelled) return;
+      if (fRes.status === 'fulfilled') setForecastSummary(fRes.value);
+      if (mRes.status === 'fulfilled') setRecentMovement(mRes.value);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDistrict]);
 
   const highRiskVillages = villages.filter(
     (v) => v.riskLevel === 'Critical' || v.riskLevel === 'High'
@@ -734,12 +769,116 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition shadow-xs flex items-center justify-center gap-2"
             >
               <Activity className="w-4 h-4" />
-              <span>Launch AI Conflict Prediction</span>
+              <span>Open 24–72h Conflict Prediction</span>
             </button>
             <p className="text-[10px] text-slate-400 text-center font-mono">
-              Simulated Prototype Engine (DEMO)
+              Explainable Heuristic Risk Engine (Real WICPS Data)
             </p>
           </div>
+        </div>
+      </div>
+
+      {/* COMPACT INTELLIGENCE STRIP: Active Predicted Risk Zones & Recent Individual Movement */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6" data-testid="command-centre-intelligence-strip">
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-white">
+              <AlertTriangle className="w-4 h-4 text-orange-400" />
+              <span>Active Predicted Risk Zones (24h Forecast)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('conflict-prediction')}
+              className="text-[11px] text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-0.5"
+            >
+              Full Forecast <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {forecastSummary && forecastSummary.riskZones.length > 0 ? (
+            <div className="space-y-2">
+              {forecastSummary.riskZones.slice(0, 3).map((zone) => {
+                const c = getConflictRiskColor(zone.riskCategory);
+                return (
+                  <div
+                    key={zone.zoneId}
+                    className="p-2.5 bg-slate-950/80 border border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-white truncate">{zone.zoneName}</div>
+                      <div className="text-[11px] text-slate-400 font-mono truncate">
+                        {zone.dominantSpecies || 'Mixed'} • {zone.supportingEvidence.historicalIncidentsCount} inc •{' '}
+                        {zone.supportingEvidence.confirmedSightingsCount} conf
+                      </div>
+                    </div>
+                    <span
+                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded border uppercase shrink-0 ${c.badgeClass}`}
+                    >
+                      {zone.riskCategory} • {zone.riskScore}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="py-4 text-xs text-slate-400 text-center">
+              {forecastSummary?.emptyStateReason ||
+                'Connect FastAPI backend with incidents or sightings to compute 24–72h predicted risk zones.'}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-white">
+              <Compass className="w-4 h-4 text-sky-400" />
+              <span>Individual Animal Movement Alerts</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('animal-movement')}
+              className="text-[11px] text-sky-400 hover:text-sky-300 font-semibold flex items-center gap-0.5"
+            >
+              Movement Map <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {recentMovement && recentMovement.items.length > 0 ? (
+            <div className="space-y-2">
+              {recentMovement.items.slice(0, 3).map((obs) => (
+                <div
+                  key={obs.observationId}
+                  className="p-2.5 bg-slate-950/80 border border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11px] font-bold text-emerald-300">
+                        {obs.animalCode || 'ID'}
+                      </span>
+                      <span className="font-semibold text-white truncate">{obs.species}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono truncate">
+                      {formatMovementSourceLabel(obs.sourceType)} • {obs.locationName || 'Mapped observation'} •{' '}
+                      {formatShortTimestamp(obs.observedAt)}
+                    </div>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded border uppercase shrink-0 ${
+                      obs.confidenceCategory === 'confirmed'
+                        ? 'bg-emerald-950 text-emerald-300 border-emerald-700/70'
+                        : 'bg-amber-950 text-amber-300 border-amber-700/70'
+                    }`}
+                  >
+                    {obs.confidenceCategory}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="py-4 text-xs text-slate-400 text-center">
+              No recent individual animal movement observations recorded yet.
+            </div>
+          )}
         </div>
       </div>
 

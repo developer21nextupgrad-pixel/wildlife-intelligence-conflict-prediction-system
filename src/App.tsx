@@ -63,6 +63,7 @@ export default function App() {
   // Administration Sub-tab (Personnel vs System Bridge)
   const [adminSubTab, setAdminSubTab] = useState<'personnel' | 'bridge'>('personnel');
   const [mapFocusLocation, setMapFocusLocation] = useState<GisFocusLocation | null>(null);
+  const [focusedMovementAnimalId, setFocusedMovementAnimalId] = useState<string | null>(null);
 
   // Authentication & RBAC Session State
   const [currentUser, setCurrentUser] = useState<AuthenticatedUserProfile | null>(null);
@@ -860,11 +861,20 @@ export default function App() {
           )}
 
           {/* 3. Conflict Prediction */}
-          {resolvedTab === 'conflict-prediction' && <AiRiskPredictionView />}
+          {resolvedTab === 'conflict-prediction' && (
+            <AiRiskPredictionView
+              villages={filteredData.villages}
+              globalDistrict={selectedDistrict}
+            />
+          )}
 
           {/* 4. Animal Movement */}
           {resolvedTab === 'animal-movement' && (
-            <MovementMonitoringView telemetry={filteredData.telemetry} />
+            <MovementMonitoringView
+              telemetry={filteredData.telemetry}
+              initialAnimalId={focusedMovementAnimalId}
+              onOpenAnimalRegistry={() => setActiveTab('animal-detection')}
+            />
           )}
 
           {/* 5. Incident Management */}
@@ -956,6 +966,10 @@ export default function App() {
               currentUser={currentUser}
               villages={villages}
               onDataIntegrated={handleDataIntegrated}
+              onOpenMovementMap={(animalId) => {
+                setFocusedMovementAnimalId(animalId);
+                setActiveTab('animal-movement');
+              }}
             />
           )}
 

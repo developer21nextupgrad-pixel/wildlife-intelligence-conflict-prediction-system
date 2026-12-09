@@ -7,6 +7,7 @@ from app.api.routes import (
     auth,
     cameras,
     cctv,
+    conflict_prediction,
     detections,
     gis,
     health,
@@ -35,4 +36,5 @@ api_router.include_router(ingest.router)
 api_router.include_router(video_detections.router)
 api_router.include_router(detections.router)
 api_router.include_router(animal_intelligence.router)
+api_router.include_router(conflict_prediction.router)
 api_router.include_router(iot.router)

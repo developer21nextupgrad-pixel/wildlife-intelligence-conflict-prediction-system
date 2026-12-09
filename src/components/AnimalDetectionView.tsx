@@ -154,6 +154,7 @@ interface AnimalDetectionViewProps {
   currentUser?: AuthenticatedUserProfile | null;
   villages?: VillageRiskProfile[];
   onDataIntegrated?: () => Promise<void> | void;
+  onOpenMovementMap?: (animalId: string) => void;
 }
 
 function getReidBadgeClasses(tone: 'emerald' | 'sky' | 'amber' | 'rose' | 'slate'): string {
@@ -175,6 +176,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
   currentUser = null,
   villages = [],
   onDataIntegrated,
+  onOpenMovementMap,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -714,6 +716,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           currentUser={currentUser}
           selectedAnimalId={selectedRegistryAnimalId}
           onDataChanged={handleSubTabDataChanged}
+          onOpenMovementMap={onOpenMovementMap}
         />
       )}
       {activeSubTab === 'review' && (

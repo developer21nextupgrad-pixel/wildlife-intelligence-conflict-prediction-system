@@ -51,7 +51,15 @@ from app.schemas.animal_intelligence import (
     UnifiedDetectionHistoryItem,
 )
 from app.schemas.common import PaginatedResponse
+from app.schemas.conflict_prediction import (
+    IndividualAnimalMovementResponse,
+    MovementObservationsPageResponse,
+)
 from app.schemas.sighting import SightingResponse
+from app.services.animal_movement_service import (
+    get_individual_animal_movement,
+    list_movement_observations,
+)
 from app.services.filters import paginate_select
 from app.services.media_cleanup import (
     CONFIRMED_VERIFICATION_STATUSES,
@@ -1449,3 +1457,94 @@ def list_alert_delivery_attempts(
         page_size=current_size,
         total_pages=total_pages,
     )
+
+
+@router.get(
+    "/animals/{animal_id}/movement",
+    response_model=IndividualAnimalMovementResponse,
+    dependencies=[Depends(require_roles("operator"))],
+)
+def get_animal_movement_intelligence(
+    animal_id: uuid.UUID,
+    response: Response,
+    source: str | None = Query(default=None, description="image, video, cctv, field, or All"),
+    date_from: datetime | None = Query(default=None),
+    date_to: datetime | None = Query(default=None),
+    include_provisional: bool = Query(default=True),
+    min_lat: float | None = Query(default=None, ge=-90.0, le=90.0),
+    max_lat: float | None = Query(default=None, ge=-90.0, le=90.0),
+    min_lng: float | None = Query(default=None, ge=-180.0, le=180.0),
+    max_lng: float | None = Query(default=None, ge=-180.0, le=180.0),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> IndividualAnimalMovementResponse:
+    """Returns confirmed movement timeline, inferred displacement trajectory, and separate provisional layer."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    api_prefix = settings.api_v1_prefix.rstrip("/")
+    payload = get_individual_animal_movement(
+        db,
+        animal_id=animal_id,
+        api_prefix=api_prefix,
+        source_filter=source,
+        date_from=date_from,
+        date_to=date_to,
+        include_provisional=include_provisional,
+        min_lat=min_lat,
+        max_lat=max_lat,
+        min_lng=min_lng,
+        max_lng=max_lng,
+        page=page,
+        page_size=page_size,
+    )
+    if payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Animal identity not found.",
+        )
+    return IndividualAnimalMovementResponse(**payload)
+
+
+@router.get(
+    "/movement/observations",
+    response_model=MovementObservationsPageResponse,
+    dependencies=[Depends(require_roles("operator"))],
+)
+def get_movement_observations_list(
+    response: Response,
+    animal_id: uuid.UUID | None = Query(default=None),
+    species: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    confidence_category: Literal["confirmed", "provisional", "All"] | None = Query(default=None),
+    date_from: datetime | None = Query(default=None),
+    date_to: datetime | None = Query(default=None),
+    min_lat: float | None = Query(default=None, ge=-90.0, le=90.0),
+    max_lat: float | None = Query(default=None, ge=-90.0, le=90.0),
+    min_lng: float | None = Query(default=None, ge=-180.0, le=180.0),
+    max_lng: float | None = Query(default=None, ge=-180.0, le=180.0),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> MovementObservationsPageResponse:
+    """Returns paginated movement observations filtered by animal, species, source, date, and bounding box."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    api_prefix = settings.api_v1_prefix.rstrip("/")
+    payload = list_movement_observations(
+        db,
+        api_prefix=api_prefix,
+        animal_id=animal_id,
+        species=species,
+        source_type=source,
+        confidence_category=confidence_category,
+        date_from=date_from,
+        date_to=date_to,
+        min_lat=min_lat,
+        max_lat=max_lat,
+        min_lng=min_lng,
+        max_lng=max_lng,
+        page=page,
+        page_size=page_size,
+    )
+    return MovementObservationsPageResponse(**payload)

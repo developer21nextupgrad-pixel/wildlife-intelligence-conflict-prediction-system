@@ -51,6 +51,7 @@ interface AnimalRegistryTabProps {
   currentUser?: AuthenticatedUserProfile | null;
   selectedAnimalId?: string | null;
   onDataChanged?: () => void;
+  onOpenMovementMap?: (animalId: string) => void;
 }
 
 function formatDt(val?: string | null): string {
@@ -71,6 +72,7 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
   currentUser = null,
   selectedAnimalId = null,
   onDataChanged,
+  onOpenMovementMap,
 }) => {
   const canMerge = canReviewReid(currentUser);
 
@@ -902,17 +904,30 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                       <div className="text-slate-300">Last Location: {detail.lastLocation}</div>
                     )}
                   </div>
-                  {canMerge && detail.status !== 'merged' && (
-                    <button
-                      type="button"
-                      onClick={openMergeModal}
-                      data-testid="open-merge-modal-btn"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-sky-950/60 border border-slate-700 hover:border-sky-600 text-xs font-semibold text-sky-300 transition"
-                    >
-                      <GitMerge className="w-3.5 h-3.5" />
-                      <span>Merge Duplicate</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onOpenMovementMap && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMovementMap(detail.id)}
+                        data-testid="open-animal-movement-map-btn"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-700/80 text-xs font-semibold text-emerald-300 transition"
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                        <span>Movement Map</span>
+                      </button>
+                    )}
+                    {canMerge && detail.status !== 'merged' && (
+                      <button
+                        type="button"
+                        onClick={openMergeModal}
+                        data-testid="open-merge-modal-btn"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-sky-950/60 border border-slate-700 hover:border-sky-600 text-xs font-semibold text-sky-300 transition"
+                      >
+                        <GitMerge className="w-3.5 h-3.5" />
+                        <span>Merge Duplicate</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 

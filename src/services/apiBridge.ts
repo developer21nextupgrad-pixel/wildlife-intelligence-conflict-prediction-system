@@ -41,6 +41,17 @@ import {
   CctvConnectionTestResult,
   CctvDetectionEventListResult,
   CctvWorkerHealth,
+  ConflictForecast,
+  ConflictRiskCategory,
+  ForecastHorizonHours,
+  IndividualAnimalMovement,
+  MovementObservation,
+  MovementObservationsPage,
+  PatrolRecommendation,
+  PatrolRecommendationActionResult,
+  PatrolRecommendationsPage,
+  PredictedConflictRiskZone,
+  PredictedRiskZoneDetail,
 } from '../types';
 import {
   ApiVideoDetectionEventDto,
@@ -2459,6 +2470,562 @@ export const apiBridge = {
         lastDetectedSpecies: w.last_detected_species ?? null,
         lastError: w.last_error ?? null,
       })),
+    };
+  },
+
+  // --- Individual Animal Movement Intelligence & Explainable Conflict Prediction ---
+  async getIndividualAnimalMovement(
+    animalId: string,
+    params: {
+      source?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      includeProvisional?: boolean;
+      page?: number;
+      pageSize?: number;
+    } = {}
+  ): Promise<IndividualAnimalMovement> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const qs = new URLSearchParams();
+    if (params.source && params.source !== 'All') qs.set('source', params.source);
+    if (params.dateFrom) qs.set('date_from', params.dateFrom);
+    if (params.dateTo) qs.set('date_to', params.dateTo);
+    if (params.includeProvisional !== undefined) {
+      qs.set('include_provisional', String(params.includeProvisional));
+    }
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 50));
+
+    const resolveUrl = (raw?: string | null): string | null => {
+      if (!raw) return null;
+      if (/^https?:\/\//i.test(raw)) return raw;
+      const origin = baseUrl.replace(/\/api\/v1\/?$/, '');
+      return `${origin}${raw.startsWith('/') ? raw : `/${raw}`}`;
+    };
+
+    const mapObs = (o: Record<string, any>): MovementObservation => ({
+      observationId: String(o.observation_id),
+      animalId: o.animal_id ?? null,
+      animalCode: o.animal_code ?? null,
+      species: o.species ?? null,
+      sourceType: String(o.source_type || 'image'),
+      confidenceCategory: o.confidence_category || 'provisional',
+      reviewStatus: o.review_status ?? null,
+      observedAt: String(o.observed_at),
+      latitude: o.latitude ?? null,
+      longitude: o.longitude ?? null,
+      hasValidCoordinates: Boolean(o.has_valid_coordinates),
+      locationName: o.location_name ?? null,
+      confidenceScore: o.confidence_score ?? null,
+      similarityScore: o.similarity_score ?? null,
+      reidDecision: o.reid_decision ?? null,
+      reidMatchId: o.reid_match_id ?? null,
+      cameraName: o.camera_name ?? null,
+      videoFilename: o.video_filename ?? null,
+      trackId: o.track_id ?? null,
+      cropImageUrl: resolveUrl(o.crop_image_url),
+      sourceMediaUrl: resolveUrl(o.source_media_url),
+      sourceRecordId: o.source_record_id ?? null,
+    });
+
+    const dto = await apiRequest<Record<string, any>>(
+      `/animal-intelligence/animals/${animalId}/movement?${qs.toString()}`,
+      { method: 'GET' }
+    );
+
+    const hmm = dto.movement_state_estimate || {};
+    const timeline = dto.timeline || {};
+    const extent = dto.spatial_extent || null;
+
+    return {
+      animalId: String(dto.animal_id),
+      animalCode: String(dto.animal_code),
+      species: String(dto.species),
+      scientificName: dto.scientific_name ?? null,
+      verificationStatus: String(dto.verification_status || 'provisional'),
+      status: String(dto.status || 'active'),
+      profileImageUrl: resolveUrl(dto.profile_image_url),
+      firstSeenAt: dto.first_seen_at ?? null,
+      lastSeenAt: dto.last_seen_at ?? null,
+      confirmedObservationsCount: Number(dto.confirmed_observations_count ?? 0),
+      confirmedMappedCount: Number(dto.confirmed_mapped_count ?? 0),
+      provisionalObservationsCount: Number(dto.provisional_observations_count ?? 0),
+      provisionalMappedCount: Number(dto.provisional_mapped_count ?? 0),
+      rejectedOrUncertainExcludedCount: Number(dto.rejected_or_uncertain_excluded_count ?? 0),
+      invalidCoordinatesExcludedCount: Number(dto.invalid_coordinates_excluded_count ?? 0),
+      deduplicatedEventsCount: Number(dto.deduplicated_events_count ?? 0),
+      sourceCounts: dto.source_counts || {},
+      sources: Array.isArray(dto.sources) ? dto.sources : [],
+      routeLabel: String(
+        dto.route_label || 'Inferred displacement between observations (not verified GPS tracking)'
+      ),
+      insufficientObservations: Boolean(dto.insufficient_observations),
+      totalInferredDisplacementKm: Number(dto.total_inferred_displacement_km ?? 0),
+      lastConfirmedObservation: dto.last_confirmed_observation
+        ? mapObs(dto.last_confirmed_observation)
+        : null,
+      lastProvisionalObservation: dto.last_provisional_observation
+        ? mapObs(dto.last_provisional_observation)
+        : null,
+      confirmedPoints: Array.isArray(dto.confirmed_points)
+        ? dto.confirmed_points.map(mapObs)
+        : [],
+      provisionalPoints: Array.isArray(dto.provisional_points)
+        ? dto.provisional_points.map(mapObs)
+        : [],
+      trajectorySegments: Array.isArray(dto.trajectory_segments)
+        ? dto.trajectory_segments.map((s: Record<string, any>) => ({
+            fromObservationId: String(s.from_observation_id),
+            toObservationId: String(s.to_observation_id),
+            fromObservedAt: String(s.from_observed_at),
+            toObservedAt: String(s.to_observed_at),
+            fromLat: Number(s.from_lat),
+            fromLng: Number(s.from_lng),
+            toLat: Number(s.to_lat),
+            toLng: Number(s.to_lng),
+            distanceKm: Number(s.distance_km),
+            elapsedHours: Number(s.elapsed_hours),
+            apparentDisplacementKmh: s.apparent_displacement_kmh ?? null,
+            label: String(s.label || ''),
+            flags: Array.isArray(s.flags) ? s.flags.map(String) : [],
+          }))
+        : [],
+      flaggedAnomalies: Array.isArray(dto.flagged_anomalies) ? dto.flagged_anomalies : [],
+      movementStateEstimate: {
+        evaluated: Boolean(hmm.evaluated),
+        advisoryOnly: Boolean(hmm.advisory_only ?? true),
+        affectsIdentityVerification: Boolean(hmm.affects_identity_verification ?? false),
+        minTransitionsRequired: Number(hmm.min_transitions_required ?? 5),
+        validTransitionsAvailable: Number(hmm.valid_transitions_available ?? 0),
+        dominantState: hmm.dominant_state ?? null,
+        states: Array.isArray(hmm.states)
+          ? hmm.states.map((st: Record<string, any>) => ({
+              fromObservationId: String(st.from_observation_id),
+              toObservationId: String(st.to_observation_id),
+              state: String(st.state),
+              distanceKm: Number(st.distance_km),
+              elapsedHours: Number(st.elapsed_hours),
+            }))
+          : [],
+        note: String(hmm.note || ''),
+      },
+      spatialExtent: extent
+        ? {
+            minLat: Number(extent.min_lat),
+            maxLat: Number(extent.max_lat),
+            minLng: Number(extent.min_lng),
+            maxLng: Number(extent.max_lng),
+            centerLat: Number(extent.center_lat),
+            centerLng: Number(extent.center_lng),
+          }
+        : null,
+      timeline: {
+        items: Array.isArray(timeline.items) ? timeline.items.map(mapObs) : [],
+        total: Number(timeline.total ?? 0),
+        page: Number(timeline.page ?? 1),
+        pageSize: Number(timeline.page_size ?? 50),
+        totalPages: Number(timeline.total_pages ?? 1),
+      },
+    };
+  },
+
+  async getMovementObservations(params: {
+    animalId?: string;
+    species?: string;
+    source?: string;
+    confidenceCategory?: 'confirmed' | 'provisional' | 'All';
+    dateFrom?: string;
+    dateTo?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<MovementObservationsPage> {
+    const baseUrl = getConfiguredApiBaseUrl();
+    const qs = new URLSearchParams();
+    if (params.animalId) qs.set('animal_id', params.animalId);
+    if (params.species && params.species !== 'All') qs.set('species', params.species);
+    if (params.source && params.source !== 'All') qs.set('source', params.source);
+    if (params.confidenceCategory && params.confidenceCategory !== 'All') {
+      qs.set('confidence_category', params.confidenceCategory);
+    }
+    if (params.dateFrom) qs.set('date_from', params.dateFrom);
+    if (params.dateTo) qs.set('date_to', params.dateTo);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+
+    const resolveUrl = (raw?: string | null): string | null => {
+      if (!raw) return null;
+      if (/^https?:\/\//i.test(raw)) return raw;
+      const origin = baseUrl.replace(/\/api\/v1\/?$/, '');
+      return `${origin}${raw.startsWith('/') ? raw : `/${raw}`}`;
+    };
+
+    const dto = await apiRequest<Record<string, any>>(
+      `/animal-intelligence/movement/observations?${qs.toString()}`,
+      { method: 'GET' }
+    );
+    return {
+      items: Array.isArray(dto.items)
+        ? dto.items.map((o: Record<string, any>) => ({
+            observationId: String(o.observation_id),
+            animalId: o.animal_id ?? null,
+            animalCode: o.animal_code ?? null,
+            species: o.species ?? null,
+            sourceType: String(o.source_type || 'image'),
+            confidenceCategory: o.confidence_category || 'provisional',
+            reviewStatus: o.review_status ?? null,
+            observedAt: String(o.observed_at),
+            latitude: o.latitude ?? null,
+            longitude: o.longitude ?? null,
+            hasValidCoordinates: Boolean(o.has_valid_coordinates),
+            locationName: o.location_name ?? null,
+            confidenceScore: o.confidence_score ?? null,
+            similarityScore: o.similarity_score ?? null,
+            reidDecision: o.reid_decision ?? null,
+            reidMatchId: o.reid_match_id ?? null,
+            cameraName: o.camera_name ?? null,
+            videoFilename: o.video_filename ?? null,
+            trackId: o.track_id ?? null,
+            cropImageUrl: resolveUrl(o.crop_image_url),
+            sourceMediaUrl: resolveUrl(o.source_media_url),
+            sourceRecordId: o.source_record_id ?? null,
+          }))
+        : [],
+      total: Number(dto.total ?? 0),
+      confirmedTotal: Number(dto.confirmed_total ?? 0),
+      provisionalTotal: Number(dto.provisional_total ?? 0),
+      deduplicatedCount: Number(dto.deduplicated_count ?? 0),
+      page: Number(dto.page ?? 1),
+      pageSize: Number(dto.page_size ?? 25),
+      totalPages: Number(dto.total_pages ?? 1),
+    };
+  },
+
+  async getConflictForecast(params: {
+    horizonHours?: ForecastHorizonHours;
+    division?: string;
+    species?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    includeOverlays?: boolean;
+  } = {}): Promise<ConflictForecast> {
+    const qs = new URLSearchParams();
+    qs.set('horizon_hours', String(params.horizonHours ?? 24));
+    if (params.division && params.division !== 'All' && params.division !== 'All Divisions') {
+      qs.set('division', params.division);
+    }
+    if (params.species && params.species !== 'All') qs.set('species', params.species);
+    if (params.dateFrom) qs.set('date_from', params.dateFrom);
+    if (params.dateTo) qs.set('date_to', params.dateTo);
+    if (params.includeOverlays !== undefined) {
+      qs.set('include_overlays', String(params.includeOverlays));
+    }
+
+    const mapZone = (z: Record<string, any>): PredictedConflictRiskZone => {
+      const ev = z.supporting_evidence || {};
+      return {
+        zoneId: String(z.zone_id),
+        zoneName: String(z.zone_name),
+        zoneSource: z.zone_source === 'registered_risk_zone' ? 'registered_risk_zone' : 'spatial_grid_estimate',
+        areaPrecisionNote: String(z.area_precision_note || ''),
+        district: z.district ?? null,
+        forestRange: z.forest_range ?? null,
+        dominantSpecies: z.dominant_species ?? null,
+        speciesBreakdown: z.species_breakdown || {},
+        horizonHours: Number(z.horizon_hours || 24) as ForecastHorizonHours,
+        riskScore: Number(z.risk_score ?? 0),
+        riskCategory: (z.risk_category || 'Low') as ConflictRiskCategory,
+        isHeuristicScore: Boolean(z.is_heuristic_score ?? true),
+        calibratedProbability: z.calibrated_probability ?? null,
+        provisionalOnlyCapped: Boolean(z.provisional_only_capped),
+        centerLat: Number(z.center_lat),
+        centerLng: Number(z.center_lng),
+        polygonCoordinates: Array.isArray(z.polygon_coordinates) ? z.polygon_coordinates : [],
+        contributingFactors: Array.isArray(z.contributing_factors)
+          ? z.contributing_factors.map((f: Record<string, any>) => ({
+              factorKey: String(f.factor_key),
+              label: String(f.label),
+              weight: Number(f.weight ?? 0),
+              contributionPoints: Number(f.contribution_points ?? 0),
+              rawValue: String(f.raw_value ?? ''),
+              explanation: String(f.explanation ?? ''),
+            }))
+          : [],
+        supportingEvidence: {
+          historicalIncidentsCount: Number(ev.historical_incidents_count ?? 0),
+          severeIncidentsCount: Number(ev.severe_incidents_count ?? 0),
+          confirmedSightingsCount: Number(ev.confirmed_sightings_count ?? 0),
+          provisionalSightingsCount: Number(ev.provisional_sightings_count ?? 0),
+          nearbyVillagesCount: Number(ev.nearby_villages_count ?? 0),
+          nearestVillageName: ev.nearest_village_name ?? null,
+          nearestVillageDistanceKm: ev.nearest_village_distance_km ?? null,
+          kdeIntensity: ev.kde_intensity ?? null,
+          recentIncidentCodes: Array.isArray(ev.recent_incident_codes) ? ev.recent_incident_codes : [],
+          recentAnimalCodes: Array.isArray(ev.recent_animal_codes) ? ev.recent_animal_codes : [],
+        },
+        dataFreshness: z.data_freshness ?? null,
+        predictionTimestamp: String(z.prediction_timestamp),
+        scoringVersion: String(z.scoring_version || 'wicps-explainable-baseline-v1.0'),
+      };
+    };
+
+    const dto = await apiRequest<Record<string, any>>(
+      `/conflict-prediction/forecast?${qs.toString()}`,
+      { method: 'GET' }
+    );
+    const summary = dto.summary || {};
+    return {
+      horizonHours: Number(dto.horizon_hours || 24) as ForecastHorizonHours,
+      predictionTimestamp: String(dto.prediction_timestamp),
+      scoringVersion: String(dto.scoring_version || 'wicps-explainable-baseline-v1.0'),
+      isHeuristicScore: Boolean(dto.is_heuristic_score ?? true),
+      calibratedProbabilityAvailable: Boolean(dto.calibrated_probability_available ?? false),
+      calibrationNote: String(dto.calibration_note || ''),
+      weatherDataAvailable: Boolean(dto.weather_data_available ?? false),
+      weatherNote: String(dto.weather_note || ''),
+      dataFreshness: dto.data_freshness ?? null,
+      emptyStateReason: dto.empty_state_reason ?? null,
+      summary: {
+        totalZones: Number(summary.total_zones ?? 0),
+        criticalZones: Number(summary.critical_zones ?? 0),
+        highZones: Number(summary.high_zones ?? 0),
+        mediumZones: Number(summary.medium_zones ?? 0),
+        lowZones: Number(summary.low_zones ?? 0),
+        totalIncidentsEvaluated: Number(summary.total_incidents_evaluated ?? 0),
+        totalConfirmedSightingsEvaluated: Number(summary.total_confirmed_sightings_evaluated ?? 0),
+        totalProvisionalSightingsEvaluated: Number(summary.total_provisional_sightings_evaluated ?? 0),
+        deduplicatedSignalsCount: Number(summary.deduplicated_signals_count ?? 0),
+      },
+      riskZones: Array.isArray(dto.risk_zones) ? dto.risk_zones.map(mapZone) : [],
+      overlays: Array.isArray(dto.overlays)
+        ? dto.overlays.map((o: Record<string, any>) => ({
+            id: String(o.id),
+            layer: o.layer,
+            species: String(o.species || 'Wildlife'),
+            latitude: Number(o.latitude),
+            longitude: Number(o.longitude),
+            timestamp: String(o.timestamp),
+            label: String(o.label || ''),
+            severityOrStatus: o.severity_or_status ?? null,
+            locationName: o.location_name ?? null,
+          }))
+        : [],
+    };
+  },
+
+  async getConflictRiskZoneDetail(
+    zoneId: string,
+    params: {
+      horizonHours?: ForecastHorizonHours;
+      division?: string;
+      species?: string;
+    } = {}
+  ): Promise<PredictedRiskZoneDetail> {
+    const qs = new URLSearchParams();
+    qs.set('horizon_hours', String(params.horizonHours ?? 24));
+    if (params.division && params.division !== 'All' && params.division !== 'All Divisions') {
+      qs.set('division', params.division);
+    }
+    if (params.species && params.species !== 'All') qs.set('species', params.species);
+
+    const dto = await apiRequest<Record<string, any>>(
+      `/conflict-prediction/risk-zones/${encodeURIComponent(zoneId)}?${qs.toString()}`,
+      { method: 'GET' }
+    );
+    const z = dto.zone || {};
+    const ev = z.supporting_evidence || {};
+    return {
+      zone: {
+        zoneId: String(z.zone_id),
+        zoneName: String(z.zone_name),
+        zoneSource: z.zone_source === 'registered_risk_zone' ? 'registered_risk_zone' : 'spatial_grid_estimate',
+        areaPrecisionNote: String(z.area_precision_note || ''),
+        district: z.district ?? null,
+        forestRange: z.forest_range ?? null,
+        dominantSpecies: z.dominant_species ?? null,
+        speciesBreakdown: z.species_breakdown || {},
+        horizonHours: Number(z.horizon_hours || 24) as ForecastHorizonHours,
+        riskScore: Number(z.risk_score ?? 0),
+        riskCategory: (z.risk_category || 'Low') as ConflictRiskCategory,
+        isHeuristicScore: Boolean(z.is_heuristic_score ?? true),
+        calibratedProbability: z.calibrated_probability ?? null,
+        provisionalOnlyCapped: Boolean(z.provisional_only_capped),
+        centerLat: Number(z.center_lat),
+        centerLng: Number(z.center_lng),
+        polygonCoordinates: Array.isArray(z.polygon_coordinates) ? z.polygon_coordinates : [],
+        contributingFactors: Array.isArray(z.contributing_factors)
+          ? z.contributing_factors.map((f: Record<string, any>) => ({
+              factorKey: String(f.factor_key),
+              label: String(f.label),
+              weight: Number(f.weight ?? 0),
+              contributionPoints: Number(f.contribution_points ?? 0),
+              rawValue: String(f.raw_value ?? ''),
+              explanation: String(f.explanation ?? ''),
+            }))
+          : [],
+        supportingEvidence: {
+          historicalIncidentsCount: Number(ev.historical_incidents_count ?? 0),
+          severeIncidentsCount: Number(ev.severe_incidents_count ?? 0),
+          confirmedSightingsCount: Number(ev.confirmed_sightings_count ?? 0),
+          provisionalSightingsCount: Number(ev.provisional_sightings_count ?? 0),
+          nearbyVillagesCount: Number(ev.nearby_villages_count ?? 0),
+          nearestVillageName: ev.nearest_village_name ?? null,
+          nearestVillageDistanceKm: ev.nearest_village_distance_km ?? null,
+          kdeIntensity: ev.kde_intensity ?? null,
+          recentIncidentCodes: Array.isArray(ev.recent_incident_codes) ? ev.recent_incident_codes : [],
+          recentAnimalCodes: Array.isArray(ev.recent_animal_codes) ? ev.recent_animal_codes : [],
+        },
+        dataFreshness: z.data_freshness ?? null,
+        predictionTimestamp: String(z.prediction_timestamp),
+        scoringVersion: String(z.scoring_version || 'wicps-explainable-baseline-v1.0'),
+      },
+      nearbyIncidents: Array.isArray(dto.nearby_incidents) ? dto.nearby_incidents : [],
+      nearbyConfirmedSightings: Array.isArray(dto.nearby_confirmed_sightings)
+        ? dto.nearby_confirmed_sightings
+        : [],
+      nearbyProvisionalSightings: Array.isArray(dto.nearby_provisional_sightings)
+        ? dto.nearby_provisional_sightings
+        : [],
+      nearbyVillages: Array.isArray(dto.nearby_villages) ? dto.nearby_villages : [],
+      horizonComparison: Array.isArray(dto.horizon_comparison)
+        ? dto.horizon_comparison.map((h: Record<string, any>) => ({
+            horizonHours: Number(h.horizon_hours) as ForecastHorizonHours,
+            riskScore: Number(h.risk_score ?? 0),
+            riskCategory: (h.risk_category || 'Low') as ConflictRiskCategory,
+          }))
+        : [],
+      weatherDataAvailable: Boolean(dto.weather_data_available ?? false),
+      weatherNote: String(dto.weather_note || ''),
+    };
+  },
+
+  async getPatrolRecommendations(params: {
+    horizonHours?: ForecastHorizonHours;
+    division?: string;
+    species?: string;
+    status?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<PatrolRecommendationsPage> {
+    const qs = new URLSearchParams();
+    qs.set('horizon_hours', String(params.horizonHours ?? 24));
+    if (params.division && params.division !== 'All' && params.division !== 'All Divisions') {
+      qs.set('division', params.division);
+    }
+    if (params.species && params.species !== 'All') qs.set('species', params.species);
+    if (params.status && params.status !== 'All') qs.set('status', params.status);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+
+    const dto = await apiRequest<Record<string, any>>(
+      `/conflict-prediction/patrol-recommendations?${qs.toString()}`,
+      { method: 'GET' }
+    );
+
+    const mapRec = (r: Record<string, any>): PatrolRecommendation => {
+      const ev = r.supporting_evidence || {};
+      return {
+        recommendationKey: String(r.recommendation_key),
+        zoneId: String(r.zone_id),
+        zoneName: String(r.zone_name),
+        district: r.district ?? null,
+        forestRange: r.forest_range ?? null,
+        horizonHours: Number(r.horizon_hours || 24) as ForecastHorizonHours,
+        priority: (r.priority || 'Low') as ConflictRiskCategory,
+        riskScore: Number(r.risk_score ?? 0),
+        riskCategory: (r.risk_category || 'Low') as ConflictRiskCategory,
+        dominantSpecies: r.dominant_species ?? null,
+        centerLat: Number(r.center_lat),
+        centerLng: Number(r.center_lng),
+        recommendedWindow: String(r.recommended_window || ''),
+        rationale: String(r.rationale || ''),
+        supportingEvidence: {
+          historicalIncidentsCount: Number(ev.historical_incidents_count ?? 0),
+          severeIncidentsCount: Number(ev.severe_incidents_count ?? 0),
+          confirmedSightingsCount: Number(ev.confirmed_sightings_count ?? 0),
+          provisionalSightingsCount: Number(ev.provisional_sightings_count ?? 0),
+          nearbyVillagesCount: Number(ev.nearby_villages_count ?? 0),
+          nearestVillageName: ev.nearest_village_name ?? null,
+          nearestVillageDistanceKm: ev.nearest_village_distance_km ?? null,
+          kdeIntensity: ev.kde_intensity ?? null,
+          recentIncidentCodes: Array.isArray(ev.recent_incident_codes) ? ev.recent_incident_codes : [],
+          recentAnimalCodes: Array.isArray(ev.recent_animal_codes) ? ev.recent_animal_codes : [],
+        },
+        advisoryNotice: String(r.advisory_notice || ''),
+        status: r.status === 'acknowledged' || r.status === 'dismissed' ? r.status : 'pending',
+        actedBy: r.acted_by ?? null,
+        actedAt: r.acted_at ?? null,
+        actionReason: r.action_reason ?? null,
+        actionNotes: r.action_notes ?? null,
+        actionHistory: Array.isArray(r.action_history)
+          ? r.action_history.map((a: Record<string, any>) => ({
+              id: String(a.id),
+              status: a.status === 'dismissed' ? 'dismissed' : 'acknowledged',
+              reason: a.reason ?? null,
+              notes: a.notes ?? null,
+              actedBy: String(a.acted_by),
+              actedAt: String(a.acted_at),
+            }))
+          : [],
+      };
+    };
+
+    return {
+      horizonHours: Number(dto.horizon_hours || 24) as ForecastHorizonHours,
+      predictionTimestamp: String(dto.prediction_timestamp),
+      scoringVersion: String(dto.scoring_version || 'wicps-explainable-baseline-v1.0'),
+      advisoryNotice: String(dto.advisory_notice || ''),
+      items: Array.isArray(dto.items) ? dto.items.map(mapRec) : [],
+      total: Number(dto.total ?? 0),
+      page: Number(dto.page ?? 1),
+      pageSize: Number(dto.page_size ?? 25),
+      totalPages: Number(dto.total_pages ?? 1),
+    };
+  },
+
+  async actOnPatrolRecommendation(
+    recommendationKey: string,
+    payload: {
+      action: 'acknowledge' | 'dismiss';
+      zoneId: string;
+      zoneName: string;
+      horizonHours: ForecastHorizonHours;
+      species?: string | null;
+      riskScore: number;
+      riskCategory: ConflictRiskCategory;
+      reason?: string;
+      notes?: string;
+    }
+  ): Promise<PatrolRecommendationActionResult> {
+    const dto = await apiRequest<Record<string, any>>(
+      `/conflict-prediction/patrol-recommendations/${encodeURIComponent(recommendationKey)}/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          action: payload.action,
+          zone_id: payload.zoneId,
+          zone_name: payload.zoneName,
+          horizon_hours: payload.horizonHours,
+          species: payload.species ?? null,
+          risk_score: payload.riskScore,
+          risk_category: payload.riskCategory,
+          reason: payload.reason?.trim() || null,
+          notes: payload.notes?.trim() || null,
+        }),
+      }
+    );
+    return {
+      id: String(dto.id),
+      recommendationKey: String(dto.recommendation_key),
+      zoneId: String(dto.zone_id),
+      zoneName: String(dto.zone_name),
+      horizonHours: Number(dto.horizon_hours || 24) as ForecastHorizonHours,
+      status: dto.status === 'dismissed' ? 'dismissed' : 'acknowledged',
+      reason: dto.reason ?? null,
+      notes: dto.notes ?? null,
+      actedBy: String(dto.acted_by),
+      actedAt: String(dto.acted_at),
+      patrolTableModified: Boolean(dto.patrol_table_modified ?? false),
+      incidentTableModified: Boolean(dto.incident_table_modified ?? false),
     };
   },
 

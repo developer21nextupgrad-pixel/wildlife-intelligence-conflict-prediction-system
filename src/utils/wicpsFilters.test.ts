@@ -300,10 +300,11 @@ test('validateCoordinates, validateIncidentInput, and validateSightingInput enfo
   assert.deepEqual(okPatrol, {});
 });
 
-test('Core React views render cleanly via SSR with honest DEMO disclaimers and empty states', () => {
+test('Core React views render cleanly via SSR with honest disclaimers and empty states', () => {
   const aiHtml = renderToStaticMarkup(React.createElement(AiRiskPredictionView));
-  assert.match(aiHtml, /DEMO/i);
-  assert.match(aiHtml, /Run Conflict Analysis \(Demo\)/);
+  assert.match(aiHtml, /24h Forecast/);
+  assert.match(aiHtml, /Heuristic Score/);
+  assert.match(aiHtml, /Weather Source: Unavailable/i);
 
   const incEmptyHtml = renderToStaticMarkup(
     React.createElement(IncidentManagementView, {

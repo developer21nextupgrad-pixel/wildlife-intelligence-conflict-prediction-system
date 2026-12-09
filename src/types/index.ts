@@ -1096,3 +1096,289 @@ export interface CctvWorkerHealth {
   }>;
 }
 
+// =============================================================================
+// Individual Animal Movement Intelligence & Explainable Conflict Prediction
+// =============================================================================
+
+export type ObservationConfidenceCategory = 'confirmed' | 'provisional' | 'rejected';
+
+export interface MovementObservation {
+  observationId: string;
+  animalId?: string | null;
+  animalCode?: string | null;
+  species?: string | null;
+  sourceType: 'image' | 'video' | 'cctv' | 'field' | string;
+  confidenceCategory: ObservationConfidenceCategory;
+  reviewStatus?: string | null;
+  observedAt: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  hasValidCoordinates: boolean;
+  locationName?: string | null;
+  confidenceScore?: number | null;
+  similarityScore?: number | null;
+  reidDecision?: string | null;
+  reidMatchId?: string | null;
+  cameraName?: string | null;
+  videoFilename?: string | null;
+  trackId?: number | null;
+  cropImageUrl?: string | null;
+  sourceMediaUrl?: string | null;
+  sourceRecordId?: string | null;
+}
+
+export interface MovementTrajectorySegment {
+  fromObservationId: string;
+  toObservationId: string;
+  fromObservedAt: string;
+  toObservedAt: string;
+  fromLat: number;
+  fromLng: number;
+  toLat: number;
+  toLng: number;
+  distanceKm: number;
+  elapsedHours: number;
+  apparentDisplacementKmh?: number | null;
+  label: string;
+  flags: string[];
+}
+
+export interface MovementHmmSummary {
+  evaluated: boolean;
+  advisoryOnly: boolean;
+  affectsIdentityVerification: boolean;
+  minTransitionsRequired: number;
+  validTransitionsAvailable: number;
+  dominantState?: string | null;
+  states: Array<{
+    fromObservationId: string;
+    toObservationId: string;
+    state: string;
+    distanceKm: number;
+    elapsedHours: number;
+  }>;
+  note: string;
+}
+
+export interface IndividualAnimalMovement {
+  animalId: string;
+  animalCode: string;
+  species: string;
+  scientificName?: string | null;
+  verificationStatus: string;
+  status: string;
+  profileImageUrl?: string | null;
+  firstSeenAt?: string | null;
+  lastSeenAt?: string | null;
+  confirmedObservationsCount: number;
+  confirmedMappedCount: number;
+  provisionalObservationsCount: number;
+  provisionalMappedCount: number;
+  rejectedOrUncertainExcludedCount: number;
+  invalidCoordinatesExcludedCount: number;
+  deduplicatedEventsCount: number;
+  sourceCounts: Record<string, number>;
+  sources: string[];
+  routeLabel: string;
+  insufficientObservations: boolean;
+  totalInferredDisplacementKm: number;
+  lastConfirmedObservation?: MovementObservation | null;
+  lastProvisionalObservation?: MovementObservation | null;
+  confirmedPoints: MovementObservation[];
+  provisionalPoints: MovementObservation[];
+  trajectorySegments: MovementTrajectorySegment[];
+  flaggedAnomalies: Array<Record<string, unknown>>;
+  movementStateEstimate: MovementHmmSummary;
+  spatialExtent?: {
+    minLat: number;
+    maxLat: number;
+    minLng: number;
+    maxLng: number;
+    centerLat: number;
+    centerLng: number;
+  } | null;
+  timeline: {
+    items: MovementObservation[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  };
+}
+
+export interface MovementObservationsPage {
+  items: MovementObservation[];
+  total: number;
+  confirmedTotal: number;
+  provisionalTotal: number;
+  deduplicatedCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export type ForecastHorizonHours = 24 | 48 | 72;
+export type ConflictRiskCategory = 'Low' | 'Medium' | 'High' | 'Critical';
+
+export interface ConflictContributingFactor {
+  factorKey: string;
+  label: string;
+  weight: number;
+  contributionPoints: number;
+  rawValue: string;
+  explanation: string;
+}
+
+export interface ConflictSupportingEvidence {
+  historicalIncidentsCount: number;
+  severeIncidentsCount: number;
+  confirmedSightingsCount: number;
+  provisionalSightingsCount: number;
+  nearbyVillagesCount: number;
+  nearestVillageName?: string | null;
+  nearestVillageDistanceKm?: number | null;
+  kdeIntensity?: number | null;
+  recentIncidentCodes: string[];
+  recentAnimalCodes: string[];
+}
+
+export interface PredictedConflictRiskZone {
+  zoneId: string;
+  zoneName: string;
+  zoneSource: 'registered_risk_zone' | 'spatial_grid_estimate';
+  areaPrecisionNote: string;
+  district?: string | null;
+  forestRange?: string | null;
+  dominantSpecies?: string | null;
+  speciesBreakdown: Record<string, number>;
+  horizonHours: ForecastHorizonHours;
+  riskScore: number;
+  riskCategory: ConflictRiskCategory;
+  isHeuristicScore: boolean;
+  calibratedProbability?: number | null;
+  provisionalOnlyCapped: boolean;
+  centerLat: number;
+  centerLng: number;
+  polygonCoordinates: [number, number][];
+  contributingFactors: ConflictContributingFactor[];
+  supportingEvidence: ConflictSupportingEvidence;
+  dataFreshness?: string | null;
+  predictionTimestamp: string;
+  scoringVersion: string;
+}
+
+export interface ForecastOverlayPoint {
+  id: string;
+  layer: 'historical_incident' | 'confirmed_sighting' | 'provisional_sighting';
+  species: string;
+  latitude: number;
+  longitude: number;
+  timestamp: string;
+  label: string;
+  severityOrStatus?: string | null;
+  locationName?: string | null;
+}
+
+export interface ConflictForecast {
+  horizonHours: ForecastHorizonHours;
+  predictionTimestamp: string;
+  scoringVersion: string;
+  isHeuristicScore: boolean;
+  calibratedProbabilityAvailable: boolean;
+  calibrationNote: string;
+  weatherDataAvailable: boolean;
+  weatherNote: string;
+  dataFreshness?: string | null;
+  emptyStateReason?: string | null;
+  summary: {
+    totalZones: number;
+    criticalZones: number;
+    highZones: number;
+    mediumZones: number;
+    lowZones: number;
+    totalIncidentsEvaluated: number;
+    totalConfirmedSightingsEvaluated: number;
+    totalProvisionalSightingsEvaluated: number;
+    deduplicatedSignalsCount: number;
+  };
+  riskZones: PredictedConflictRiskZone[];
+  overlays: ForecastOverlayPoint[];
+}
+
+export interface PredictedRiskZoneDetail {
+  zone: PredictedConflictRiskZone;
+  nearbyIncidents: Array<Record<string, unknown>>;
+  nearbyConfirmedSightings: Array<Record<string, unknown>>;
+  nearbyProvisionalSightings: Array<Record<string, unknown>>;
+  nearbyVillages: Array<Record<string, unknown>>;
+  horizonComparison: Array<{
+    horizonHours: ForecastHorizonHours;
+    riskScore: number;
+    riskCategory: ConflictRiskCategory;
+  }>;
+  weatherDataAvailable: boolean;
+  weatherNote: string;
+}
+
+export interface PatrolRecommendationAuditEntry {
+  id: string;
+  status: 'acknowledged' | 'dismissed';
+  reason?: string | null;
+  notes?: string | null;
+  actedBy: string;
+  actedAt: string;
+}
+
+export interface PatrolRecommendation {
+  recommendationKey: string;
+  zoneId: string;
+  zoneName: string;
+  district?: string | null;
+  forestRange?: string | null;
+  horizonHours: ForecastHorizonHours;
+  priority: ConflictRiskCategory;
+  riskScore: number;
+  riskCategory: ConflictRiskCategory;
+  dominantSpecies?: string | null;
+  centerLat: number;
+  centerLng: number;
+  recommendedWindow: string;
+  rationale: string;
+  supportingEvidence: ConflictSupportingEvidence;
+  advisoryNotice: string;
+  status: 'pending' | 'acknowledged' | 'dismissed';
+  actedBy?: string | null;
+  actedAt?: string | null;
+  actionReason?: string | null;
+  actionNotes?: string | null;
+  actionHistory: PatrolRecommendationAuditEntry[];
+}
+
+export interface PatrolRecommendationsPage {
+  horizonHours: ForecastHorizonHours;
+  predictionTimestamp: string;
+  scoringVersion: string;
+  advisoryNotice: string;
+  items: PatrolRecommendation[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface PatrolRecommendationActionResult {
+  id: string;
+  recommendationKey: string;
+  zoneId: string;
+  zoneName: string;
+  horizonHours: ForecastHorizonHours;
+  status: 'acknowledged' | 'dismissed';
+  reason?: string | null;
+  notes?: string | null;
+  actedBy: string;
+  actedAt: string;
+  patrolTableModified: boolean;
+  incidentTableModified: boolean;
+}
+
+
