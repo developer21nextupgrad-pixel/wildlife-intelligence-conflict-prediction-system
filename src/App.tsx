@@ -8,6 +8,7 @@ import {
   TelemetryCollar,
   UserStaff,
   PatrolOperation,
+  ImportDatasetType,
 } from './types';
 import { apiBridge, SystemSettings } from './services/apiBridge';
 import {
@@ -45,6 +46,7 @@ import { UserManagementView } from './components/UserManagementView';
 import { SettingsView } from './components/SettingsView';
 import { ThermalIngestionView } from './components/ThermalIngestionView';
 import { AnimalDetectionView } from './components/AnimalDetectionView';
+import { DataReadinessView, DataReadinessSubTab } from './components/DataReadinessView';
 import { WildlifeAiAssistant } from './components/WildlifeAiAssistant';
 import { AssistantMapLocation } from './utils/assistantHelpers';
 import { Menu, X, TreePine, Users, Server, AlertTriangle, RefreshCw } from 'lucide-react';
@@ -62,8 +64,22 @@ export default function App() {
 
   // Administration Sub-tab (Personnel vs System Bridge)
   const [adminSubTab, setAdminSubTab] = useState<'personnel' | 'bridge'>('personnel');
+  const [dataReadinessSubTab, setDataReadinessSubTab] = useState<DataReadinessSubTab>('dashboard');
+  const [dataReadinessImportDataset, setDataReadinessImportDataset] =
+    useState<ImportDatasetType>('incidents');
   const [mapFocusLocation, setMapFocusLocation] = useState<GisFocusLocation | null>(null);
   const [focusedMovementAnimalId, setFocusedMovementAnimalId] = useState<string | null>(null);
+
+  const openDataReadiness = useCallback(
+    (subTab: DataReadinessSubTab = 'dashboard', importDataset?: ImportDatasetType) => {
+      setDataReadinessSubTab(subTab);
+      if (importDataset) {
+        setDataReadinessImportDataset(importDataset);
+      }
+      setActiveTab('data-readiness');
+    },
+    []
+  );
 
   // Authentication & RBAC Session State
   const [currentUser, setCurrentUser] = useState<AuthenticatedUserProfile | null>(null);
@@ -611,6 +627,14 @@ export default function App() {
       return 'animal-detection';
     }
     if (activeTab === 'thermal' || activeTab === 'ingestion') return 'thermal-ingestion';
+    if (
+      activeTab === 'readiness' ||
+      activeTab === 'data-import' ||
+      activeTab === 'verification' ||
+      activeTab === 'data-readiness'
+    ) {
+      return 'data-readiness';
+    }
     if (activeTab === 'settings' || activeTab === 'users') return 'administration';
     return activeTab;
   })();
@@ -865,6 +889,7 @@ export default function App() {
             <AiRiskPredictionView
               villages={filteredData.villages}
               globalDistrict={selectedDistrict}
+              onOpenDataReadiness={() => openDataReadiness('dashboard')}
             />
           )}
 
@@ -891,6 +916,7 @@ export default function App() {
               onUpdateIncident={handleUpdateIncident}
               onUpdateStatus={handleUpdateIncidentStatus}
               onDeleteIncident={canManageAdmin(currentUser) ? handleDeleteIncident : undefined}
+              onOpenBulkImport={() => openDataReadiness('import', 'incidents')}
               isApiLoading={isSyncingApi}
               apiError={apiError}
               onRetrySync={handleManualRetrySync}
@@ -910,9 +936,26 @@ export default function App() {
               onAddSighting={handleAddSighting}
               onUpdateSighting={handleUpdateSighting}
               onDeleteSighting={canManageAdmin(currentUser) ? handleDeleteSighting : undefined}
+              onOpenBulkImport={() => openDataReadiness('import', 'sightings')}
               isApiLoading={isSyncingApi}
               apiError={apiError}
               onRetrySync={handleManualRetrySync}
+            />
+          )}
+
+          {/* 6.5. Data Readiness & Ingestion Pipeline (Phase 4) */}
+          {resolvedTab === 'data-readiness' && (
+            <DataReadinessView
+              initialTab={dataReadinessSubTab}
+              initialImportDataset={dataReadinessImportDataset}
+              userRoles={
+                currentUser.effectiveRoles && currentUser.effectiveRoles.length > 0
+                  ? currentUser.effectiveRoles
+                  : currentUser.roles && currentUser.roles.length > 0
+                    ? currentUser.roles
+                    : [currentUser.role]
+              }
+              onDataMutated={() => void refreshAllData({ forceRefresh: true })}
             />
           )}
 

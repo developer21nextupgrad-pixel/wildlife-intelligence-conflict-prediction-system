@@ -18,6 +18,7 @@ import {
   Clock,
   User,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { formatCoordinates } from '../utils/conflictCalculations';
 import {
@@ -25,6 +26,7 @@ import {
   getBearingForDirection,
   validateSightingInput,
 } from '../utils/wicpsFilters';
+import { getVerificationStatusMeta } from '../utils/dataReadinessHelpers';
 
 const SPECIES_OPTIONS: SpeciesType[] = [
   'Asian Elephant',
@@ -171,6 +173,7 @@ interface AnimalSightingsViewProps {
     sighting: Partial<Omit<AnimalSighting, 'id' | 'sightingCode'>>
   ) => Promise<void>;
   onDeleteSighting?: (id: string) => Promise<void>;
+  onOpenBulkImport?: () => void;
   isApiLoading?: boolean;
   apiError?: string | null;
   onRetrySync?: () => void;
@@ -185,6 +188,7 @@ export const AnimalSightingsView: React.FC<AnimalSightingsViewProps> = ({
   onAddSighting,
   onUpdateSighting,
   onDeleteSighting,
+  onOpenBulkImport,
   isApiLoading = false,
   apiError = null,
   onRetrySync,
@@ -427,14 +431,26 @@ export const AnimalSightingsView: React.FC<AnimalSightingsViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleOpenCreateModal}
-          className="flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-semibold px-3.5 py-2 rounded-lg shadow-sm transition self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Log New Sighting</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onOpenBulkImport && (
+            <button
+              type="button"
+              onClick={onOpenBulkImport}
+              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-sky-300 text-xs sm:text-sm font-semibold px-3 py-2 rounded-lg border border-sky-700/60 shadow-xs transition"
+            >
+              <Upload className="w-4 h-4 text-sky-400" />
+              <span>Bulk Import CSV/Excel</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleOpenCreateModal}
+            className="flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-semibold px-3.5 py-2 rounded-lg shadow-sm transition"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Log New Sighting</span>
+          </button>
+        </div>
       </div>
 
       {/* Success Banner */}
@@ -556,15 +572,19 @@ export const AnimalSightingsView: React.FC<AnimalSightingsViewProps> = ({
                         <span className="text-[10px] font-mono text-sky-400 font-semibold">
                           {sighting.sightingCode} • {sighting.forestRange}
                         </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                            sighting.isDemo
-                              ? 'bg-amber-950/80 text-amber-300 border border-amber-800/60'
-                              : 'bg-emerald-950/80 text-emerald-300 border border-emerald-800/60'
-                          }`}
-                        >
-                          {sighting.isDemo ? 'DEMO' : 'DB'}
-                        </span>
+                        {sighting.isDemo ? (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-amber-950/80 text-amber-300 border border-amber-800/60">
+                            SYNTHETIC / DEMO
+                          </span>
+                        ) : (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase border ${
+                              getVerificationStatusMeta(sighting.verificationStatus).toneClass
+                            }`}
+                          >
+                            {getVerificationStatusMeta(sighting.verificationStatus).label}
+                          </span>
+                        )}
                       </div>
                       <h3 className="font-bold text-white text-sm mt-0.5">{sighting.species}</h3>
                       <div className="text-slate-400 text-xs truncate">{sighting.locationName}</div>

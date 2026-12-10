@@ -15,6 +15,11 @@ from app.models.animal_intelligence import (
 from app.models.camera import Camera
 from app.models.cctv import CctvCamera, CctvDetectionEvent
 from app.models.conflict_prediction import PatrolRecommendationAction
+from app.models.data_readiness import (
+    DataImportBatch,
+    DataImportRow,
+    DataVerificationAuditLog,
+)
 from app.models.incident import Incident
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
@@ -35,6 +40,9 @@ __all__ = [
     "AlertAuditLog",
     "Patrol",
     "PatrolRecommendationAction",
+    "DataImportBatch",
+    "DataImportRow",
+    "DataVerificationAuditLog",
     "TelemetryRecord",
     "Camera",
     "CctvCamera",

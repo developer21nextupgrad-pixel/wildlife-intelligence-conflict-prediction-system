@@ -153,6 +153,7 @@ def generate_alerts_from_prediction(
         division=payload.division,
         species=payload.species,
         min_severity=payload.min_severity,
+        data_mode=payload.data_mode,
         notify_channels=list(payload.notify_channels),
     )
     return AlertGenerateResponse(

@@ -447,6 +447,7 @@ def seed_demo_data(db: Session) -> dict[str, int]:
             **inc_def,
             geom=make_point_geom(inc_def["latitude"], inc_def["longitude"], postgres),
             is_demo=True,
+            original_source="synthetic_demo_seed",
         )
         db.add(inc)
         inserted["incidents"] += 1
@@ -560,6 +561,7 @@ def seed_demo_data(db: Session) -> dict[str, int]:
             **s_def,
             geom=make_point_geom(s_def["latitude"], s_def["longitude"], postgres),
             is_demo=True,
+            original_source="synthetic_demo_seed",
         )
         db.add(s)
         inserted["sightings"] += 1

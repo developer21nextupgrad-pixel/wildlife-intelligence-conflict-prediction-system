@@ -36,6 +36,16 @@ export interface Incident {
   assignedOfficer?: string;
   actionTaken?: string;
   isDemo?: boolean;
+  verificationStatus?: VerificationStatus;
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
+  rejectionReason?: string | null;
+  originalSource?: string;
+  importBatchId?: string | null;
+  submittedAt?: string | null;
+  submittedBy?: string | null;
+  gpsValid?: boolean;
+  validationIssues?: string[] | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -61,6 +71,17 @@ export interface AnimalSighting {
   verifiedByForestGuard: boolean;
   photoUrl?: string;
   isDemo?: boolean;
+  verificationStatus?: VerificationStatus;
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
+  rejectionReason?: string | null;
+  originalSource?: string;
+  observationSource?: string;
+  importBatchId?: string | null;
+  submittedAt?: string | null;
+  submittedBy?: string | null;
+  gpsValid?: boolean;
+  validationIssues?: string[] | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1457,6 +1478,7 @@ export interface ConflictForecast {
   };
   riskZones: PredictedConflictRiskZone[];
   overlays: ForecastOverlayPoint[];
+  dataReadiness?: ForecastDataReadinessInfo | null;
 }
 
 export interface PredictedRiskZoneDetail {
@@ -1534,5 +1556,234 @@ export interface PatrolRecommendationActionResult {
   patrolTableModified: boolean;
   incidentTableModified: boolean;
 }
+
+// =============================================================================
+// Phase 4: Data Readiness, Bulk Ingestion & Verification Workflow
+// =============================================================================
+
+export type VerificationStatus = 'PENDING' | 'VERIFIED' | 'REJECTED';
+
+export type ReadinessStatus =
+  | 'INSUFFICIENT DATA'
+  | 'DATA COLLECTION IN PROGRESS'
+  | 'DATA VALIDATION REQUIRED'
+  | 'READY FOR ANALYSIS';
+
+export type ImportDatasetType = 'incidents' | 'sightings';
+export type ImportFileFormat = 'csv' | 'xlsx' | 'manual_bulk';
+export type ImportBatchStatus = 'preview' | 'committed' | 'rolled_back' | 'failed';
+export type ImportRowStatus =
+  | 'valid'
+  | 'warning'
+  | 'invalid'
+  | 'duplicate'
+  | 'imported'
+  | 'rolled_back';
+
+export type ForecastDataMode = 'production' | 'demo';
+
+export interface DataQualityFactor {
+  key: string;
+  label: string;
+  score: number;
+  weight: number;
+  weightedPoints: number;
+  detail: string;
+}
+
+export interface ReadinessRequirementCheck {
+  key: string;
+  label: string;
+  met: boolean;
+  currentValue: string;
+  requiredValue: string;
+  explanation: string;
+}
+
+export interface DataSourceCoverageItem {
+  sourceName: string;
+  recordType: 'incidents' | 'sightings';
+  totalRecords: number;
+  verifiedRecords: number;
+  pendingRecords: number;
+  rejectedRecords: number;
+  latestTimestamp?: string | null;
+}
+
+export interface SyntheticIsolationSummary {
+  demoIncidentsCount: number;
+  demoSightingsCount: number;
+  demoAlertsCount: number;
+  demoMixedInProduction: boolean;
+  isolationPolicy: string;
+}
+
+export interface DataReadinessSummary {
+  readinessStatus: ReadinessStatus;
+  isReadyForProductionAnalysis: boolean;
+  statusExplanation: string;
+  blockingReasons: string[];
+  dataQualityScore: number;
+  dataQualityMethodology: string;
+  qualityFactors: DataQualityFactor[];
+  requirements: ReadinessRequirementCheck[];
+  totalIncidents: number;
+  verifiedIncidents: number;
+  pendingIncidents: number;
+  rejectedIncidents: number;
+  totalSightings: number;
+  verifiedSightings: number;
+  pendingSightings: number;
+  rejectedSightings: number;
+  validGpsObservations: number;
+  invalidGpsObservations: number;
+  gpsAnomalyFlaggedCount: number;
+  divisionsCovered: string[];
+  speciesCovered: string[];
+  sourceCoverage: DataSourceCoverageItem[];
+  latestDataUpdate?: string | null;
+  evaluatedAt: string;
+  syntheticIsolation: SyntheticIsolationSummary;
+}
+
+export interface ForecastDataReadinessInfo {
+  dataMode: ForecastDataMode;
+  isSyntheticDemo: boolean;
+  readinessStatus: ReadinessStatus;
+  isReadyForProductionAnalysis: boolean;
+  dataQualityScore: number;
+  verifiedIncidentsCount: number;
+  verifiedSightingsCount: number;
+  pendingUnverifiedCount: number;
+  demoRecordsExcludedCount: number;
+  highCriticalAlertsSuppressed: boolean;
+  warningBanner?: string | null;
+  blockingReasons: string[];
+}
+
+export interface ImportRowPreview {
+  id: string;
+  rowNumber: number;
+  rowStatus: ImportRowStatus;
+  gpsValid: boolean;
+  gpsFlags: string[];
+  errors: string[];
+  warnings: string[];
+  rawPayload: Record<string, unknown>;
+  normalizedPayload?: Record<string, unknown> | null;
+  duplicateOfRecordId?: string | null;
+  createdRecordId?: string | null;
+}
+
+export interface ImportBatchSummary {
+  id: string;
+  batchCode: string;
+  datasetType: ImportDatasetType;
+  originalSource: string;
+  originalFilename: string;
+  fileFormat: ImportFileFormat;
+  fileSizeBytes: number;
+  fileSha256: string;
+  status: ImportBatchStatus;
+  totalRows: number;
+  validRows: number;
+  warningRows: number;
+  invalidRows: number;
+  duplicateRows: number;
+  importedRows: number;
+  invalidGpsRows: number;
+  validationSummary: Record<string, unknown>;
+  submittedBy: string;
+  committedAt?: string | null;
+  committedBy?: string | null;
+  rolledBackAt?: string | null;
+  rolledBackBy?: string | null;
+  rollbackReason?: string | null;
+  notes?: string | null;
+  isDemo: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ImportPreviewResult {
+  batch: ImportBatchSummary;
+  duplicateBatchDetected: boolean;
+  duplicateBatchCode?: string | null;
+  canCommit: boolean;
+  commitNotice: string;
+  rows: ImportRowPreview[];
+  rowsTruncated: boolean;
+}
+
+export interface ImportCommitResult {
+  batch: ImportBatchSummary;
+  importedCount: number;
+  skippedInvalidCount: number;
+  skippedDuplicateCount: number;
+  verificationStatusAssigned: 'PENDING';
+  createdRecordIds: string[];
+  message: string;
+}
+
+export interface ImportRollbackResult {
+  batch: ImportBatchSummary;
+  removedPendingCount: number;
+  retainedVerifiedCount: number;
+  message: string;
+}
+
+export interface VerificationQueueItem {
+  recordType: 'incident' | 'sighting';
+  recordId: string;
+  recordCode: string;
+  species: string;
+  eventTimestamp: string;
+  locationLabel: string;
+  district: string;
+  forestRange: string;
+  latitude: number;
+  longitude: number;
+  gpsValid: boolean;
+  verificationStatus: VerificationStatus;
+  originalSource: string;
+  importBatchId?: string | null;
+  submittedBy?: string | null;
+  submittedAt?: string | null;
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
+  rejectionReason?: string | null;
+  validationIssues: string[];
+  rawRecord?: Record<string, unknown> | null;
+  summaryText: string;
+  isDemo: boolean;
+}
+
+export interface VerificationDecisionResult {
+  recordType: 'incident' | 'sighting';
+  recordId: string;
+  recordCode: string;
+  previousStatus: VerificationStatus;
+  newStatus: VerificationStatus;
+  verifiedBy: string;
+  verifiedAt: string;
+  rejectionReason?: string | null;
+  auditLogId: string;
+}
+
+export interface VerificationAuditLogItem {
+  id: string;
+  recordType: string;
+  recordId: string;
+  recordCode?: string | null;
+  action: string;
+  previousStatus?: string | null;
+  newStatus?: string | null;
+  actorName: string;
+  actorRole?: string | null;
+  reason?: string | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
 
 

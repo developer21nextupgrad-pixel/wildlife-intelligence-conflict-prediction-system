@@ -480,6 +480,16 @@ def dispatch_alert_notifications(
 ) -> dict[str, Any]:
     """Dispatch notifications safely to authorized recipients with per-(alert, recipient, channel) dedup."""
     cfg = settings or get_settings()
+    if getattr(alert, "is_demo", False):
+        return {
+            "alert_id": alert.id,
+            "dispatched_count": 0,
+            "skipped_duplicates_count": 0,
+            "failed_count": 0,
+            "unconfigured_count": 0,
+            "deliveries": [],
+            "channel_status": get_notification_channel_status(cfg),
+        }
     unique_channels: list[str] = []
     for ch in channels:
         norm = ch.strip().lower()
@@ -768,11 +778,13 @@ def generate_risk_alerts_from_forecast(
     division: str | None = None,
     species: str | None = None,
     min_severity: str = "High",
+    data_mode: str = "production",
     notify_channels: list[str] | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Generate operational alerts for eligible High and Critical risk zones from Conflict Prediction.
 
+    - Strictly refuses to generate operational alerts or send notifications in synthetic demo mode.
     - Handles unavailable/empty prediction data safely without fabricating alerts.
     - Deduplicates active (non-Resolved, non-Dismissed) alerts per underlying risk event.
     - Never represents predicted conflict risk as a confirmed wildlife attack.
@@ -784,6 +796,26 @@ def generate_risk_alerts_from_forecast(
             detail="horizon_hours must be one of 24, 48, or 72.",
         )
 
+    normalized_mode = "demo" if str(data_mode or "").strip().lower() == "demo" else "production"
+    if normalized_mode == "demo":
+        return {
+            "horizon_hours": horizon_hours,
+            "prediction_timestamp": datetime.now(timezone.utc),
+            "scoring_version": None,
+            "evaluated_zones_count": 0,
+            "eligible_zones_count": 0,
+            "generated_count": 0,
+            "skipped_duplicates_count": 0,
+            "prediction_available": True,
+            "advisory_notice": ADVISORY_NOTICE,
+            "status_message": (
+                "SYNTHETIC / DEMO MODE BLOCKED: Operational wildlife alerts and notifications "
+                "cannot be generated from synthetic demonstration data."
+            ),
+            "generated_alerts": [],
+            "skipped_zone_refs": [],
+        }
+
     min_rank = SEVERITY_RANK.get(min_severity, 3)
 
     try:
@@ -793,6 +825,7 @@ def generate_risk_alerts_from_forecast(
             division=division,
             species=species,
             include_overlays=False,
+            data_mode="production",
         )
     except Exception as exc:
         logger.exception("Conflict forecast unavailable during alert generation: %s", exc)
@@ -828,6 +861,27 @@ def generate_risk_alerts_from_forecast(
             "prediction_available": True,
             "advisory_notice": ADVISORY_NOTICE,
             "status_message": reason,
+            "generated_alerts": [],
+            "skipped_zone_refs": [],
+        }
+
+    readiness_info = forecast.get("data_readiness") or {}
+    if readiness_info.get("high_critical_alerts_suppressed") or readiness_info.get("is_synthetic_demo"):
+        suppression_msg = (
+            readiness_info.get("warning_message")
+            or "Production data readiness requirements are not yet satisfied; High/Critical risk alerts are suppressed."
+        )
+        return {
+            "horizon_hours": horizon_hours,
+            "prediction_timestamp": prediction_ts,
+            "scoring_version": scoring_version,
+            "evaluated_zones_count": len(zones),
+            "eligible_zones_count": 0,
+            "generated_count": 0,
+            "skipped_duplicates_count": 0,
+            "prediction_available": True,
+            "advisory_notice": ADVISORY_NOTICE,
+            "status_message": suppression_msg,
             "generated_alerts": [],
             "skipped_zone_refs": [],
         }

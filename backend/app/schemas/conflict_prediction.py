@@ -209,6 +209,21 @@ class ConflictForecastSummary(BaseModel):
     deduplicated_signals_count: int = 0
 
 
+class ForecastDataReadinessInfo(BaseModel):
+    data_mode: Literal["production", "demo"] = "production"
+    readiness_status: str = "INSUFFICIENT DATA"
+    is_production_ready: bool = False
+    is_synthetic_demo: bool = False
+    data_quality_score: float = 0.0
+    verified_incidents_used: int = 0
+    verified_sightings_used: int = 0
+    excluded_unverified_count: int = 0
+    excluded_synthetic_count: int = 0
+    warning_message: str | None = None
+    blocking_reasons: list[str] = Field(default_factory=list)
+    high_critical_alerts_suppressed: bool = False
+
+
 class ConflictForecastResponse(BaseModel):
     horizon_hours: Literal[24, 48, 72]
     prediction_timestamp: datetime
@@ -220,6 +235,7 @@ class ConflictForecastResponse(BaseModel):
     weather_note: str
     data_freshness: datetime | None = None
     empty_state_reason: str | None = None
+    data_readiness: ForecastDataReadinessInfo | None = None
     summary: ConflictForecastSummary
     risk_zones: list[PredictedRiskZoneResponse] = Field(default_factory=list)
     overlays: list[ForecastOverlayPoint] = Field(default_factory=list)

@@ -42,10 +42,16 @@ def query_incidents_within_radius(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     limit: int = 200,
+    data_mode: str = "production",
 ) -> list[tuple[Incident, float]]:
-    """Returns `(Incident, distance_km)` within `radius_km` using PostGIS ST_DWithin on PostgreSQL."""
+    """Returns `(Incident, distance_km)` within `radius_km` using PostGIS ST_DWithin on PostgreSQL.
+
+    In default `production` mode, strictly isolates verified non-demo incidents with valid GPS.
+    """
     if not is_valid_coordinate(latitude, longitude):
         return []
+
+    is_demo_mode = str(data_mode or "").strip().lower() == "demo"
 
     if is_postgres_backend(db):
         target_geog = cast(
@@ -57,6 +63,14 @@ def query_incidents_within_radius(
             select(Incident, dist_m)
             .where(func.ST_DWithin(inc_geog, target_geog, float(radius_km) * 1000.0))
         )
+        if is_demo_mode:
+            stmt = stmt.where(Incident.is_demo.is_(True))
+        else:
+            stmt = stmt.where(
+                Incident.is_demo.is_(False),
+                Incident.verification_status == "VERIFIED",
+                Incident.gps_valid.is_(True),
+            )
         if species and species != "All":
             stmt = stmt.where(Incident.species.ilike(f"%{species.strip()}%"))
         if date_from is not None:
@@ -68,6 +82,14 @@ def query_incidents_within_radius(
         return [(inc, round(float(d or 0.0) / 1000.0, 3)) for inc, d in rows]
 
     stmt = select(Incident)
+    if is_demo_mode:
+        stmt = stmt.where(Incident.is_demo.is_(True))
+    else:
+        stmt = stmt.where(
+            Incident.is_demo.is_(False),
+            Incident.verification_status == "VERIFIED",
+            Incident.gps_valid.is_(True),
+        )
     if species and species != "All":
         stmt = stmt.where(Incident.species.ilike(f"%{species.strip()}%"))
     if date_from is not None:
@@ -96,10 +118,16 @@ def query_sightings_within_radius(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     limit: int = 200,
+    data_mode: str = "production",
 ) -> list[tuple[Sighting, float]]:
-    """Returns `(Sighting, distance_km)` within `radius_km` using PostGIS ST_DWithin on PostgreSQL."""
+    """Returns `(Sighting, distance_km)` within `radius_km` using PostGIS ST_DWithin on PostgreSQL.
+
+    In default `production` mode, strictly isolates verified non-demo sightings with valid GPS.
+    """
     if not is_valid_coordinate(latitude, longitude):
         return []
+
+    is_demo_mode = str(data_mode or "").strip().lower() == "demo"
 
     if is_postgres_backend(db):
         target_geog = cast(
@@ -111,6 +139,14 @@ def query_sightings_within_radius(
             select(Sighting, dist_m)
             .where(func.ST_DWithin(s_geog, target_geog, float(radius_km) * 1000.0))
         )
+        if is_demo_mode:
+            stmt = stmt.where(Sighting.is_demo.is_(True))
+        else:
+            stmt = stmt.where(
+                Sighting.is_demo.is_(False),
+                Sighting.verification_status == "VERIFIED",
+                Sighting.gps_valid.is_(True),
+            )
         if species and species != "All":
             stmt = stmt.where(Sighting.species.ilike(f"%{species.strip()}%"))
         if date_from is not None:
@@ -122,6 +158,14 @@ def query_sightings_within_radius(
         return [(s, round(float(d or 0.0) / 1000.0, 3)) for s, d in rows]
 
     stmt = select(Sighting)
+    if is_demo_mode:
+        stmt = stmt.where(Sighting.is_demo.is_(True))
+    else:
+        stmt = stmt.where(
+            Sighting.is_demo.is_(False),
+            Sighting.verification_status == "VERIFIED",
+            Sighting.gps_valid.is_(True),
+        )
     if species and species != "All":
         stmt = stmt.where(Sighting.species.ilike(f"%{species.strip()}%"))
     if date_from is not None:

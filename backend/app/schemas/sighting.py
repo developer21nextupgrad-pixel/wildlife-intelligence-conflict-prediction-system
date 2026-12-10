@@ -32,6 +32,8 @@ class SightingCreate(BaseModel):
     observer_role: NonEmptyStr = Field(..., max_length=120)
     verified_by_forest_guard: bool = False
     photo_url: str | None = Field(default=None, max_length=512)
+    original_source: str | None = Field(default=None, max_length=200)
+    observation_source: str | None = Field(default=None, max_length=80)
 
 
 class SightingUpdate(BaseModel):
@@ -81,5 +83,16 @@ class SightingResponse(BaseModel):
     camera_id: UUID | None = None
     village_id: UUID | None = None
     is_demo: bool
+    verification_status: str = "PENDING"
+    verified_by: str | None = None
+    verified_at: datetime | None = None
+    rejection_reason: str | None = None
+    original_source: str = "manual_entry"
+    observation_source: str = "field_patrol"
+    import_batch_id: UUID | None = None
+    submitted_at: datetime | None = None
+    submitted_by: str | None = None
+    gps_valid: bool = True
+    validation_issues_json: list[str] | None = None
     created_at: datetime
     updated_at: datetime

@@ -182,6 +182,7 @@ class AlertGenerateRequest(BaseModel):
     division: str | None = Field(default=None, max_length=120)
     species: str | None = Field(default=None, max_length=64)
     min_severity: Literal["High", "Critical"] = "High"
+    data_mode: Literal["production", "demo"] = "production"
     notify_channels: list[NotificationChannelLiteral] = Field(
         default_factory=lambda: ["in_app"]
     )

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -6,10 +6,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, is_postgres_backend
-from app.core.security import require_roles
+from app.core.security import AuthenticatedPrincipal, require_roles
 from app.models import Incident
 from app.schemas.common import PaginatedResponse
 from app.schemas.incident import IncidentCreate, IncidentResponse, IncidentUpdate
+from app.services.data_readiness_service import compute_record_fingerprint, validate_gps_coordinates
 from app.services.filters import apply_date_window, apply_division_filter, paginate_select
 from app.services.spatial import make_point_geom, resolve_village_id
 
@@ -34,6 +35,7 @@ def list_incidents(
     date_to: datetime | None = Query(default=None),
     date_range: str | None = Query(default=None),
     is_demo: bool | None = Query(default=None),
+    verification_status: str | None = Query(default=None),
     search: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[IncidentResponse]:
@@ -53,6 +55,8 @@ def list_incidents(
         stmt = stmt.where(Incident.severity == severity)
     if is_demo is not None:
         stmt = stmt.where(Incident.is_demo == is_demo)
+    if verification_status and verification_status != "All":
+        stmt = stmt.where(Incident.verification_status == verification_status.strip().upper())
     if search and search.strip():
         q = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -97,10 +101,11 @@ def get_incident(incident_id: uuid.UUID, db: Session = Depends(get_db)) -> Incid
     "",
     response_model=IncidentResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_roles("operator"))],
 )
 def create_incident(
-    payload: IncidentCreate, db: Session = Depends(get_db)
+    payload: IncidentCreate,
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
 ) -> IncidentResponse:
     village_id = resolve_village_id(db, payload.village_id, payload.village)
 
@@ -108,6 +113,18 @@ def create_incident(
         payload.incident_code.strip()
         if payload.incident_code and payload.incident_code.strip()
         else f"WICPS-2026-{uuid.uuid4().hex[:6].upper()}"
+    )
+    _lat, _lng, gps_valid, _errs, gps_warns, gps_flags = validate_gps_coordinates(
+        payload.latitude, payload.longitude
+    )
+    now_utc = datetime.now(timezone.utc)
+    fingerprint = compute_record_fingerprint(
+        dataset_type="incidents",
+        species=payload.species,
+        event_time=payload.date_time,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        location_key=payload.village,
     )
 
     record = Incident(
@@ -135,6 +152,15 @@ def create_incident(
         assigned_officer=payload.assigned_officer,
         action_taken=payload.action_taken,
         is_demo=False,
+        verification_status="PENDING",
+        original_source=(payload.original_source or "manual_entry").strip()[:200],
+        submitted_at=now_utc,
+        submitted_by=principal.audit_label[:160],
+        submitted_by_user_id=principal.user_id,
+        gps_valid=gps_valid,
+        validation_issues_json=(gps_warns + gps_flags) or None,
+        raw_record_json=payload.model_dump(mode="json"),
+        content_fingerprint=fingerprint,
     )
     db.add(record)
     db.commit()
@@ -155,8 +181,20 @@ def update_incident(
     record = db.get(Incident, incident_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    if record.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Synthetic/demo incident records are isolated and cannot be modified via operational updates.",
+        )
 
     updates = payload.model_dump(exclude_unset=True)
+    # Prevent bypassing the reviewer-only verification gate via operational status field
+    if updates.get("status") == "Verified" and record.verification_status != "VERIFIED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Records must be verified through the authorized Data Verification Queue (/api/v1/data-readiness/verification/incident/{id}).",
+        )
+
     for field, value in updates.items():
         setattr(record, field, value)
 
@@ -169,8 +207,23 @@ def update_incident(
         record.village_id = resolve_village_id(db, None, record.village)
 
     if "latitude" in updates or "longitude" in updates:
+        gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
+            record.latitude, record.longitude
+        )
+        record.gps_valid = gps_valid
+        record.validation_issues_json = (gps_errs + gps_warns + gps_flags) or None
         record.geom = make_point_geom(
             record.latitude, record.longitude, is_postgres_backend(db)
+        )
+
+    if any(k in updates for k in ("species", "date_time", "latitude", "longitude", "village")):
+        record.content_fingerprint = compute_record_fingerprint(
+            dataset_type="incidents",
+            species=record.species,
+            timestamp=record.date_time,
+            latitude=record.latitude,
+            longitude=record.longitude,
+            location_name=record.village,
         )
 
     db.commit()

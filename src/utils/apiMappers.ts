@@ -75,6 +75,16 @@ export interface ApiIncidentDto {
   assigned_officer?: string | null;
   action_taken?: string | null;
   is_demo: boolean;
+  verification_status?: 'PENDING' | 'VERIFIED' | 'REJECTED';
+  verified_by?: string | null;
+  verified_at?: string | null;
+  rejection_reason?: string | null;
+  original_source?: string;
+  import_batch_id?: string | null;
+  submitted_at?: string | null;
+  submitted_by?: string | null;
+  gps_valid?: boolean;
+  validation_issues_json?: string[] | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -100,6 +110,17 @@ export interface ApiSightingDto {
   verified_by_forest_guard: boolean;
   photo_url?: string | null;
   is_demo: boolean;
+  verification_status?: 'PENDING' | 'VERIFIED' | 'REJECTED';
+  verified_by?: string | null;
+  verified_at?: string | null;
+  rejection_reason?: string | null;
+  original_source?: string;
+  observation_source?: string;
+  import_batch_id?: string | null;
+  submitted_at?: string | null;
+  submitted_by?: string | null;
+  gps_valid?: boolean;
+  validation_issues_json?: string[] | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -374,6 +395,16 @@ export function mapIncidentFromApi(dto: ApiIncidentDto): Incident {
     assignedOfficer: dto.assigned_officer ?? undefined,
     actionTaken: dto.action_taken ?? undefined,
     isDemo: dto.is_demo,
+    verificationStatus: dto.verification_status,
+    verifiedBy: dto.verified_by ?? null,
+    verifiedAt: dto.verified_at ?? null,
+    rejectionReason: dto.rejection_reason ?? null,
+    originalSource: dto.original_source,
+    importBatchId: dto.import_batch_id ?? null,
+    submittedAt: dto.submitted_at ?? null,
+    submittedBy: dto.submitted_by ?? null,
+    gpsValid: dto.gps_valid,
+    validationIssues: dto.validation_issues_json ?? null,
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };
@@ -475,6 +506,17 @@ export function mapSightingFromApi(dto: ApiSightingDto): AnimalSighting {
     verifiedByForestGuard: dto.verified_by_forest_guard,
     photoUrl: dto.photo_url ?? undefined,
     isDemo: dto.is_demo,
+    verificationStatus: dto.verification_status,
+    verifiedBy: dto.verified_by ?? null,
+    verifiedAt: dto.verified_at ?? null,
+    rejectionReason: dto.rejection_reason ?? null,
+    originalSource: dto.original_source,
+    observationSource: dto.observation_source,
+    importBatchId: dto.import_batch_id ?? null,
+    submittedAt: dto.submitted_at ?? null,
+    submittedBy: dto.submitted_by ?? null,
+    gpsValid: dto.gps_valid,
+    validationIssues: dto.validation_issues_json ?? null,
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import { createDataReadinessPreviewRouter } from './serverDataReadiness';
+import { validateGpsCoordinates } from './src/utils/dataReadinessHelpers';
 
 dotenv.config();
 
@@ -129,6 +131,18 @@ interface IncidentRecord {
   assigned_officer: string | null;
   action_taken: string | null;
   is_demo: boolean;
+  verification_status?: string;
+  verified_by?: string | null;
+  verified_at?: string | null;
+  rejection_reason?: string | null;
+  original_source?: string;
+  import_batch_id?: string | null;
+  submitted_at?: string | null;
+  submitted_by?: string | null;
+  gps_valid?: boolean;
+  validation_issues_json?: string[] | null;
+  raw_record_json?: Record<string, unknown> | null;
+  content_fingerprint?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -154,6 +168,19 @@ interface SightingRecord {
   verified_by_forest_guard: boolean;
   photo_url: string | null;
   is_demo: boolean;
+  verification_status?: string;
+  verified_by?: string | null;
+  verified_at?: string | null;
+  rejection_reason?: string | null;
+  original_source?: string;
+  observation_source?: string;
+  import_batch_id?: string | null;
+  submitted_at?: string | null;
+  submitted_by?: string | null;
+  gps_valid?: boolean;
+  validation_issues_json?: string[] | null;
+  raw_record_json?: Record<string, unknown> | null;
+  content_fingerprint?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1387,23 +1414,22 @@ function forwardToFastApiSidecar(req: Request, res: Response) {
 // Mounted BEFORE express.json() so multipart/form-data (images/video) and raw payloads stream untouched.
 app.use(
   [
-    `${API_PREFIX}/auth`,
     `${API_PREFIX}/assistant`,
     `${API_PREFIX}/cameras`,
     `${API_PREFIX}/cctv`,
     `${API_PREFIX}/ingest`,
     `${API_PREFIX}/detections`,
     `${API_PREFIX}/animal-intelligence`,
-    `${API_PREFIX}/conflict-prediction`,
     `${API_PREFIX}/iot`,
   ],
   (req: Request, res: Response) => forwardToFastApiSidecar(req, res)
 );
 
 // When FastAPI sidecar is running locally (or FASTAPI_SIDECAR_URL is configured), also route core
-// geospatial/operational REST endpoints to FastAPI so Sightings, Alerts, Villages, and Incidents share the exact same DB.
+// geospatial/operational REST endpoints to FastAPI so Auth, Sightings, Alerts, Villages, Data Readiness, and Incidents share the exact same DB.
 app.use(
   [
+    `${API_PREFIX}/auth`,
     `${API_PREFIX}/incidents`,
     `${API_PREFIX}/sightings`,
     `${API_PREFIX}/alerts`,
@@ -1411,6 +1437,8 @@ app.use(
     `${API_PREFIX}/villages`,
     `${API_PREFIX}/gis`,
     `${API_PREFIX}/health`,
+    `${API_PREFIX}/conflict-prediction`,
+    `${API_PREFIX}/data-readiness`,
   ],
   (req: Request, res: Response, next) => {
     if (fastApiProcess !== null || HAS_EXTERNAL_FASTAPI_SIDECAR) {
@@ -1423,6 +1451,99 @@ app.use(
 app.use(express.json({ limit: '2mb' }));
 
 const api = express.Router();
+const dataReadinessPreview = createDataReadinessPreviewRouter(store);
+api.use(dataReadinessPreview.router);
+
+// Local non-production preview-only auth fallback when Python FastAPI sidecar is not running
+const previewAuthSessions = new Map<
+  string,
+  {
+    id: string;
+    subject: string;
+    email: string;
+    display_name: string;
+    role: 'admin' | 'reviewer' | 'operator';
+    roles: string[];
+    effective_roles: string[];
+    auth_method: string;
+  }
+>();
+
+function readPreviewBearer(req: Request): string {
+  const authHeader = req.header('authorization') || '';
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return '';
+  return authHeader.slice(7).trim();
+}
+
+api.get('/auth/status', (req: Request, res: Response) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ detail: 'FastAPI authentication service unavailable.' });
+  }
+  const token = readPreviewBearer(req);
+  const user = token ? previewAuthSessions.get(token) || null : null;
+  return res.json({
+    authenticated: Boolean(user),
+    user,
+    auth_enabled: true,
+    password_login_enabled: true,
+    oidc_enabled: false,
+    oidc_issuer: null,
+    needs_initial_setup: false,
+  });
+});
+
+api.post('/auth/login', (req: Request, res: Response) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ detail: 'FastAPI authentication service unavailable.' });
+  }
+  const body = (req.body || {}) as { identifier?: string; email?: string; password?: string };
+  const identifier = String(body.identifier || body.email || '').trim();
+  const password = String(body.password || '');
+  if (!identifier || password.length < 6) {
+    return res.status(401).json({ detail: 'Enter valid preview credentials (password >= 6 chars).' });
+  }
+  const lower = identifier.toLowerCase();
+  const role: 'admin' | 'reviewer' | 'operator' = lower.includes('operator')
+    ? 'operator'
+    : lower.includes('reviewer')
+      ? 'reviewer'
+      : 'admin';
+  const effectiveRoles =
+    role === 'admin'
+      ? ['admin', 'reviewer', 'operator']
+      : role === 'reviewer'
+        ? ['reviewer', 'operator']
+        : ['operator'];
+  const token = `preview_${crypto.randomBytes(24).toString('hex')}`;
+  const user = {
+    id: crypto.randomUUID(),
+    subject: lower,
+    email: lower.includes('@') ? lower : `${lower}@upforest.preview.local`,
+    display_name:
+      role === 'admin'
+        ? 'DFO Division Admin (Preview)'
+        : role === 'reviewer'
+          ? 'RFO Data Reviewer (Preview)'
+          : 'Field Beat Operator (Preview)',
+    role,
+    roles: [role],
+    effective_roles: effectiveRoles,
+    auth_method: 'local_preview_sandbox',
+  };
+  previewAuthSessions.set(token, user);
+  return res.json({
+    access_token: token,
+    token_type: 'bearer',
+    expires_in_seconds: 28800,
+    user,
+  });
+});
+
+api.post('/auth/logout', (req: Request, res: Response) => {
+  const token = readPreviewBearer(req);
+  if (token) previewAuthSessions.delete(token);
+  return res.json({ ok: true });
+});
 
 // Health endpoints
 api.get('/health', (_req: Request, res: Response) => {
@@ -1651,6 +1772,19 @@ api.post('/incidents', (req: Request, res: Response) => {
     action_taken:
       typeof body.action_taken === 'string' && body.action_taken.trim() ? body.action_taken.trim() : null,
     is_demo: false,
+    verification_status: 'PENDING',
+    verified_by: null,
+    verified_at: null,
+    rejection_reason: null,
+    original_source:
+      typeof body.original_source === 'string' && body.original_source.trim()
+        ? body.original_source.trim()
+        : 'manual_entry',
+    import_batch_id: null,
+    submitted_at: now,
+    submitted_by: String(body.reported_by).trim(),
+    gps_valid: validateGpsCoordinates(coords.lat, coords.lng).gpsValid,
+    validation_issues_json: validateGpsCoordinates(coords.lat, coords.lng).warnings,
     created_at: now,
     updated_at: now,
   };
@@ -1909,9 +2043,26 @@ api.post('/sightings', (req: Request, res: Response) => {
     observation_details: String(body.observation_details).trim(),
     observer_name: String(body.observer_name).trim(),
     observer_role: String(body.observer_role).trim(),
-    verified_by_forest_guard: Boolean(body.verified_by_forest_guard),
+    verified_by_forest_guard: false,
     photo_url: body.photo_url || null,
     is_demo: false,
+    verification_status: 'PENDING',
+    verified_by: null,
+    verified_at: null,
+    rejection_reason: null,
+    original_source:
+      typeof body.original_source === 'string' && body.original_source.trim()
+        ? body.original_source.trim()
+        : 'manual_entry',
+    observation_source:
+      typeof body.observation_source === 'string' && body.observation_source.trim()
+        ? body.observation_source.trim()
+        : 'field_patrol',
+    import_batch_id: null,
+    submitted_at: now,
+    submitted_by: String(body.observer_name).trim(),
+    gps_valid: validateGpsCoordinates(coords.lat, coords.lng).gpsValid,
+    validation_issues_json: validateGpsCoordinates(coords.lat, coords.lng).warnings,
     created_at: now,
     updated_at: now,
   };
@@ -2277,6 +2428,23 @@ api.post('/alerts/generate-from-prediction', (req: Request, res: Response) => {
   const minSev = body.min_severity === 'Critical' ? 'Critical' : 'High';
   const divisionFilter = typeof body.division === 'string' ? body.division : undefined;
   const now = new Date().toISOString();
+  const readiness = dataReadinessPreview.computeReadinessSummary();
+  if (!readiness.is_ready_for_production_analysis) {
+    return res.json({
+      horizon_hours: horizon,
+      prediction_timestamp: now,
+      scoring_version: 'wicps-heuristic-v1.0',
+      evaluated_zones_count: 0,
+      eligible_zones_count: 0,
+      generated_count: 0,
+      skipped_duplicates_count: 0,
+      prediction_available: false,
+      advisory_notice: PREVIEW_ADVISORY_NOTICE,
+      status_message: `High/Critical risk alert generation is suppressed because production Data Readiness is '${readiness.readiness_status}' (${readiness.verified_incidents} verified incidents, ${readiness.verified_sightings} verified sightings). Synthetic demo records are strictly isolated and never trigger operational alerts.`,
+      generated_alerts: [],
+      skipped_zone_refs: [],
+    });
+  }
   const zones = store.riskZones.filter((rz) =>
     matchesDivision(divisionFilter, [rz.district, rz.forest_range, rz.name])
   );

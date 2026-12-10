@@ -60,6 +60,20 @@ import {
   PatrolRecommendationsPage,
   PredictedConflictRiskZone,
   PredictedRiskZoneDetail,
+  DataReadinessSummary,
+  ForecastDataMode,
+  ForecastDataReadinessInfo,
+  ImportBatchSummary,
+  ImportCommitResult,
+  ImportDatasetType,
+  ImportPreviewResult,
+  ImportRollbackResult,
+  ImportRowPreview,
+  ReadinessStatus,
+  VerificationAuditLogItem,
+  VerificationDecisionResult,
+  VerificationQueueItem,
+  VerificationStatus,
 } from '../types';
 import {
   ApiVideoDetectionEventDto,
@@ -2854,9 +2868,11 @@ export const apiBridge = {
     dateFrom?: string;
     dateTo?: string;
     includeOverlays?: boolean;
+    dataMode?: ForecastDataMode;
   } = {}): Promise<ConflictForecast> {
     const qs = new URLSearchParams();
     qs.set('horizon_hours', String(params.horizonHours ?? 24));
+    qs.set('data_mode', params.dataMode ?? 'production');
     if (params.division && params.division !== 'All' && params.division !== 'All Divisions') {
       qs.set('division', params.division);
     }
@@ -2920,6 +2936,34 @@ export const apiBridge = {
       { method: 'GET' }
     );
     const summary = dto.summary || {};
+    const dr = dto.data_readiness;
+    const dataReadiness: ForecastDataReadinessInfo | null = dr
+      ? {
+          dataMode: dr.data_mode === 'demo' ? 'demo' : 'production',
+          isSyntheticDemo: Boolean(dr.is_synthetic_demo),
+          readinessStatus: (dr.readiness_status || 'INSUFFICIENT DATA') as ReadinessStatus,
+          isReadyForProductionAnalysis: Boolean(
+            dr.is_production_ready ?? dr.is_ready_for_production_analysis
+          ),
+          dataQualityScore: Number(dr.data_quality_score ?? 0),
+          verifiedIncidentsCount: Number(
+            dr.verified_incidents_used ?? dr.verified_incidents_count ?? 0
+          ),
+          verifiedSightingsCount: Number(
+            dr.verified_sightings_used ?? dr.verified_sightings_count ?? 0
+          ),
+          pendingUnverifiedCount: Number(
+            dr.excluded_unverified_count ?? dr.pending_unverified_count ?? 0
+          ),
+          demoRecordsExcludedCount: Number(
+            dr.excluded_synthetic_count ?? dr.demo_records_excluded_count ?? 0
+          ),
+          highCriticalAlertsSuppressed: Boolean(dr.high_critical_alerts_suppressed ?? true),
+          warningBanner: dr.warning_message ?? dr.warning_banner ?? null,
+          blockingReasons: Array.isArray(dr.blocking_reasons) ? dr.blocking_reasons : [],
+        }
+      : null;
+
     return {
       horizonHours: Number(dto.horizon_hours || 24) as ForecastHorizonHours,
       predictionTimestamp: String(dto.prediction_timestamp),
@@ -2956,6 +3000,7 @@ export const apiBridge = {
             locationName: o.location_name ?? null,
           }))
         : [],
+      dataReadiness,
     };
   },
 
@@ -3050,11 +3095,13 @@ export const apiBridge = {
     division?: string;
     species?: string;
     status?: string;
+    dataMode?: ForecastDataMode;
     page?: number;
     pageSize?: number;
   } = {}): Promise<PatrolRecommendationsPage> {
     const qs = new URLSearchParams();
     qs.set('horizon_hours', String(params.horizonHours ?? 24));
+    qs.set('data_mode', params.dataMode ?? 'production');
     if (params.division && params.division !== 'All' && params.division !== 'All Divisions') {
       qs.set('division', params.division);
     }
@@ -3173,6 +3220,461 @@ export const apiBridge = {
       actedAt: String(dto.acted_at),
       patrolTableModified: Boolean(dto.patrol_table_modified ?? false),
       incidentTableModified: Boolean(dto.incident_table_modified ?? false),
+    };
+  },
+
+  // --- Phase 4: Data Readiness, Bulk Ingestion & Verification Workflow ---
+  async getDataReadinessSummary(): Promise<DataReadinessSummary> {
+    const dto = await apiRequest<Record<string, any>>('/data-readiness/summary', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const syn = dto.synthetic_isolation || {};
+    return {
+      readinessStatus: (dto.readiness_status || 'INSUFFICIENT DATA') as ReadinessStatus,
+      isReadyForProductionAnalysis: Boolean(dto.is_ready_for_production_analysis),
+      statusExplanation: String(dto.status_explanation || ''),
+      blockingReasons: Array.isArray(dto.blocking_reasons) ? dto.blocking_reasons : [],
+      dataQualityScore: Number(dto.data_quality_score ?? 0),
+      dataQualityMethodology: String(dto.data_quality_methodology || ''),
+      qualityFactors: Array.isArray(dto.quality_factors)
+        ? dto.quality_factors.map((f: Record<string, any>) => ({
+            key: String(f.key),
+            label: String(f.label),
+            score: Number(f.score ?? 0),
+            weight: Number(f.weight ?? 0),
+            weightedPoints: Number(f.weighted_points ?? 0),
+            detail: String(f.detail || ''),
+          }))
+        : [],
+      requirements: Array.isArray(dto.requirements)
+        ? dto.requirements.map((r: Record<string, any>) => ({
+            key: String(r.key),
+            label: String(r.label),
+            met: Boolean(r.met),
+            currentValue: String(r.current_value ?? ''),
+            requiredValue: String(r.required_value ?? ''),
+            explanation: String(r.explanation || ''),
+          }))
+        : [],
+      totalIncidents: Number(dto.total_incidents ?? 0),
+      verifiedIncidents: Number(dto.verified_incidents ?? 0),
+      pendingIncidents: Number(dto.pending_incidents ?? 0),
+      rejectedIncidents: Number(dto.rejected_incidents ?? 0),
+      totalSightings: Number(dto.total_sightings ?? 0),
+      verifiedSightings: Number(dto.verified_sightings ?? 0),
+      pendingSightings: Number(dto.pending_sightings ?? 0),
+      rejectedSightings: Number(dto.rejected_sightings ?? 0),
+      validGpsObservations: Number(dto.valid_gps_observations ?? 0),
+      invalidGpsObservations: Number(dto.invalid_gps_observations ?? 0),
+      gpsAnomalyFlaggedCount: Number(dto.gps_anomaly_flagged_count ?? 0),
+      divisionsCovered: Array.isArray(dto.divisions_covered) ? dto.divisions_covered : [],
+      speciesCovered: Array.isArray(dto.species_covered) ? dto.species_covered : [],
+      sourceCoverage: Array.isArray(dto.source_coverage)
+        ? dto.source_coverage.map((s: Record<string, any>) => ({
+            sourceName: String(s.source_name || ''),
+            recordType: s.record_type === 'sightings' ? 'sightings' : 'incidents',
+            totalRecords: Number(s.total_records ?? 0),
+            verifiedRecords: Number(s.verified_records ?? 0),
+            pendingRecords: Number(s.pending_records ?? 0),
+            rejectedRecords: Number(s.rejected_records ?? 0),
+            latestTimestamp: s.latest_timestamp ?? null,
+          }))
+        : [],
+      latestDataUpdate: dto.latest_data_update ?? null,
+      evaluatedAt: String(dto.evaluated_at || new Date().toISOString()),
+      syntheticIsolation: {
+        demoIncidentsCount: Number(syn.demo_incidents_count ?? 0),
+        demoSightingsCount: Number(syn.demo_sightings_count ?? 0),
+        demoAlertsCount: Number(syn.demo_alerts_count ?? 0),
+        demoMixedInProduction: Boolean(syn.demo_mixed_in_production ?? false),
+        isolationPolicy: String(syn.isolation_policy || ''),
+      },
+    };
+  },
+
+  getImportTemplateUrl(datasetType: ImportDatasetType): string {
+    const baseUrl = getConfiguredApiBaseUrl();
+    return `${baseUrl}/data-readiness/templates/${datasetType}`;
+  },
+
+  async downloadImportTemplate(datasetType: ImportDatasetType): Promise<void> {
+    const url = this.getImportTemplateUrl(datasetType);
+    const token = getStoredAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const response = await fetch(url, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      let detail = `Unable to download ${datasetType} CSV template (HTTP ${response.status}).`;
+      try {
+        const errBody = await response.json();
+        if (errBody && typeof errBody.detail === 'string') {
+          detail = errBody.detail;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      throw new ApiBridgeError(detail, response.status);
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `wicps_${datasetType}_import_template.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  },
+
+  async previewBulkImport(params: {
+    file: File;
+    datasetType: ImportDatasetType;
+    originalSource: string;
+    notes?: string;
+  }): Promise<ImportPreviewResult> {
+    const formData = new FormData();
+    formData.append('file', params.file);
+    formData.append('dataset_type', params.datasetType);
+    formData.append('original_source', params.originalSource.trim() || 'UP Forest Dept Upload');
+    if (params.notes && params.notes.trim()) {
+      formData.append('notes', params.notes.trim());
+    }
+
+    const dto = await apiRequest<Record<string, any>>('/data-readiness/imports/preview', {
+      method: 'POST',
+      body: formData,
+    });
+    const mapBatch = (b: Record<string, any>): ImportBatchSummary => ({
+      id: String(b.id),
+      batchCode: String(b.batch_code),
+      datasetType: b.dataset_type === 'sightings' ? 'sightings' : 'incidents',
+      originalSource: String(b.original_source || ''),
+      originalFilename: String(b.original_filename || ''),
+      fileFormat: b.file_format || 'csv',
+      fileSizeBytes: Number(b.file_size_bytes ?? 0),
+      fileSha256: String(b.file_sha256 || ''),
+      status: b.status || 'preview',
+      totalRows: Number(b.total_rows ?? 0),
+      validRows: Number(b.valid_rows ?? 0),
+      warningRows: Number(b.warning_rows ?? 0),
+      invalidRows: Number(b.invalid_rows ?? 0),
+      duplicateRows: Number(b.duplicate_rows ?? 0),
+      importedRows: Number(b.imported_rows ?? 0),
+      invalidGpsRows: Number(b.invalid_gps_rows ?? 0),
+      validationSummary: b.validation_summary || {},
+      submittedBy: String(b.submitted_by || ''),
+      committedAt: b.committed_at ?? null,
+      committedBy: b.committed_by ?? null,
+      rolledBackAt: b.rolled_back_at ?? null,
+      rolledBackBy: b.rolled_back_by ?? null,
+      rollbackReason: b.rollback_reason ?? null,
+      notes: b.notes ?? null,
+      isDemo: Boolean(b.is_demo),
+      createdAt: String(b.created_at),
+      updatedAt: String(b.updated_at),
+    });
+    const mapRow = (r: Record<string, any>): ImportRowPreview => ({
+      id: String(r.id),
+      rowNumber: Number(r.row_number ?? 0),
+      rowStatus: r.row_status || 'valid',
+      gpsValid: Boolean(r.gps_valid ?? true),
+      gpsFlags: Array.isArray(r.gps_flags) ? r.gps_flags : [],
+      errors: Array.isArray(r.errors) ? r.errors : [],
+      warnings: Array.isArray(r.warnings) ? r.warnings : [],
+      rawPayload: r.raw_payload || {},
+      normalizedPayload: r.normalized_payload ?? null,
+      duplicateOfRecordId: r.duplicate_of_record_id ?? null,
+      createdRecordId: r.created_record_id ?? null,
+    });
+    return {
+      batch: mapBatch(dto.batch || {}),
+      duplicateBatchDetected: Boolean(dto.duplicate_batch_detected),
+      duplicateBatchCode: dto.duplicate_batch_code ?? null,
+      canCommit: Boolean(dto.can_commit),
+      commitNotice: String(dto.commit_notice || ''),
+      rows: Array.isArray(dto.rows) ? dto.rows.map(mapRow) : [],
+      rowsTruncated: Boolean(dto.rows_truncated),
+    };
+  },
+
+  async commitImportBatch(
+    batchId: string,
+    payload: { includeWarningRows?: boolean; notes?: string } = {}
+  ): Promise<ImportCommitResult> {
+    const dto = await apiRequest<Record<string, any>>(
+      `/data-readiness/imports/${encodeURIComponent(batchId)}/commit`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          include_warning_rows: payload.includeWarningRows ?? true,
+          notes: payload.notes?.trim() || null,
+        }),
+      }
+    );
+    const b = dto.batch || {};
+    return {
+      batch: {
+        id: String(b.id),
+        batchCode: String(b.batch_code),
+        datasetType: b.dataset_type === 'sightings' ? 'sightings' : 'incidents',
+        originalSource: String(b.original_source || ''),
+        originalFilename: String(b.original_filename || ''),
+        fileFormat: b.file_format || 'csv',
+        fileSizeBytes: Number(b.file_size_bytes ?? 0),
+        fileSha256: String(b.file_sha256 || ''),
+        status: b.status || 'committed',
+        totalRows: Number(b.total_rows ?? 0),
+        validRows: Number(b.valid_rows ?? 0),
+        warningRows: Number(b.warning_rows ?? 0),
+        invalidRows: Number(b.invalid_rows ?? 0),
+        duplicateRows: Number(b.duplicate_rows ?? 0),
+        importedRows: Number(b.imported_rows ?? 0),
+        invalidGpsRows: Number(b.invalid_gps_rows ?? 0),
+        validationSummary: b.validation_summary || {},
+        submittedBy: String(b.submitted_by || ''),
+        committedAt: b.committed_at ?? null,
+        committedBy: b.committed_by ?? null,
+        rolledBackAt: b.rolled_back_at ?? null,
+        rolledBackBy: b.rolled_back_by ?? null,
+        rollbackReason: b.rollback_reason ?? null,
+        notes: b.notes ?? null,
+        isDemo: Boolean(b.is_demo),
+        createdAt: String(b.created_at),
+        updatedAt: String(b.updated_at),
+      },
+      importedCount: Number(dto.imported_count ?? 0),
+      skippedInvalidCount: Number(dto.skipped_invalid_count ?? 0),
+      skippedDuplicateCount: Number(dto.skipped_duplicate_count ?? 0),
+      verificationStatusAssigned: 'PENDING',
+      createdRecordIds: Array.isArray(dto.created_record_ids) ? dto.created_record_ids : [],
+      message: String(dto.message || ''),
+    };
+  },
+
+  async rollbackImportBatch(batchId: string, reason: string): Promise<ImportRollbackResult> {
+    const dto = await apiRequest<Record<string, any>>(
+      `/data-readiness/imports/${encodeURIComponent(batchId)}/rollback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      }
+    );
+    const b = dto.batch || {};
+    return {
+      batch: {
+        id: String(b.id),
+        batchCode: String(b.batch_code),
+        datasetType: b.dataset_type === 'sightings' ? 'sightings' : 'incidents',
+        originalSource: String(b.original_source || ''),
+        originalFilename: String(b.original_filename || ''),
+        fileFormat: b.file_format || 'csv',
+        fileSizeBytes: Number(b.file_size_bytes ?? 0),
+        fileSha256: String(b.file_sha256 || ''),
+        status: b.status || 'rolled_back',
+        totalRows: Number(b.total_rows ?? 0),
+        validRows: Number(b.valid_rows ?? 0),
+        warningRows: Number(b.warning_rows ?? 0),
+        invalidRows: Number(b.invalid_rows ?? 0),
+        duplicateRows: Number(b.duplicate_rows ?? 0),
+        importedRows: Number(b.imported_rows ?? 0),
+        invalidGpsRows: Number(b.invalid_gps_rows ?? 0),
+        validationSummary: b.validation_summary || {},
+        submittedBy: String(b.submitted_by || ''),
+        committedAt: b.committed_at ?? null,
+        committedBy: b.committed_by ?? null,
+        rolledBackAt: b.rolled_back_at ?? null,
+        rolledBackBy: b.rolled_back_by ?? null,
+        rollbackReason: b.rollback_reason ?? null,
+        notes: b.notes ?? null,
+        isDemo: Boolean(b.is_demo),
+        createdAt: String(b.created_at),
+        updatedAt: String(b.updated_at),
+      },
+      removedPendingCount: Number(dto.removed_pending_count ?? 0),
+      retainedVerifiedCount: Number(dto.retained_verified_count ?? 0),
+      message: String(dto.message || ''),
+    };
+  },
+
+  async listImportBatches(params: {
+    datasetType?: string;
+    status?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<{ items: ImportBatchSummary[]; total: number }> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+    if (params.datasetType && params.datasetType !== 'All') {
+      qs.set('dataset_type', params.datasetType);
+    }
+    if (params.status && params.status !== 'All') {
+      qs.set('status', params.status);
+    }
+    const dto = await apiRequest<PaginatedApiResponse<Record<string, any>>>(
+      `/data-readiness/imports?${qs.toString()}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map((b) => ({
+        id: String(b.id),
+        batchCode: String(b.batch_code),
+        datasetType: b.dataset_type === 'sightings' ? 'sightings' : 'incidents',
+        originalSource: String(b.original_source || ''),
+        originalFilename: String(b.original_filename || ''),
+        fileFormat: b.file_format || 'csv',
+        fileSizeBytes: Number(b.file_size_bytes ?? 0),
+        fileSha256: String(b.file_sha256 || ''),
+        status: b.status || 'preview',
+        totalRows: Number(b.total_rows ?? 0),
+        validRows: Number(b.valid_rows ?? 0),
+        warningRows: Number(b.warning_rows ?? 0),
+        invalidRows: Number(b.invalid_rows ?? 0),
+        duplicateRows: Number(b.duplicate_rows ?? 0),
+        importedRows: Number(b.imported_rows ?? 0),
+        invalidGpsRows: Number(b.invalid_gps_rows ?? 0),
+        validationSummary: b.validation_summary || {},
+        submittedBy: String(b.submitted_by || ''),
+        committedAt: b.committed_at ?? null,
+        committedBy: b.committed_by ?? null,
+        rolledBackAt: b.rolled_back_at ?? null,
+        rolledBackBy: b.rolled_back_by ?? null,
+        rollbackReason: b.rollback_reason ?? null,
+        notes: b.notes ?? null,
+        isDemo: Boolean(b.is_demo),
+        createdAt: String(b.created_at),
+        updatedAt: String(b.updated_at),
+      })),
+    };
+  },
+
+  async listVerificationQueue(params: {
+    recordType?: string;
+    verificationStatus?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<{ items: VerificationQueueItem[]; total: number }> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 25));
+    if (params.recordType && params.recordType !== 'All') {
+      qs.set('record_type', params.recordType);
+    }
+    if (params.verificationStatus) {
+      qs.set('verification_status', params.verificationStatus);
+    }
+    if (params.search && params.search.trim()) {
+      qs.set('search', params.search.trim());
+    }
+    const dto = await apiRequest<PaginatedApiResponse<Record<string, any>>>(
+      `/data-readiness/verification-queue?${qs.toString()}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map((item) => ({
+        recordType: item.record_type === 'sighting' ? 'sighting' : 'incident',
+        recordId: String(item.record_id),
+        recordCode: String(item.record_code),
+        species: String(item.species),
+        eventTimestamp: String(item.event_timestamp),
+        locationLabel: String(item.location_label),
+        district: String(item.district),
+        forestRange: String(item.forest_range),
+        latitude: Number(item.latitude),
+        longitude: Number(item.longitude),
+        gpsValid: Boolean(item.gps_valid ?? true),
+        verificationStatus: (item.verification_status || 'PENDING') as VerificationStatus,
+        originalSource: String(item.original_source || 'manual_entry'),
+        importBatchId: item.import_batch_id ?? null,
+        submittedBy: item.submitted_by ?? null,
+        submittedAt: item.submitted_at ?? null,
+        verifiedBy: item.verified_by ?? null,
+        verifiedAt: item.verified_at ?? null,
+        rejectionReason: item.rejection_reason ?? null,
+        validationIssues: Array.isArray(item.validation_issues) ? item.validation_issues : [],
+        rawRecord: item.raw_record ?? null,
+        summaryText: String(item.summary_text || ''),
+        isDemo: Boolean(item.is_demo),
+      })),
+    };
+  },
+
+  async decideVerification(
+    recordType: 'incident' | 'sighting',
+    recordId: string,
+    payload: { decision: 'VERIFIED' | 'REJECTED'; reason?: string }
+  ): Promise<VerificationDecisionResult> {
+    const dto = await apiRequest<Record<string, any>>(
+      `/data-readiness/verification/${recordType}/${encodeURIComponent(recordId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          decision: payload.decision,
+          reason: payload.reason?.trim() || null,
+        }),
+      }
+    );
+    return {
+      recordType: dto.record_type === 'sighting' ? 'sighting' : 'incident',
+      recordId: String(dto.record_id),
+      recordCode: String(dto.record_code),
+      previousStatus: dto.previous_status as VerificationStatus,
+      newStatus: dto.new_status as VerificationStatus,
+      verifiedBy: String(dto.verified_by),
+      verifiedAt: String(dto.verified_at),
+      rejectionReason: dto.rejection_reason ?? null,
+      auditLogId: String(dto.audit_log_id),
+    };
+  },
+
+  async listVerificationAuditLogs(params: {
+    recordType?: string;
+    action?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<{ items: VerificationAuditLogItem[]; total: number }> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.pageSize ?? 50));
+    if (params.recordType && params.recordType !== 'All') {
+      qs.set('record_type', params.recordType);
+    }
+    if (params.action && params.action !== 'All') {
+      qs.set('action', params.action);
+    }
+    const dto = await apiRequest<PaginatedApiResponse<Record<string, any>>>(
+      `/data-readiness/audit-logs?${qs.toString()}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map((a) => ({
+        id: String(a.id),
+        recordType: String(a.record_type),
+        recordId: String(a.record_id),
+        recordCode: a.record_code ?? null,
+        action: String(a.action),
+        previousStatus: a.previous_status ?? null,
+        newStatus: a.new_status ?? null,
+        actorName: String(a.actor_name),
+        actorRole: a.actor_role ?? null,
+        reason: a.reason ?? null,
+        metadata: a.metadata ?? null,
+        createdAt: String(a.created_at),
+      })),
     };
   },
 

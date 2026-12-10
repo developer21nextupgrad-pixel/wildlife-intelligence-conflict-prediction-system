@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import AuthenticatedPrincipal
@@ -53,6 +53,7 @@ from app.services.spatial_algorithms import (
     is_valid_coordinate,
     score_conflict_risk_zone,
 )
+from app.services.data_readiness_service import compute_data_readiness_summary
 from app.services.spatial_analysis_service import (
     cluster_incident_hotspots,
     find_nearest_village_from_list,
@@ -98,14 +99,72 @@ def _load_conflict_inputs(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     reference_time: datetime | None = None,
+    data_mode: str = "production",
 ) -> dict[str, Any]:
-    """Batch-loads real WICPS records with DB-side filters (zero N+1 queries)."""
+    """Batch-loads WICPS records with strict verified-only production & demo isolation.
+
+    - `data_mode == "production"` (default): ONLY `is_demo=False`, `verification_status='VERIFIED'`,
+      and `gps_valid=True` incidents & sightings are eligible. Synthetic/demo and unverified/rejected
+      records are strictly excluded and counted transparently.
+    - `data_mode == "demo"`: Isolated sandbox using ONLY `is_demo=True` synthetic records so demo
+      data is never mixed with production intelligence.
+    """
     now = ensure_utc(reference_time) or datetime.now(timezone.utc)
     df_utc = ensure_utc(date_from)
     dt_utc = ensure_utc(date_to)
+    normalized_mode = "demo" if str(data_mode or "").strip().lower() == "demo" else "production"
+    is_demo_mode = normalized_mode == "demo"
+
+    # Count excluded records transparently
+    excluded_unverified_count = 0
+    excluded_synthetic_count = 0
+    if not is_demo_mode:
+        excluded_unverified_count = int(
+            (
+                db.execute(
+                    select(func.count())
+                    .select_from(Incident)
+                    .where(
+                        Incident.is_demo.is_(False),
+                        Incident.verification_status != "VERIFIED",
+                    )
+                ).scalar_one()
+                or 0
+            )
+            + (
+                db.execute(
+                    select(func.count())
+                    .select_from(Sighting)
+                    .where(
+                        Sighting.is_demo.is_(False),
+                        Sighting.verification_status != "VERIFIED",
+                    )
+                ).scalar_one()
+                or 0
+            )
+        )
+        excluded_synthetic_count = int(
+            (
+                db.execute(
+                    select(func.count()).select_from(Incident).where(Incident.is_demo.is_(True))
+                ).scalar_one()
+                or 0
+            )
+            + (
+                db.execute(
+                    select(func.count()).select_from(Sighting).where(Sighting.is_demo.is_(True))
+                ).scalar_one()
+                or 0
+            )
+        )
 
     # 1. Historical incidents (default bounded window: last 365 days unless explicitly filtered)
-    inc_stmt = select(Incident)
+    inc_stmt = select(Incident).where(Incident.is_demo.is_(is_demo_mode))
+    if not is_demo_mode:
+        inc_stmt = inc_stmt.where(
+            Incident.verification_status == "VERIFIED",
+            Incident.gps_valid.is_(True),
+        )
     inc_stmt = apply_division_filter(
         inc_stmt, division, [Incident.district, Incident.forest_range, Incident.village]
     )
@@ -120,7 +179,12 @@ def _load_conflict_inputs(
     incidents = list(db.execute(inc_stmt.order_by(Incident.date_time.desc()).limit(1000)).scalars().all())
 
     # 2. Field sightings (default bounded window: last 90 days unless explicitly filtered)
-    s_stmt = select(Sighting)
+    s_stmt = select(Sighting).where(Sighting.is_demo.is_(is_demo_mode))
+    if not is_demo_mode:
+        s_stmt = s_stmt.where(
+            Sighting.verification_status == "VERIFIED",
+            Sighting.gps_valid.is_(True),
+        )
     s_stmt = apply_division_filter(
         s_stmt, division, [Sighting.district, Sighting.forest_range, Sighting.location_name]
     )
@@ -134,20 +198,22 @@ def _load_conflict_inputs(
         s_stmt = s_stmt.where(Sighting.timestamp <= dt_utc)
     sightings = list(db.execute(s_stmt.order_by(Sighting.timestamp.desc()).limit(1000)).scalars().all())
 
-    # 3. Unified animal embeddings (Image/Video/CCTV observations with valid coordinates)
-    emb_stmt = select(AnimalEmbedding).where(
-        AnimalEmbedding.latitude.is_not(None),
-        AnimalEmbedding.longitude.is_not(None),
-    )
-    if species and species != "All":
-        emb_stmt = emb_stmt.where(AnimalEmbedding.species.ilike(f"%{species.strip()}%"))
-    if df_utc is not None:
-        emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= df_utc)
-    else:
-        emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= now - timedelta(days=60))
-    if dt_utc is not None:
-        emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at <= dt_utc)
-    embeddings = list(db.execute(emb_stmt.order_by(AnimalEmbedding.observed_at.desc()).limit(600)).scalars().all())
+    # 3. Unified animal embeddings (confirmed observations only in production mode)
+    embeddings: list[AnimalEmbedding] = []
+    if not is_demo_mode:
+        emb_stmt = select(AnimalEmbedding).where(
+            AnimalEmbedding.latitude.is_not(None),
+            AnimalEmbedding.longitude.is_not(None),
+        )
+        if species and species != "All":
+            emb_stmt = emb_stmt.where(AnimalEmbedding.species.ilike(f"%{species.strip()}%"))
+        if df_utc is not None:
+            emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= df_utc)
+        else:
+            emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= now - timedelta(days=60))
+        if dt_utc is not None:
+            emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at <= dt_utc)
+        embeddings = list(db.execute(emb_stmt.order_by(AnimalEmbedding.observed_at.desc()).limit(600)).scalars().all())
 
     # Batch-load identities and ReidMatches for embeddings
     ident_ids = {e.animal_identity_id for e in embeddings if e.animal_identity_id}
@@ -165,13 +231,13 @@ def _load_conflict_inputs(
                 match_by_emb_id[m.embedding_id] = m
 
     # 4. Villages & Registered Risk Zones
-    v_stmt = select(Village)
+    v_stmt = select(Village).where(Village.is_demo.is_(is_demo_mode))
     v_stmt = apply_division_filter(
         v_stmt, division, [Village.district, Village.forest_range, Village.name, Village.assigned_rrt]
     )
     villages = list(db.execute(v_stmt).scalars().all())
 
-    rz_stmt = select(RiskZone)
+    rz_stmt = select(RiskZone).where(RiskZone.is_demo.is_(is_demo_mode))
     rz_stmt = apply_division_filter(
         rz_stmt, division, [RiskZone.district, RiskZone.forest_range, RiskZone.name]
     )
@@ -208,8 +274,13 @@ def _load_conflict_inputs(
             continue
         s_dt = ensure_utc(s.timestamp) or now
         ident = ident_map.get(s.animal_identity_id) if s.animal_identity_id else None
-        is_confirmed = bool(s.verified_by_forest_guard) or (
-            ident is not None and (ident.verification_status or "").strip().lower() in CONFIRMED_IDENTITY_STATUSES
+        is_confirmed = (
+            (not is_demo_mode and s.verification_status == "VERIFIED")
+            or bool(s.verified_by_forest_guard)
+            or (
+                ident is not None
+                and (ident.verification_status or "").strip().lower() in CONFIRMED_IDENTITY_STATUSES
+            )
         )
         raw_signals.append(
             {
@@ -233,7 +304,6 @@ def _load_conflict_inputs(
         if not is_valid_coordinate(emb.latitude, emb.longitude):
             continue
         if division and division not in ("All", "All Divisions", "All Ranges"):
-            # Only include embeddings whose location/nearest village aligns with the filtered division
             div_lower = division.strip().lower()
             loc_str = (emb.location_name or "").lower()
             nearest_v, nearest_d = find_nearest_village_from_list(
@@ -251,6 +321,9 @@ def _load_conflict_inputs(
         is_confirmed = (rev in CONFIRMED_REVIEW_STATUSES) or (
             m is None and ident is not None and (ident.verification_status or "").strip().lower() in CONFIRMED_IDENTITY_STATUSES
         )
+        # In production mode, only include confirmed animal embeddings
+        if not is_demo_mode and not is_confirmed:
+            continue
         obs_dt = ensure_utc(emb.observed_at or emb.created_at) or now
         raw_signals.append(
             {
@@ -275,11 +348,16 @@ def _load_conflict_inputs(
 
     return {
         "now": now,
+        "data_mode": normalized_mode,
         "signals": deduped_signals,
         "dedup_dropped": dedup_dropped,
         "villages": villages,
         "registered_zones": registered_zones,
         "incident_clusters": incident_clusters,
+        "verified_incidents_used": len(incidents) if not is_demo_mode else 0,
+        "verified_sightings_used": len(sightings) if not is_demo_mode else 0,
+        "excluded_unverified_count": excluded_unverified_count,
+        "excluded_synthetic_count": excluded_synthetic_count,
     }
 
 
@@ -559,9 +637,13 @@ def generate_conflict_forecast(
     min_risk_score: float = 0.0,
     include_overlays: bool = True,
     reference_time: datetime | None = None,
+    data_mode: str = "production",
 ) -> dict[str, Any]:
-    """Generates an explainable conflict risk forecast for 24h, 48h, or 72h."""
+    """Generates an explainable conflict risk forecast for 24h, 48h, or 72h with readiness gating."""
     horizon = _normalize_horizon(horizon_hours)
+    normalized_mode = "demo" if str(data_mode or "").strip().lower() == "demo" else "production"
+    readiness = compute_data_readiness_summary(db)
+
     inputs = _load_conflict_inputs(
         db,
         division=division,
@@ -569,12 +651,30 @@ def generate_conflict_forecast(
         date_from=date_from,
         date_to=date_to,
         reference_time=reference_time,
+        data_mode=normalized_mode,
     )
     now: datetime = inputs["now"]
     signals: list[dict[str, Any]] = inputs["signals"]
 
     zones, _ = _build_candidate_zones(inputs, horizon_hours=horizon)
     filtered_zones = [z for z in zones if z["risk_score"] >= float(min_risk_score)]
+
+    is_prod_ready = bool(readiness["is_ready_for_production_analysis"])
+    is_demo = normalized_mode == "demo"
+    alerts_suppressed = is_demo or (not is_prod_ready)
+
+    if is_demo:
+        warning_message = (
+            "SYNTHETIC / DEMO SANDBOX MODE: This forecast uses isolated synthetic demo records only. "
+            "It does not represent real Forest Department wildlife intelligence and cannot trigger real alerts or patrols."
+        )
+    elif not is_prod_ready:
+        warning_message = (
+            f"Data Readiness Gate ({readiness['readiness_status']}): {readiness['status_explanation']} "
+            "High/Critical automated alert generation is suppressed until verified real-world data requirements are met."
+        )
+    else:
+        warning_message = None
 
     overlays: list[dict[str, Any]] = []
     if include_overlays:
@@ -610,10 +710,18 @@ def generate_conflict_forecast(
     empty_reason = None
     if not filtered_zones:
         if not signals:
-            empty_reason = (
-                "No historical incidents or wildlife observations with valid coordinates match the "
-                "selected filters. No predicted risk zones were fabricated."
-            )
+            if not is_demo and (inputs["excluded_unverified_count"] > 0 or inputs["excluded_synthetic_count"] > 0):
+                empty_reason = (
+                    "No verified real-world incidents or wildlife sightings with valid GPS match the selected filters. "
+                    f"({inputs['excluded_unverified_count']} unverified/rejected real record(s) and "
+                    f"{inputs['excluded_synthetic_count']} synthetic/demo record(s) were strictly excluded.) "
+                    "No predicted risk zones or confidence values were fabricated."
+                )
+            else:
+                empty_reason = (
+                    "No eligible verified incidents or wildlife observations with valid coordinates match the "
+                    "selected filters. No predicted risk zones were fabricated."
+                )
         else:
             empty_reason = (
                 f"No risk zones met the minimum score threshold ({min_risk_score}) for the {horizon}h horizon."
@@ -630,6 +738,20 @@ def generate_conflict_forecast(
         "weather_note": WEATHER_NOTE,
         "data_freshness": freshness,
         "empty_state_reason": empty_reason,
+        "data_readiness": {
+            "data_mode": normalized_mode,
+            "readiness_status": readiness["readiness_status"],
+            "is_production_ready": is_prod_ready,
+            "is_synthetic_demo": is_demo,
+            "data_quality_score": float(readiness.get("data_quality_score") or 0.0),
+            "verified_incidents_used": inputs["verified_incidents_used"],
+            "verified_sightings_used": inputs["verified_sightings_used"],
+            "excluded_unverified_count": inputs["excluded_unverified_count"],
+            "excluded_synthetic_count": inputs["excluded_synthetic_count"],
+            "warning_message": warning_message,
+            "blocking_reasons": list(readiness.get("blocking_reasons") or []),
+            "high_critical_alerts_suppressed": alerts_suppressed,
+        },
         "summary": {
             "total_zones": len(filtered_zones),
             "critical_zones": sum(1 for z in filtered_zones if z["risk_category"] == "Critical"),
@@ -657,6 +779,7 @@ def list_predicted_risk_zones(
     date_to: datetime | None = None,
     page: int = 1,
     page_size: int = 25,
+    data_mode: str = "production",
 ) -> dict[str, Any]:
     forecast = generate_conflict_forecast(
         db,
@@ -666,6 +789,7 @@ def list_predicted_risk_zones(
         date_from=date_from,
         date_to=date_to,
         include_overlays=False,
+        data_mode=data_mode,
     )
     zones = forecast["risk_zones"]
     if risk_category and risk_category != "All":
@@ -697,6 +821,7 @@ def get_predicted_risk_zone_detail(
     species: str | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
+    data_mode: str = "production",
 ) -> dict[str, Any] | None:
     horizon = _normalize_horizon(horizon_hours)
     inputs = _load_conflict_inputs(
@@ -705,6 +830,7 @@ def get_predicted_risk_zone_detail(
         species=species,
         date_from=date_from,
         date_to=date_to,
+        data_mode=data_mode,
     )
     zones, evidence_map = _build_candidate_zones(inputs, horizon_hours=horizon)
     target = next((z for z in zones if z["zone_id"] == zone_id), None)
@@ -758,6 +884,7 @@ def list_patrol_recommendations(
     page: int = 1,
     page_size: int = 25,
     reference_time: datetime | None = None,
+    data_mode: str = "production",
 ) -> dict[str, Any]:
     """Generates advisory patrol recommendations from scored risk zones joined with persisted officer actions."""
     horizon = _normalize_horizon(horizon_hours)
@@ -771,6 +898,7 @@ def list_patrol_recommendations(
         min_risk_score=25.0,  # Medium, High, Critical zones warrant advisory patrol awareness
         include_overlays=False,
         reference_time=reference_time,
+        data_mode=data_mode,
     )
     now: datetime = forecast["prediction_timestamp"]
     zones = forecast["risk_zones"]

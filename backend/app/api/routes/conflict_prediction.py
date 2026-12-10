@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 from pydantic import AfterValidator
@@ -56,9 +56,13 @@ def get_conflict_forecast(
     date_to: datetime | None = Query(default=None),
     min_risk_score: float = Query(default=0.0, ge=0.0, le=100.0),
     include_overlays: bool = Query(default=True),
+    data_mode: Literal["production", "demo"] = Query(
+        default="production",
+        description="Data scope: 'production' (verified real-world records only) or isolated 'demo' sandbox.",
+    ),
     db: Session = Depends(get_db),
 ) -> ConflictForecastResponse:
-    """Returns explainable 24h / 48h / 72h conflict risk forecast from real WICPS data."""
+    """Returns explainable 24h / 48h / 72h conflict risk forecast from verified WICPS data."""
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     payload = generate_conflict_forecast(
         db,
@@ -69,6 +73,7 @@ def get_conflict_forecast(
         date_to=date_to,
         min_risk_score=min_risk_score,
         include_overlays=include_overlays,
+        data_mode=data_mode,
     )
     return ConflictForecastResponse(**payload)
 
@@ -89,6 +94,7 @@ def get_conflict_risk_zones(
     date_to: datetime | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
+    data_mode: Literal["production", "demo"] = Query(default="production"),
     db: Session = Depends(get_db),
 ) -> RiskZonesPageResponse:
     """Returns paginated predicted conflict risk zones with contributing factor explanations."""
@@ -103,6 +109,7 @@ def get_conflict_risk_zones(
         date_to=date_to,
         page=page,
         page_size=page_size,
+        data_mode=data_mode,
     )
     return RiskZonesPageResponse(**payload)
 
@@ -121,6 +128,7 @@ def get_conflict_risk_zone_detail(
     species: str | None = Query(default=None),
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
+    data_mode: Literal["production", "demo"] = Query(default="production"),
     db: Session = Depends(get_db),
 ) -> RiskZoneDetailResponse:
     """Returns detailed evidence, nearby villages/incidents, and 24h/48h/72h comparison for one risk zone."""
@@ -133,6 +141,7 @@ def get_conflict_risk_zone_detail(
         species=species,
         date_from=date_from,
         date_to=date_to,
+        data_mode=data_mode,
     )
     if payload is None:
         raise HTTPException(
@@ -158,6 +167,7 @@ def get_conflict_patrol_recommendations(
     date_to: datetime | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
+    data_mode: Literal["production", "demo"] = Query(default="production"),
     db: Session = Depends(get_db),
 ) -> PatrolRecommendationsPageResponse:
     """Returns advisory patrol recommendations derived from active conflict risk zones."""
@@ -172,6 +182,7 @@ def get_conflict_patrol_recommendations(
         date_to=date_to,
         page=page,
         page_size=page_size,
+        data_mode=data_mode,
     )
     return PatrolRecommendationsPageResponse(**payload)
 

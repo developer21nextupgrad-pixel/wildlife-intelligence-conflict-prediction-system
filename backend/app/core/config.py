@@ -192,6 +192,11 @@ class Settings(BaseSettings):
     notification_allowed_hosts: str = ""
     notification_timeout_seconds: float = 10.0
 
+    # Phase 4: Data Readiness & Bulk Ingestion Pipeline limits
+    max_data_import_mb: int = 10
+    max_data_import_rows: int = 5000
+    max_xlsx_uncompressed_mb: int = 25
+
     @model_validator(mode="before")
     @classmethod
     def drop_blank_env_placeholders(cls, data: Any) -> Any:
@@ -437,6 +442,12 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 "Production configuration error: CORS_ORIGINS must specify explicit allowed frontend origins."
             )
+        if self.auto_seed_demo_data:
+            raise RuntimeError(
+                "Production configuration error: AUTO_SEED_DEMO_DATA cannot be enabled in production. "
+                "Synthetic demo records must never be inserted into the production database."
+            )
+
         if self.cors_origin_regex and ("vercel.app" in self.cors_origin_regex and "\\." in self.cors_origin_regex and "[a-z0-9-]+" in self.cors_origin_regex):
             raise RuntimeError(
                 "Production configuration error: wildcard '*.vercel.app' CORS_ORIGIN_REGEX is disallowed."

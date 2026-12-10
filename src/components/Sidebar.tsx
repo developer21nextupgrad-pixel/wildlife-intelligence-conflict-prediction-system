@@ -14,7 +14,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Thermometer,
-  ScanSearch
+  ScanSearch,
+  Database
 } from 'lucide-react';
 
 export interface NavItem {
@@ -98,6 +99,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       tooltipText: 'Animal Sightings (Field Observation)',
     },
     {
+      id: 'data-readiness',
+      name: 'Data Readiness',
+      icon: Database,
+      badge: 'Phase 4',
+      badgeColor: 'bg-sky-950 text-sky-300 border border-sky-800/60 font-mono',
+      tooltipText: 'Data Readiness, Bulk CSV/Excel Import & Verification Queue',
+    },
+    {
       id: 'alert-management',
       name: 'Alert Management',
       icon: Bell,
@@ -158,6 +167,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return 'animal-detection';
     }
     if (tab === 'thermal' || tab === 'ingestion') return 'thermal-ingestion';
+    if (
+      tab === 'readiness' ||
+      tab === 'data-import' ||
+      tab === 'verification' ||
+      tab === 'data-readiness'
+    ) {
+      return 'data-readiness';
+    }
     if (tab === 'settings' || tab === 'users') return 'administration';
     return tab;
   };

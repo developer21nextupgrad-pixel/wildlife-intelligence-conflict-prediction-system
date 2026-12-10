@@ -17,9 +17,11 @@ import {
   Camera,
   RotateCcw,
   Pencil,
+  Upload,
 } from 'lucide-react';
 import { formatCoordinates } from '../utils/conflictCalculations';
 import { DIVISION_OPTIONS, validateIncidentInput } from '../utils/wicpsFilters';
+import { escapeSafeCsvCell, getVerificationStatusMeta } from '../utils/dataReadinessHelpers';
 
 interface IncidentFormState {
   species: SpeciesType | '';
@@ -117,6 +119,7 @@ interface IncidentManagementViewProps {
   ) => Promise<void>;
   onUpdateStatus: (id: string, status: IncidentStatus, officer?: string) => Promise<void>;
   onDeleteIncident?: (id: string) => Promise<void>;
+  onOpenBulkImport?: () => void;
   isApiLoading?: boolean;
   apiError?: string | null;
   onRetrySync?: () => void;
@@ -136,6 +139,7 @@ export const IncidentManagementView: React.FC<IncidentManagementViewProps> = ({
   onUpdateIncident,
   onUpdateStatus,
   onDeleteIncident,
+  onOpenBulkImport,
   isApiLoading = false,
   apiError = null,
   onRetrySync,
@@ -348,31 +352,37 @@ export const IncidentManagementView: React.FC<IncidentManagementViewProps> = ({
       'HumanInjury',
       'CropAcres',
       'Status',
+      'VerificationStatus',
+      'OriginalSource',
     ];
-    const rows = filtered.map((i) => [
-      i.incidentCode,
-      i.species,
-      i.dateTime,
-      i.latitude,
-      i.longitude,
-      `"${i.village}"`,
-      `"${i.incidentType}"`,
-      i.severity,
-      i.humanInjury,
-      i.cropDamageEstimatedAcres,
-      i.status,
-    ]);
+    const rows = filtered.map((i) =>
+      [
+        i.incidentCode,
+        i.species,
+        i.dateTime,
+        i.latitude,
+        i.longitude,
+        i.village,
+        i.incidentType,
+        i.severity,
+        i.humanInjury,
+        i.cropDamageEstimatedAcres,
+        i.status,
+        i.isDemo ? 'DEMO' : i.verificationStatus || 'PENDING',
+        i.originalSource || (i.isDemo ? 'synthetic_demo_seed' : 'manual_entry'),
+      ].map((cell) => escapeSafeCsvCell(cell))
+    );
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvBody = [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
+    const blob = new Blob([csvBody], { type: 'text/csv;charset=utf-8;' });
+    const blobUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', blobUrl);
     link.setAttribute('download', `WICPS_Incidents_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(blobUrl);
   };
 
   const isGloballyFiltered =
@@ -396,8 +406,19 @@ export const IncidentManagementView: React.FC<IncidentManagementViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onOpenBulkImport && (
+            <button
+              type="button"
+              onClick={onOpenBulkImport}
+              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-emerald-300 text-xs sm:text-sm font-semibold px-3 py-2 rounded-lg border border-emerald-700/60 shadow-xs transition"
+            >
+              <Upload className="w-4 h-4 text-emerald-400" />
+              <span>Bulk Import CSV/Excel</span>
+            </button>
+          )}
           <button
+            type="button"
             onClick={handleExportCSV}
             className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs sm:text-sm font-semibold px-3 py-2 rounded-lg border border-slate-700 shadow-xs transition"
           >
@@ -587,15 +608,21 @@ export const IncidentManagementView: React.FC<IncidentManagementViewProps> = ({
                     <td className="py-3 px-4 font-mono font-bold text-white">
                       <div className="flex flex-col gap-1">
                         <span>{incident.incidentCode}</span>
-                        <span
-                          className={`inline-block w-fit px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider ${
-                            incident.isDemo
-                              ? 'bg-amber-950/80 text-amber-300 border border-amber-800/60'
-                              : 'bg-emerald-950/80 text-emerald-300 border border-emerald-800/60'
-                          }`}
-                        >
-                          {incident.isDemo ? 'DEMO SEED' : 'OPERATIONAL DB'}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {incident.isDemo ? (
+                            <span className="inline-block w-fit px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-amber-950/80 text-amber-300 border border-amber-800/60">
+                              SYNTHETIC / DEMO
+                            </span>
+                          ) : (
+                            <span
+                              className={`inline-block w-fit px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border ${
+                                getVerificationStatusMeta(incident.verificationStatus).toneClass
+                              }`}
+                            >
+                              {getVerificationStatusMeta(incident.verificationStatus).label}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </td>
                     <td className="py-3 px-4">

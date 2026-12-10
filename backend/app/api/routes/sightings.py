@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -6,10 +6,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, is_postgres_backend
-from app.core.security import require_roles
+from app.core.security import AuthenticatedPrincipal, require_roles
 from app.models import Sighting
 from app.schemas.common import PaginatedResponse
 from app.schemas.sighting import SightingCreate, SightingResponse, SightingUpdate
+from app.services.data_readiness_service import compute_record_fingerprint, validate_gps_coordinates
 from app.services.filters import (
     apply_date_window,
     apply_division_filter,
@@ -37,6 +38,7 @@ def list_sightings(
     date_to: datetime | None = Query(default=None),
     date_range: str | None = Query(default=None),
     is_demo: bool | None = Query(default=None),
+    verification_status: str | None = Query(default=None),
     search: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[SightingResponse]:
@@ -52,6 +54,8 @@ def list_sightings(
         stmt = stmt.where(Sighting.species == species)
     if is_demo is not None:
         stmt = stmt.where(Sighting.is_demo == is_demo)
+    if verification_status and verification_status != "All":
+        stmt = stmt.where(Sighting.verification_status == verification_status.strip().upper())
     if search and search.strip():
         q = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -96,10 +100,11 @@ def get_sighting(sighting_id: uuid.UUID, db: Session = Depends(get_db)) -> Sight
     "",
     response_model=SightingResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_roles("operator"))],
 )
 def create_sighting(
-    payload: SightingCreate, db: Session = Depends(get_db)
+    payload: SightingCreate,
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
 ) -> SightingResponse:
     code = (
         payload.sighting_code.strip()
@@ -107,6 +112,18 @@ def create_sighting(
         else f"SIGHT-2026-{uuid.uuid4().hex[:6].upper()}"
     )
     bearing = resolve_bearing(payload.movement_direction, payload.bearing_degrees)
+    _lat, _lng, gps_valid, _errs, gps_warns, gps_flags = validate_gps_coordinates(
+        payload.latitude, payload.longitude
+    )
+    now_utc = datetime.now(timezone.utc)
+    fingerprint = compute_record_fingerprint(
+        dataset_type="sightings",
+        species=payload.species,
+        event_time=payload.timestamp,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        location_key=payload.location_name,
+    )
 
     record = Sighting(
         sighting_code=code,
@@ -126,9 +143,19 @@ def create_sighting(
         observation_details=payload.observation_details,
         observer_name=payload.observer_name,
         observer_role=payload.observer_role,
-        verified_by_forest_guard=payload.verified_by_forest_guard,
+        verified_by_forest_guard=False,
         photo_url=payload.photo_url,
         is_demo=False,
+        verification_status="PENDING",
+        original_source=(payload.original_source or "manual_entry").strip()[:200],
+        observation_source=(payload.observation_source or "field_patrol").strip()[:80],
+        submitted_at=now_utc,
+        submitted_by=principal.audit_label[:160],
+        submitted_by_user_id=principal.user_id,
+        gps_valid=gps_valid,
+        validation_issues_json=(gps_warns + gps_flags) or None,
+        raw_record_json=payload.model_dump(mode="json"),
+        content_fingerprint=fingerprint,
     )
     db.add(record)
     db.commit()
@@ -149,8 +176,21 @@ def update_sighting(
     record = db.get(Sighting, sighting_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sighting not found.")
+    if record.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Synthetic/demo sighting records are isolated and cannot be modified via operational updates.",
+        )
 
     updates = payload.model_dump(exclude_unset=True)
+    # Verification state can ONLY be changed through the reviewer-only verification endpoint
+    if updates.get("verified_by_forest_guard") is True and record.verification_status != "VERIFIED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sightings can only be verified through the authorized Data Verification Queue (/api/v1/data-readiness/verification/sighting/{id}).",
+        )
+    updates.pop("verified_by_forest_guard", None)
+
     for field, value in updates.items():
         setattr(record, field, value)
 
@@ -158,8 +198,23 @@ def update_sighting(
         record.bearing_degrees = resolve_bearing(record.movement_direction, None)
 
     if "latitude" in updates or "longitude" in updates:
+        gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
+            record.latitude, record.longitude
+        )
+        record.gps_valid = gps_valid
+        record.validation_issues_json = (gps_errs + gps_warns + gps_flags) or None
         record.geom = make_point_geom(
             record.latitude, record.longitude, is_postgres_backend(db)
+        )
+
+    if any(k in updates for k in ("species", "timestamp", "latitude", "longitude", "location_name")):
+        record.content_fingerprint = compute_record_fingerprint(
+            dataset_type="sightings",
+            species=record.species,
+            timestamp=record.timestamp,
+            latitude=record.latitude,
+            longitude=record.longitude,
+            location_name=record.location_name,
         )
 
     db.commit()

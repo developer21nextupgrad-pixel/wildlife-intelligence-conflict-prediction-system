@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as LeafletNS from 'leaflet';
 import {
   ConflictForecast,
+  ForecastDataMode,
   ForecastHorizonHours,
   PatrolRecommendation,
   PredictedConflictRiskZone,
@@ -16,6 +17,7 @@ import {
   formatShortTimestamp,
   getConflictRiskColor,
 } from '../utils/movementConflictHelpers';
+import { getReadinessTone } from '../utils/dataReadinessHelpers';
 import {
   AlertTriangle,
   Brain,
@@ -23,10 +25,13 @@ import {
   Clock,
   CloudOff,
   Compass,
+  Database,
   Filter,
+  FlaskConical,
   Info,
   Layers,
   Loader2,
+  Lock,
   MapPin,
   RefreshCw,
   ShieldAlert,
@@ -37,6 +42,7 @@ import {
 interface AiRiskPredictionViewProps {
   villages?: VillageRiskProfile[];
   globalDistrict?: string;
+  onOpenDataReadiness?: () => void;
 }
 
 const DEFAULT_UP_CENTER: [number, number] = [28.48, 80.58];
@@ -53,8 +59,10 @@ const SPECIES_FILTER_OPTIONS = [
 
 export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
   globalDistrict = 'All Divisions',
+  onOpenDataReadiness,
 }) => {
   const [horizonHours, setHorizonHours] = useState<ForecastHorizonHours>(24);
+  const [dataMode, setDataMode] = useState<ForecastDataMode>('production');
   const [selectedDivision, setSelectedDivision] = useState<string>(
     globalDistrict && globalDistrict !== 'Bandipur Division' ? globalDistrict : 'All Divisions'
   );
@@ -115,6 +123,7 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
               division: divArg,
               species: spArg,
               includeOverlays: true,
+              dataMode,
             }),
             apiBridge.getPatrolRecommendations({
               horizonHours,
@@ -123,6 +132,7 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
               status: recStatusFilter !== 'All' ? recStatusFilter : undefined,
               page: 1,
               pageSize: 30,
+              dataMode,
             }),
           ]);
         const [forecastData, recPage] = manual
@@ -142,7 +152,7 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
         setLoading(false);
       }
     },
-    [horizonHours, selectedDivision, selectedSpecies, recStatusFilter]
+    [horizonHours, dataMode, selectedDivision, selectedSpecies, recStatusFilter]
   );
 
   useEffect(() => {
@@ -487,6 +497,36 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
                 ))}
               </select>
             </div>
+
+            {/* Production vs Isolated Synthetic Demo Sandbox Switcher */}
+            <div className="inline-flex items-center bg-slate-950 border border-slate-800 p-0.5 rounded-lg">
+              <button
+                type="button"
+                data-testid="forecast-mode-production"
+                onClick={() => setDataMode('production')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold transition ${
+                  dataMode === 'production'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Lock className="w-3 h-3" />
+                <span>Production (Verified Only)</span>
+              </button>
+              <button
+                type="button"
+                data-testid="forecast-mode-demo"
+                onClick={() => setDataMode('demo')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold transition ${
+                  dataMode === 'demo'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-slate-400 hover:text-amber-300'
+                }`}
+              >
+                <FlaskConical className="w-3 h-3" />
+                <span>Demo Sandbox (Synthetic)</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
@@ -534,7 +574,9 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
               </div>
             </div>
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 col-span-2 sm:col-span-1">
-              <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">Real Inputs</div>
+              <div className="text-[10px] font-mono uppercase text-slate-400 font-bold">
+                {dataMode === 'demo' ? 'Synthetic Inputs' : 'Verified Real Inputs'}
+              </div>
               <div className="text-xs font-mono text-slate-200 mt-1">
                 {forecast.summary.totalIncidentsEvaluated} inc •{' '}
                 {forecast.summary.totalConfirmedSightingsEvaluated} conf •{' '}
@@ -544,6 +586,92 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Phase 4 Data Readiness Gate / Isolated Synthetic Demo Banner */}
+      {forecast?.dataReadiness && (
+        <div
+          data-testid="forecast-readiness-banner"
+          className={`rounded-2xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+            forecast.dataReadiness.isSyntheticDemo
+              ? 'bg-amber-950/45 border-amber-600/70 text-amber-100'
+              : `${getReadinessTone(forecast.dataReadiness.readinessStatus).bannerBg} ${
+                  getReadinessTone(forecast.dataReadiness.readinessStatus).bannerBorder
+                } text-slate-100`
+          }`}
+        >
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {forecast.dataReadiness.isSyntheticDemo ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-mono font-bold bg-amber-600/90 text-white border border-amber-400/50">
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  SYNTHETIC / DEMO SANDBOX
+                </span>
+              ) : (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-mono font-bold border ${
+                    getReadinessTone(forecast.dataReadiness.readinessStatus).badgeBg
+                  } ${getReadinessTone(forecast.dataReadiness.readinessStatus).badgeText}`}
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  DATA READINESS: {forecast.dataReadiness.readinessStatus}
+                </span>
+              )}
+
+              {forecast.dataReadiness.isSyntheticDemo ? (
+                <span className="text-[11px] font-mono text-amber-200/90">
+                  Isolated Sandbox Only • Excluded from Production
+                </span>
+              ) : (
+                <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                  Quality Score: {forecast.dataReadiness.dataQualityScore.toFixed(1)}/100
+                </span>
+              )}
+
+              {forecast.dataReadiness.highCriticalAlertsSuppressed && (
+                <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-red-950/70 text-red-300 border border-red-700/60">
+                  High/Critical Auto-Alerts Suppressed
+                </span>
+              )}
+
+              {!forecast.dataReadiness.isSyntheticDemo &&
+                forecast.dataReadiness.demoRecordsExcludedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded text-[11px] font-mono text-slate-300 bg-slate-950/70 border border-slate-700">
+                    {forecast.dataReadiness.demoRecordsExcludedCount} Demo Record(s) Quarantined
+                  </span>
+                )}
+            </div>
+
+            {forecast.dataReadiness.warningBanner && (
+              <p className="text-xs leading-relaxed text-slate-200">
+                {forecast.dataReadiness.warningBanner}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {forecast.dataReadiness.isSyntheticDemo ? (
+              <button
+                type="button"
+                onClick={() => setDataMode('production')}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition"
+              >
+                Return to Production Mode
+              </button>
+            ) : (
+              onOpenDataReadiness && (
+                <button
+                  type="button"
+                  onClick={onOpenDataReadiness}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-emerald-700/60 transition"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Open Data Readiness &amp; Import</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="p-3.5 bg-red-950/40 border border-red-800/70 rounded-xl text-xs text-red-200 flex items-center justify-between gap-3">
@@ -785,8 +913,10 @@ export const AiRiskPredictionView: React.FC<AiRiskPredictionViewProps> = ({
                 </div>
                 {selectedZone.supportingEvidence.nearestVillageName && (
                   <div>
-                    Nearest Village: {selectedZone.supportingEvidence.nearestVillageName} (
-                    {selectedZone.supportingEvidence.nearestVillageDistanceKm?.toFixed(2)} km)
+                    Nearest Village: {selectedZone.supportingEvidence.nearestVillageName}
+                    {selectedZone.supportingEvidence.nearestVillageDistanceKm != null
+                      ? ` (${selectedZone.supportingEvidence.nearestVillageDistanceKm.toFixed(2)} km)`
+                      : ''}
                   </div>
                 )}
                 {selectedZone.supportingEvidence.kdeIntensity != null && (
