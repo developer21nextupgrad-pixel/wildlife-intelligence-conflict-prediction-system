@@ -4,6 +4,7 @@ Runnable directly with Python stdlib `unittest` (zero database or third-party de
     python3 -m unittest backend/tests/test_spatial_algorithms_unit.py
 """
 
+import ast
 from datetime import datetime, timedelta, timezone
 import math
 import pathlib
@@ -27,6 +28,7 @@ from app.services.spatial_algorithms import (  # noqa: E402
     estimate_movement_states_hmm,
     exponential_time_decay,
     is_valid_coordinate,
+    normalize_dbscan_parameters,
     score_conflict_risk_zone,
     validate_horizon_hours,
 )
@@ -273,6 +275,65 @@ class ExplainableConflictPredictionAlgorithmsTest(unittest.TestCase):
         for invalid in (0, -24, 12, 36, 96, 120, True, False):
             with self.assertRaises(ValueError):
                 validate_horizon_hours(invalid)
+
+    def test_normalize_dbscan_parameters_converts_km_to_meters_and_validates(self) -> None:
+        eps_m, min_pts = normalize_dbscan_parameters(eps_km=3.5, min_samples=2)
+        self.assertEqual(eps_m, 3500.0)
+        self.assertIs(type(eps_m), float)
+        self.assertEqual(min_pts, 2)
+        self.assertIs(type(min_pts), int)
+
+        eps_m_default, min_pts_default = normalize_dbscan_parameters()
+        self.assertEqual(eps_m_default, 3000.0)
+        self.assertEqual(min_pts_default, 2)
+
+        for bad_eps in (0, -1.5, math.nan, math.inf, True, False):
+            with self.assertRaises(ValueError):
+                normalize_dbscan_parameters(eps_km=bad_eps, min_samples=2)
+
+        for bad_min in (0, -2, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                normalize_dbscan_parameters(eps_km=3.0, min_samples=bad_min)  # type: ignore[arg-type]
+
+    def test_spatial_analysis_st_clusterdbscan_uses_three_positional_args_and_over(self) -> None:
+        service_path = BACKEND_DIR / "app" / "services" / "spatial_analysis_service.py"
+        tree = ast.parse(service_path.read_text(encoding="utf-8"), filename=str(service_path))
+
+        dbscan_calls: list[ast.Call] = []
+        over_parents: list[ast.Call] = []
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "ST_ClusterDBSCAN"
+            ):
+                dbscan_calls.append(node)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "over"
+                and isinstance(node.func.value, ast.Call)
+                and isinstance(node.func.value.func, ast.Attribute)
+                and node.func.value.func.attr == "ST_ClusterDBSCAN"
+            ):
+                over_parents.append(node)
+
+        self.assertEqual(len(dbscan_calls), 1, "Expected exactly one ST_ClusterDBSCAN call")
+        self.assertEqual(len(over_parents), 1, "ST_ClusterDBSCAN must be invoked as a window function via .over()")
+
+        call = dbscan_calls[0]
+        # SQLAlchemy ignores unknown kwargs on func.*; all 3 PostGIS args must be positional
+        self.assertEqual(len(call.args), 3, "ST_ClusterDBSCAN must pass (geom, eps, minpoints) positionally")
+        self.assertEqual(len(call.keywords), 0, "ST_ClusterDBSCAN must not pass eps/minpoints as kwargs")
+
+        # First argument must remain a geometry expression, never cast(..., Integer)
+        first_arg_src = ast.unparse(call.args[0])
+        self.assertNotIn("Integer", first_arg_src)
+        self.assertNotIn("cast(", first_arg_src)
+        # Second argument casts eps to Double, third casts minpoints to Integer
+        self.assertIn("Double", ast.unparse(call.args[1]))
+        self.assertIn("Integer", ast.unparse(call.args[2]))
 
 
 if __name__ == "__main__":

@@ -511,3 +511,234 @@ def test_conflict_prediction_horizon_hours_query_validation(client, auth_headers
             ), f"Unexpected 422 payload: {err_body}"
 
 
+def test_postgis_st_clusterdbscan_query_compiles_with_three_positional_arguments():
+    """Regression test: PostGIS ST_ClusterDBSCAN must compile with 3 positional arguments
+    (geometry, double precision, integer) and OVER (), never a 1-arg call or Integer-cast geom.
+    """
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.sql.elements import Label, Over
+
+    from app.services.spatial_analysis_service import (
+        build_incident_dbscan_query,
+        cluster_incident_hotspots,
+    )
+
+    pg_dialect = postgresql.dialect()
+    inc_id_1 = uuid.uuid4()
+    inc_id_2 = uuid.uuid4()
+    inc_id_3 = uuid.uuid4()
+
+    stmt = build_incident_dbscan_query(
+        [inc_id_1, inc_id_2, inc_id_3],
+        eps_km=3.5,
+        min_samples=2,
+    )
+
+    # 1. Inspect the SQLAlchemy expression AST directly
+    selected_cols = list(stmt.selected_columns)
+    assert len(selected_cols) == 2
+    cluster_col = selected_cols[1]
+    assert isinstance(cluster_col, Label)
+    assert cluster_col.name == "cluster_id"
+    assert isinstance(cluster_col.element, Over)
+
+    dbscan_fn = cluster_col.element.element
+    assert dbscan_fn.name.lower() == "st_clusterdbscan"
+    clauses = list(dbscan_fn.clauses)
+    assert len(clauses) == 3, f"Expected 3 positional args (geom, eps, minpoints), got {len(clauses)}"
+
+    # 2. Verify compiled SQL for each argument under PostgreSQL dialect
+    geom_sql = str(clauses[0].compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True}))
+    eps_sql = str(clauses[1].compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True}))
+    minpts_sql = str(clauses[2].compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True}))
+    expr_sql = str(
+        cluster_col.element.compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True})
+    )
+
+    assert geom_sql == "ST_Transform(incidents.geom, 3857)"
+    assert "INTEGER" not in geom_sql.upper()
+    assert "CAST(" not in geom_sql.upper()
+    assert eps_sql == "CAST(3500.0 AS DOUBLE PRECISION)"
+    assert minpts_sql == "CAST(2 AS INTEGER)"
+    assert (
+        expr_sql
+        == "ST_ClusterDBSCAN(ST_Transform(incidents.geom, 3857), CAST(3500.0 AS DOUBLE PRECISION), CAST(2 AS INTEGER)) OVER ()"
+    )
+
+    # 3. Verify full parameterized SELECT compiles cleanly for PostgreSQL
+    compiled_stmt = stmt.compile(dialect=pg_dialect)
+    full_sql = str(compiled_stmt)
+    assert "ST_ClusterDBSCAN(" in full_sql
+    assert "AS DOUBLE PRECISION" in full_sql
+    assert "AS INTEGER" in full_sql
+    assert "OVER ()" in full_sql
+    assert "CAST(incidents.geom AS INTEGER)" not in full_sql
+    assert "CAST(ST_Transform(" not in full_sql
+
+    # 4. Verify cluster_incident_hotspots executes this query on PostgreSQL sessions & maps NULL -> -1
+    captured_stmts = []
+
+    class _FakePgBind:
+        dialect = pg_dialect
+
+    class _FakeResult:
+        def all(self):
+            return [(inc_id_1, 0), (inc_id_2, 0), (inc_id_3, None)]
+
+    class _FakePgSession:
+        def get_bind(self):
+            return _FakePgBind()
+
+        def execute(self, executed_stmt):
+            captured_stmts.append(executed_stmt)
+            return _FakeResult()
+
+    class _StubIncident:
+        def __init__(self, inc_id: uuid.UUID, lat: float, lng: float):
+            self.id = inc_id
+            self.latitude = lat
+            self.longitude = lng
+
+    result = cluster_incident_hotspots(
+        _FakePgSession(),  # type: ignore[arg-type]
+        [
+            _StubIncident(inc_id_1, 28.485, 80.582),  # type: ignore[list-item]
+            _StubIncident(inc_id_2, 28.487, 80.584),  # type: ignore[list-item]
+            _StubIncident(inc_id_3, 29.250, 81.400),  # type: ignore[list-item]
+        ],
+        eps_km=3.5,
+        min_samples=2,
+    )
+    assert len(captured_stmts) == 1
+    executed_sql = str(captured_stmts[0].compile(dialect=pg_dialect))
+    assert "ST_ClusterDBSCAN(" in executed_sql
+    assert "AS DOUBLE PRECISION" in executed_sql
+    assert "OVER ()" in executed_sql
+    assert result == {str(inc_id_1): 0, str(inc_id_2): 0, str(inc_id_3): -1}
+
+
+def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Exercises incident hotspot clustering (live PostGIS ST_ClusterDBSCAN when TEST_DATABASE_URL
+    is PostgreSQL, or Python DBSCAN fallback on SQLite) and all four conflict-prediction GET routes.
+    """
+    from app.core.database import is_postgres_backend
+    from app.services.spatial import make_point_geom
+    from app.services.spatial_analysis_service import cluster_incident_hotspots
+
+    is_pg = is_postgres_backend(db_session)
+    now = datetime.now(timezone.utc)
+
+    village = Village(
+        name=f"Katarniaghat Edge {uuid.uuid4().hex[:4].upper()}",
+        district="Bahraich",
+        forest_range="Katarniaghat Buffer",
+        population=1250,
+        households=240,
+        forest_distance_km=1.2,
+        latitude=28.332,
+        longitude=81.124,
+        geom=make_point_geom(28.332, 81.124, is_pg),
+        risk_level="High",
+        risk_score=70,
+        active_solar_fence=True,
+        fence_status="Active",
+        assigned_rrt="Katarniaghat RRT-1",
+        emergency_contact="+91-5252-000100",
+    )
+    db_session.add(village)
+    db_session.flush()
+
+    # Two nearby incidents (~0.4 km apart -> cluster) and one distant outlier (~95 km away -> noise -1)
+    inc_a = Incident(
+        incident_code=f"INC-DBSCAN-A-{uuid.uuid4().hex[:5].upper()}",
+        species="Bengal Tiger",
+        date_time=now - timedelta(days=1),
+        latitude=28.331,
+        longitude=81.123,
+        geom=make_point_geom(28.331, 81.123, is_pg),
+        village_id=village.id,
+        village=village.name,
+        district="Bahraich",
+        forest_range="Katarniaghat Buffer",
+        incident_type="Livestock Depredation",
+        severity="High",
+        status="Verified",
+        description="Nearby cluster point A.",
+        reported_by="Range Forest Officer",
+    )
+    inc_b = Incident(
+        incident_code=f"INC-DBSCAN-B-{uuid.uuid4().hex[:5].upper()}",
+        species="Bengal Tiger",
+        date_time=now - timedelta(days=2),
+        latitude=28.334,
+        longitude=81.126,
+        geom=make_point_geom(28.334, 81.126, is_pg),
+        village_id=village.id,
+        village=village.name,
+        district="Bahraich",
+        forest_range="Katarniaghat Buffer",
+        incident_type="Livestock Depredation",
+        severity="Critical",
+        status="Verified",
+        description="Nearby cluster point B.",
+        reported_by="Range Forest Officer",
+    )
+    inc_far = Incident(
+        incident_code=f"INC-DBSCAN-C-{uuid.uuid4().hex[:5].upper()}",
+        species="Bengal Tiger",
+        date_time=now - timedelta(days=3),
+        latitude=27.550,
+        longitude=80.650,
+        geom=make_point_geom(27.550, 80.650, is_pg),
+        village_id=None,
+        village="Distant Outlier Sector",
+        district="Sitapur",
+        forest_range="Distant Range",
+        incident_type="Sighting Report",
+        severity="Low",
+        status="Reported",
+        description="Isolated outlier far outside 3.5 km DBSCAN eps.",
+        reported_by="Beat Guard",
+    )
+    db_session.add_all([inc_a, inc_b, inc_far])
+    db_session.commit()
+
+    clusters = cluster_incident_hotspots(
+        db_session, [inc_a, inc_b, inc_far], eps_km=3.5, min_samples=2
+    )
+    assert clusters[str(inc_a.id)] >= 0
+    assert clusters[str(inc_a.id)] == clusters[str(inc_b.id)]
+    assert clusters[str(inc_far.id)] == -1
+
+    # Verify all four conflict-prediction GET endpoints succeed cleanly
+    forecast_res = client.get(
+        "/api/v1/conflict-prediction/forecast?horizon_hours=24&species=Bengal%20Tiger&include_overlays=true",
+    )
+    assert forecast_res.status_code == 200, forecast_res.text
+    forecast_body = forecast_res.json()
+    assert len(forecast_body["risk_zones"]) >= 1
+    zone_id = forecast_body["risk_zones"][0]["zone_id"]
+
+    zones_res = client.get(
+        "/api/v1/conflict-prediction/risk-zones?horizon_hours=48&species=Bengal%20Tiger",
+    )
+    assert zones_res.status_code == 200, zones_res.text
+    assert zones_res.json()["total"] >= 1
+
+    detail_res = client.get(
+        f"/api/v1/conflict-prediction/risk-zones/{zone_id}?horizon_hours=72&species=Bengal%20Tiger",
+    )
+    assert detail_res.status_code == 200, detail_res.text
+    assert detail_res.json()["zone"]["zone_id"] == zone_id
+
+    patrols_res = client.get(
+        "/api/v1/conflict-prediction/patrol-recommendations?horizon_hours=24&species=Bengal%20Tiger",
+    )
+    assert patrols_res.status_code == 200, patrols_res.text
+    assert "items" in patrols_res.json()
+
+
+

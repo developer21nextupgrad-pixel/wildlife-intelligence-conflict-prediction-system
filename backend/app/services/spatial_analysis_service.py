@@ -11,8 +11,9 @@ from datetime import datetime
 from typing import Any
 
 from geoalchemy2 import Geography
-from sqlalchemy import cast, func, select
+from sqlalchemy import Double, Integer, cast, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Select
 
 from app.core.database import is_postgres_backend
 from app.models import Incident, Sighting, Village
@@ -20,7 +21,15 @@ from app.services.spatial_algorithms import (
     cluster_spatial_points_dbscan,
     haversine_km,
     is_valid_coordinate,
+    normalize_dbscan_parameters,
 )
+
+# Incident hotspot clustering defaults aligned with WICPS spatial analysis (conflict prediction
+# passes eps_km=3.5, min_samples=2). Geometries are stored in EPSG:4326 and projected to EPSG:3857
+# (meters) before invoking PostGIS ST_ClusterDBSCAN(geometry, eps double precision, minpoints integer).
+DEFAULT_HOTSPOT_DBSCAN_EPS_KM: float = 3.0
+DEFAULT_HOTSPOT_DBSCAN_MIN_POINTS: int = 2
+METRIC_PROJECTION_SRID: int = 3857
 
 
 def query_incidents_within_radius(
@@ -151,14 +160,48 @@ def find_nearest_village_from_list(
     return best_v, (round(best_dist, 3) if best_dist is not None else None)
 
 
+def build_incident_dbscan_query(
+    incident_ids: list[Any],
+    *,
+    eps_km: float = DEFAULT_HOTSPOT_DBSCAN_EPS_KM,
+    min_samples: int = DEFAULT_HOTSPOT_DBSCAN_MIN_POINTS,
+) -> Select:
+    """Builds the PostGIS ST_ClusterDBSCAN window query for incident hotspot clustering.
+
+    PostGIS signature:
+        ST_ClusterDBSCAN(geometry, eps double precision, minpoints integer) OVER ()
+
+    All three arguments are passed positionally to `func.ST_ClusterDBSCAN` (SQLAlchemy
+    ignores unknown keyword arguments such as `eps=`/`minpoints=` on `func.*`, which
+    previously emitted an invalid 1-argument `ST_ClusterDBSCAN(geometry)` call).
+    `Incident.geom` (EPSG:4326 POINT) is projected to EPSG:3857 meters via `ST_Transform`
+    so the first argument remains a PostGIS geometry value and is never cast to INTEGER.
+    """
+    eps_meters, min_points = normalize_dbscan_parameters(
+        eps_km=eps_km, min_samples=min_samples
+    )
+    geom_3857 = func.ST_Transform(Incident.geom, METRIC_PROJECTION_SRID)
+    cluster_expr = (
+        func.ST_ClusterDBSCAN(
+            geom_3857,
+            cast(eps_meters, Double),
+            cast(min_points, Integer),
+        )
+        .over()
+        .label("cluster_id")
+    )
+    return select(Incident.id, cluster_expr).where(Incident.id.in_(incident_ids))
+
+
 def cluster_incident_hotspots(
     db: Session,
     incidents: list[Incident],
     *,
-    eps_km: float = 3.0,
-    min_samples: int = 2,
+    eps_km: float = DEFAULT_HOTSPOT_DBSCAN_EPS_KM,
+    min_samples: int = DEFAULT_HOTSPOT_DBSCAN_MIN_POINTS,
 ) -> dict[str, int]:
     """Clusters incident locations using PostGIS ST_ClusterDBSCAN on PostgreSQL, else Python DBSCAN."""
+    normalize_dbscan_parameters(eps_km=eps_km, min_samples=min_samples)
     valid_incidents = [
         inc for inc in incidents if is_valid_coordinate(inc.latitude, inc.longitude)
     ]
@@ -167,14 +210,10 @@ def cluster_incident_hotspots(
 
     if is_postgres_backend(db):
         inc_ids = [inc.id for inc in valid_incidents]
-        # ST_ClusterDBSCAN over transformed EPSG:3857 metric geometry (meters)
-        geom_3857 = func.ST_Transform(Incident.geom, 3857)
-        cluster_expr = func.ST_ClusterDBSCAN(
-            geom_3857, eps=float(eps_km) * 1000.0, minpoints=int(min_samples)
-        ).over()
-        rows = db.execute(
-            select(Incident.id, cluster_expr).where(Incident.id.in_(inc_ids))
-        ).all()
+        stmt = build_incident_dbscan_query(
+            inc_ids, eps_km=eps_km, min_samples=min_samples
+        )
+        rows = db.execute(stmt).all()
         return {str(row[0]): (int(row[1]) if row[1] is not None else -1) for row in rows}
 
     coords = [(float(inc.latitude), float(inc.longitude)) for inc in valid_incidents]

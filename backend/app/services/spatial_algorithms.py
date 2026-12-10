@@ -464,6 +464,31 @@ def estimate_movement_states_hmm(
     }
 
 
+def normalize_dbscan_parameters(
+    *,
+    eps_km: float = 3.0,
+    min_samples: int = 2,
+) -> tuple[float, int]:
+    """Validates and converts kilometer-based DBSCAN thresholds to PostGIS (eps_meters, minpoints).
+
+    PostGIS `ST_ClusterDBSCAN(geometry, eps double precision, minpoints integer)` expects
+    a positive double-precision distance in the geometry's units (meters in EPSG:3857)
+    and a positive integer `minpoints`.
+    """
+    if isinstance(eps_km, bool) or not isinstance(eps_km, (int, float)) or not math.isfinite(float(eps_km)):
+        raise ValueError("eps_km must be a finite positive number.")
+    eps_meters = float(eps_km) * 1000.0
+    if eps_meters <= 0.0:
+        raise ValueError("eps_km must be positive.")
+
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int):
+        raise ValueError("min_samples must be an integer >= 1.")
+    if min_samples < 1:
+        raise ValueError("min_samples must be at least 1.")
+
+    return eps_meters, int(min_samples)
+
+
 def cluster_spatial_points_dbscan(
     points: Sequence[tuple[float, float]],
     *,
@@ -471,6 +496,7 @@ def cluster_spatial_points_dbscan(
     min_samples: int = 2,
 ) -> list[int]:
     """Deterministic haversine DBSCAN returning cluster labels (-1 = noise)."""
+    normalize_dbscan_parameters(eps_km=eps_km, min_samples=min_samples)
     n = len(points)
     if n == 0:
         return []
