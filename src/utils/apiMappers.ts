@@ -1,8 +1,18 @@
 import {
+  AlertAuditLog,
   AlertDeliveryAttemptRecord,
+  AlertDeliveryRecord,
+  AlertDetailBundle,
+  AlertGenerateResult,
+  AlertLifecycleStatus,
   AlertNotification,
+  AlertNotifyResult,
+  AlertRecommendation,
   AlertRuleCreateInput,
   AlertRuleRecord,
+  AlertSeverity,
+  AlertSourceType,
+  AlertSummary,
   AnimalBoundingBox,
   AnimalDetectionItem,
   AnimalDetectionRecord,
@@ -12,6 +22,8 @@ import {
   AnimalIdentitySummary,
   AnimalMergeResult,
   AnimalSighting,
+  InAppNotification,
+  NotificationChannelStatus,
   CameraProtocol,
   CameraStatus,
   CameraZoneType,
@@ -92,14 +104,68 @@ export interface ApiSightingDto {
   updated_at?: string;
 }
 
+export interface ApiAlertRecommendationDto {
+  action_key: string;
+  category: string;
+  title: string;
+  description: string;
+  priority: 'Critical' | 'High' | 'Medium' | 'Low';
+  advisory_only: boolean;
+  auto_dispatched: boolean;
+  evidence_basis?: string | null;
+}
+
+export interface ApiAlertAuditLogDto {
+  id: string;
+  alert_id: string;
+  action: string;
+  from_status?: string | null;
+  to_status?: string | null;
+  actor_name: string;
+  actor_role?: string | null;
+  acted_by_user_id?: string | null;
+  note?: string | null;
+  metadata_json?: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface ApiAlertDeliveryDto {
+  id: string;
+  alert_id: string;
+  officer_id?: string | null;
+  recipient_user_id?: string | null;
+  officer_name: string;
+  channel: string;
+  provider_name?: string | null;
+  routing_basis: string;
+  distance_km?: number | null;
+  status: string;
+  attempt_number: number;
+  dedup_key?: string | null;
+  error_code?: string | null;
+  detail?: string | null;
+  read_at?: string | null;
+  attempted_at: string;
+}
+
+export interface ApiNotificationChannelStatusDto {
+  channel: 'in_app' | 'whatsapp' | 'sms';
+  enabled: boolean;
+  configured: boolean;
+  status: 'ready' | 'disabled' | 'configuration_required';
+  provider_name: string;
+  detail: string;
+}
+
 export interface ApiAlertDto {
   id: string;
   title: string;
   message: string;
-  severity: IncidentSeverity;
+  severity: AlertSeverity;
   species: SpeciesType;
   affected_village: string;
   district: string;
+  forest_range?: string | null;
   latitude: number;
   longitude: number;
   alert_time: string;
@@ -108,10 +174,96 @@ export interface ApiAlertDto {
   acknowledged_by?: string | null;
   acknowledged_at?: string | null;
   assigned_officer?: string | null;
+  assigned_officer_id?: string | null;
+  assigned_at?: string | null;
+  assigned_by?: string | null;
   response_status: AlertNotification['responseStatus'];
+  lifecycle_status?: AlertLifecycleStatus | string | null;
+  source_type?: AlertSourceType | string | null;
+  risk_zone_id?: string | null;
+  prediction_zone_ref?: string | null;
+  risk_score?: number | null;
+  is_heuristic_score?: boolean;
+  forecast_horizon_hours?: number | null;
+  prediction_timestamp?: string | null;
+  scoring_version?: string | null;
+  supporting_evidence_json?: Record<string, unknown> | null;
+  recommended_actions_json?: ApiAlertRecommendationDto[] | null;
+  dedup_key?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  resolution_notes?: string | null;
+  updated_by?: string | null;
+  risk_reason?: string | null;
   is_demo: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface ApiAlertDetailDto {
+  alert: ApiAlertDto;
+  allowed_transitions: AlertLifecycleStatus[];
+  recommendations: ApiAlertRecommendationDto[];
+  advisory_notice: string;
+  audit_logs: ApiAlertAuditLogDto[];
+  deliveries: ApiAlertDeliveryDto[];
+  channel_status: ApiNotificationChannelStatusDto[];
+}
+
+export interface ApiAlertGenerateDto {
+  horizon_hours: number;
+  prediction_timestamp?: string | null;
+  scoring_version?: string | null;
+  evaluated_zones_count: number;
+  eligible_zones_count: number;
+  generated_count: number;
+  skipped_duplicates_count: number;
+  prediction_available: boolean;
+  advisory_notice: string;
+  status_message: string;
+  generated_alerts: ApiAlertDto[];
+  skipped_zone_refs: string[];
+}
+
+export interface ApiAlertSummaryDto {
+  total: number;
+  active_count: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+  by_lifecycle_status: Record<string, number>;
+  by_source_type: Record<string, number>;
+  prediction_generated_count: number;
+  unassigned_active_count: number;
+  unread_in_app_notifications: number;
+  channel_status: ApiNotificationChannelStatusDto[];
+}
+
+export interface ApiAlertNotifyDto {
+  alert_id: string;
+  dispatched_count: number;
+  skipped_duplicates_count: number;
+  failed_count: number;
+  unconfigured_count: number;
+  deliveries: ApiAlertDeliveryDto[];
+  channel_status: ApiNotificationChannelStatusDto[];
+}
+
+export interface ApiInAppNotificationDto {
+  delivery_id: string;
+  alert_id: string;
+  alert_title: string;
+  severity: string;
+  lifecycle_status: string;
+  species: string;
+  affected_village: string;
+  district: string;
+  recipient_name: string;
+  status: string;
+  detail?: string | null;
+  read_at?: string | null;
+  created_at: string;
 }
 
 export interface ApiPatrolDto {
@@ -388,6 +540,71 @@ export function mapSightingToUpdatePayload(
   return payload;
 }
 
+export function mapAlertRecommendationFromApi(
+  dto: ApiAlertRecommendationDto
+): AlertRecommendation {
+  return {
+    actionKey: dto.action_key,
+    category: dto.category,
+    title: dto.title,
+    description: dto.description,
+    priority: dto.priority,
+    advisoryOnly: dto.advisory_only ?? true,
+    autoDispatched: dto.auto_dispatched ?? false,
+    evidenceBasis: dto.evidence_basis ?? undefined,
+  };
+}
+
+export function mapAlertAuditLogFromApi(dto: ApiAlertAuditLogDto): AlertAuditLog {
+  return {
+    id: dto.id,
+    alertId: dto.alert_id,
+    action: dto.action,
+    fromStatus: dto.from_status ?? null,
+    toStatus: dto.to_status ?? null,
+    actorName: dto.actor_name,
+    actorRole: dto.actor_role ?? null,
+    actedByUserId: dto.acted_by_user_id ?? null,
+    note: dto.note ?? null,
+    metadata: dto.metadata_json ?? null,
+    createdAt: dto.created_at,
+  };
+}
+
+export function mapAlertDeliveryFromApi(dto: ApiAlertDeliveryDto): AlertDeliveryRecord {
+  return {
+    id: dto.id,
+    alertId: dto.alert_id,
+    officerId: dto.officer_id ?? null,
+    recipientUserId: dto.recipient_user_id ?? null,
+    officerName: dto.officer_name,
+    channel: dto.channel,
+    providerName: dto.provider_name ?? null,
+    routingBasis: dto.routing_basis,
+    distanceKm: dto.distance_km ?? null,
+    status: dto.status,
+    attemptNumber: dto.attempt_number,
+    dedupKey: dto.dedup_key ?? null,
+    errorCode: dto.error_code ?? null,
+    detail: dto.detail ?? null,
+    readAt: dto.read_at ?? null,
+    attemptedAt: dto.attempted_at,
+  };
+}
+
+export function mapNotificationChannelStatusFromApi(
+  dto: ApiNotificationChannelStatusDto
+): NotificationChannelStatus {
+  return {
+    channel: dto.channel,
+    enabled: dto.enabled,
+    configured: dto.configured,
+    status: dto.status,
+    providerName: dto.provider_name,
+    detail: dto.detail,
+  };
+}
+
 export function mapAlertFromApi(dto: ApiAlertDto): AlertNotification {
   return {
     id: dto.id,
@@ -397,6 +614,7 @@ export function mapAlertFromApi(dto: ApiAlertDto): AlertNotification {
     species: dto.species,
     affectedVillage: dto.affected_village,
     district: dto.district,
+    forestRange: dto.forest_range ?? undefined,
     coordinates: [dto.latitude, dto.longitude],
     alertTime: dto.alert_time,
     triggeredAt: dto.triggered_at,
@@ -404,17 +622,115 @@ export function mapAlertFromApi(dto: ApiAlertDto): AlertNotification {
     acknowledgedBy: dto.acknowledged_by ?? undefined,
     acknowledgedAt: dto.acknowledged_at ?? undefined,
     assignedOfficer: dto.assigned_officer ?? undefined,
+    assignedOfficerId: dto.assigned_officer_id ?? undefined,
+    assignedAt: dto.assigned_at ?? undefined,
+    assignedBy: dto.assigned_by ?? undefined,
     responseStatus: dto.response_status,
+    lifecycleStatus: (dto.lifecycle_status as AlertLifecycleStatus | undefined) ?? undefined,
+    sourceType: (dto.source_type as AlertSourceType | undefined) ?? undefined,
+    riskZoneId: dto.risk_zone_id ?? undefined,
+    predictionZoneRef: dto.prediction_zone_ref ?? undefined,
+    riskScore: dto.risk_score ?? null,
+    isHeuristicScore: dto.is_heuristic_score ?? true,
+    forecastHorizonHours: dto.forecast_horizon_hours ?? null,
+    predictionTimestamp: dto.prediction_timestamp ?? undefined,
+    scoringVersion: dto.scoring_version ?? undefined,
+    supportingEvidence: dto.supporting_evidence_json ?? null,
+    recommendedActions: Array.isArray(dto.recommended_actions_json)
+      ? dto.recommended_actions_json.map(mapAlertRecommendationFromApi)
+      : undefined,
+    dedupKey: dto.dedup_key ?? undefined,
+    resolvedAt: dto.resolved_at ?? undefined,
+    resolvedBy: dto.resolved_by ?? undefined,
+    resolutionNotes: dto.resolution_notes ?? undefined,
+    updatedBy: dto.updated_by ?? undefined,
+    riskReason: dto.risk_reason ?? undefined,
     isDemo: dto.is_demo,
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };
 }
 
+export function mapAlertDetailFromApi(dto: ApiAlertDetailDto): AlertDetailBundle {
+  return {
+    alert: mapAlertFromApi(dto.alert),
+    allowedTransitions: dto.allowed_transitions || [],
+    recommendations: (dto.recommendations || []).map(mapAlertRecommendationFromApi),
+    advisoryNotice: dto.advisory_notice,
+    auditLogs: (dto.audit_logs || []).map(mapAlertAuditLogFromApi),
+    deliveries: (dto.deliveries || []).map(mapAlertDeliveryFromApi),
+    channelStatus: (dto.channel_status || []).map(mapNotificationChannelStatusFromApi),
+  };
+}
+
+export function mapAlertGenerateFromApi(dto: ApiAlertGenerateDto): AlertGenerateResult {
+  return {
+    horizonHours: dto.horizon_hours,
+    predictionTimestamp: dto.prediction_timestamp ?? null,
+    scoringVersion: dto.scoring_version ?? null,
+    evaluatedZonesCount: dto.evaluated_zones_count,
+    eligibleZonesCount: dto.eligible_zones_count,
+    generatedCount: dto.generated_count,
+    skippedDuplicatesCount: dto.skipped_duplicates_count,
+    predictionAvailable: dto.prediction_available,
+    advisoryNotice: dto.advisory_notice,
+    statusMessage: dto.status_message,
+    generatedAlerts: (dto.generated_alerts || []).map(mapAlertFromApi),
+    skippedZoneRefs: dto.skipped_zone_refs || [],
+  };
+}
+
+export function mapAlertSummaryFromApi(dto: ApiAlertSummaryDto): AlertSummary {
+  return {
+    total: dto.total,
+    activeCount: dto.active_count,
+    criticalCount: dto.critical_count,
+    highCount: dto.high_count,
+    mediumCount: dto.medium_count,
+    lowCount: dto.low_count,
+    byLifecycleStatus: dto.by_lifecycle_status || {},
+    bySourceType: dto.by_source_type || {},
+    predictionGeneratedCount: dto.prediction_generated_count,
+    unassignedActiveCount: dto.unassigned_active_count,
+    unreadInAppNotifications: dto.unread_in_app_notifications,
+    channelStatus: (dto.channel_status || []).map(mapNotificationChannelStatusFromApi),
+  };
+}
+
+export function mapAlertNotifyFromApi(dto: ApiAlertNotifyDto): AlertNotifyResult {
+  return {
+    alertId: dto.alert_id,
+    dispatchedCount: dto.dispatched_count,
+    skippedDuplicatesCount: dto.skipped_duplicates_count,
+    failedCount: dto.failed_count,
+    unconfiguredCount: dto.unconfigured_count,
+    deliveries: (dto.deliveries || []).map(mapAlertDeliveryFromApi),
+    channelStatus: (dto.channel_status || []).map(mapNotificationChannelStatusFromApi),
+  };
+}
+
+export function mapInAppNotificationFromApi(dto: ApiInAppNotificationDto): InAppNotification {
+  return {
+    deliveryId: dto.delivery_id,
+    alertId: dto.alert_id,
+    alertTitle: dto.alert_title,
+    severity: dto.severity,
+    lifecycleStatus: dto.lifecycle_status,
+    species: dto.species,
+    affectedVillage: dto.affected_village,
+    district: dto.district,
+    recipientName: dto.recipient_name,
+    status: dto.status,
+    detail: dto.detail ?? null,
+    readAt: dto.read_at ?? null,
+    createdAt: dto.created_at,
+  };
+}
+
 export interface AlertUpsertInput {
   title: string;
   message: string;
-  severity: IncidentSeverity;
+  severity: AlertSeverity;
   species: SpeciesType;
   affectedVillage: string;
   district: string;

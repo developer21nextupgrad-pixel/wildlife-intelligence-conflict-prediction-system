@@ -1,0 +1,409 @@
+"""Comprehensive tests for WICPS Phase 3: Alert & Decision Engine."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+import uuid
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.models import (
+    Alert,
+    AlertAuditLog,
+    AlertDeliveryAttempt,
+    ForestOfficer,
+    Incident,
+    Patrol,
+    RiskZone,
+    Sighting,
+    Village,
+)
+from app.services.alert_decision_engine import dispatch_alert_notifications
+from app.services.spatial import make_point_geom
+from tests.conftest import make_test_settings
+
+
+def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOfficer]:
+    now = datetime.now(timezone.utc)
+    village = Village(
+        name="Dudhwa Buffer Village",
+        district="Dudhwa Division",
+        forest_range="Gauriphanta Range",
+        population=1800,
+        households=360,
+        forest_distance_km=0.6,
+        latitude=28.501,
+        longitude=80.651,
+        geom=make_point_geom(28.501, 80.651, False),
+        risk_level="Critical",
+        risk_score=88,
+        active_solar_fence=True,
+        fence_status="Breached",
+        assigned_rrt="Dudhwa RRT Alpha",
+        emergency_contact="+91-0000000000",
+        recent_incidents_30d=4,
+    )
+    db.add(village)
+    db.flush()
+
+    zone = RiskZone(
+        name="Gauriphanta Corridor Sector 2",
+        district="Dudhwa Division",
+        forest_range="Gauriphanta Range",
+        village_id=village.id,
+        risk_level="Critical",
+        risk_score=86,
+        dominant_species="Bengal Tiger",
+        center_lat=28.502,
+        center_lng=80.652,
+        polygon_coordinates=[[28.49, 80.64], [28.51, 80.64], [28.51, 80.66], [28.49, 80.66]],
+        active_alert_count=0,
+        primary_risk_factor="Repeated nocturnal boundary crossings near settlement",
+    )
+    db.add(zone)
+
+    for idx in range(4):
+        db.add(
+            Incident(
+                incident_code=f"INC-P3-{idx + 1}",
+                species="Bengal Tiger",
+                date_time=now - timedelta(hours=6 + idx * 12),
+                latitude=28.502 + idx * 0.001,
+                longitude=80.652 + idx * 0.001,
+                village_id=village.id,
+                village=village.name,
+                district="Dudhwa Division",
+                forest_range="Gauriphanta Range",
+                incident_type="Livestock Predation",
+                severity="Critical" if idx < 2 else "High",
+                human_injury="None",
+                human_injuries_count=0,
+                livestock_loss_count=1,
+                crop_damage_estimated_acres=0.0,
+                description="Verified corridor conflict event.",
+                status="Verified",
+                reported_by="Beat Guard",
+            )
+        )
+
+    for idx in range(3):
+        db.add(
+            Sighting(
+                sighting_code=f"SGT-P3-{idx + 1}",
+                species="Bengal Tiger",
+                timestamp=now - timedelta(hours=2 + idx * 4),
+                latitude=28.5025,
+                longitude=80.6525,
+                location_name="Gauriphanta Edge Track",
+                district="Dudhwa Division",
+                forest_range="Gauriphanta Range",
+                herd_size=1,
+                movement_direction="East",
+                bearing_degrees=90,
+                behavior="Moving towards village",
+                juveniles_present=False,
+                observation_details="Camera trap and guard visual confirmation.",
+                observer_name="Guard Ramesh",
+                observer_role="Beat Guard",
+                verified_by_forest_guard=True,
+            )
+        )
+
+    officer = ForestOfficer(
+        name="RFO Ananya Verma",
+        badge_number="UPFD-RFO-301",
+        role="Range Forest Officer",
+        forest_range="Gauriphanta Range",
+        district="Dudhwa Division",
+        latitude=28.505,
+        longitude=80.655,
+        whatsapp_opt_in=True,
+        sms_opt_in=True,
+        duty_status="On Duty",
+        on_duty=True,
+        notification_enabled=True,
+    )
+    db.add(officer)
+    db.commit()
+    db.refresh(zone)
+    db.refresh(officer)
+    return zone, officer
+
+
+def test_generate_alerts_for_high_and_critical_zones_and_prevent_duplicates(
+    operator_client: TestClient,
+    db_session: Session,
+) -> None:
+    zone, _officer = _seed_high_risk_prediction_world(db_session)
+    patrols_before = len(list(db_session.scalars(select(Patrol)).all()))
+
+    resp1 = operator_client.post(
+        "/api/v1/alerts/generate-from-prediction",
+        json={"horizon_hours": 24, "min_severity": "High", "notify_channels": ["in_app"]},
+    )
+    assert resp1.status_code == 200, resp1.text
+    body1 = resp1.json()
+    assert body1["prediction_available"] is True
+    assert body1["generated_count"] >= 1
+    assert body1["skipped_duplicates_count"] == 0
+    assert "not calibrated probabilities" in body1["advisory_notice"].lower()
+
+    alert = body1["generated_alerts"][0]
+    assert alert["severity"] in {"High", "Critical"}
+    assert alert["lifecycle_status"] == "New"
+    assert alert["source_type"] == "conflict_prediction"
+    assert alert["is_heuristic_score"] is True
+    assert alert["risk_score"] is not None
+    assert alert["forecast_horizon_hours"] == 24
+    assert alert["risk_zone_id"] == str(zone.id)
+    assert "not a calibrated probability or confirmed wildlife attack" in alert["message"].lower()
+    assert isinstance(alert["recommended_actions_json"], list)
+    assert len(alert["recommended_actions_json"]) >= 2
+    assert all(rec["advisory_only"] is True and rec["auto_dispatched"] is False for rec in alert["recommended_actions_json"])
+
+    # Safety invariant: Patrols table MUST NOT be mutated by alert generation
+    patrols_after = len(list(db_session.scalars(select(Patrol)).all()))
+    assert patrols_after == patrols_before
+
+    # Duplicate prevention on immediate second run
+    resp2 = operator_client.post(
+        "/api/v1/alerts/generate-from-prediction",
+        json={"horizon_hours": 24, "min_severity": "High", "notify_channels": ["in_app"]},
+    )
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["generated_count"] == 0
+    assert body2["skipped_duplicates_count"] == body1["generated_count"]
+
+
+def test_missing_or_empty_prediction_data_handled_safely(operator_client: TestClient) -> None:
+    resp = operator_client.post(
+        "/api/v1/alerts/generate-from-prediction",
+        json={"horizon_hours": 48, "min_severity": "High"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["generated_count"] == 0
+    assert data["evaluated_zones_count"] == 0
+    assert data["prediction_available"] is True
+
+    # Simulate unexpected failure inside conflict prediction service
+    with patch(
+        "app.services.alert_decision_engine.generate_conflict_forecast",
+        side_effect=RuntimeError("Forecast engine temporarily unavailable"),
+    ):
+        err_resp = operator_client.post(
+            "/api/v1/alerts/generate-from-prediction",
+            json={"horizon_hours": 24, "min_severity": "High"},
+        )
+        assert err_resp.status_code == 200
+        err_data = err_resp.json()
+        assert err_data["prediction_available"] is False
+        assert err_data["generated_count"] == 0
+
+
+def test_lifecycle_transitions_rbac_audit_and_invalid_transition_rejection(
+    operator_client: TestClient,
+    reviewer_client: TestClient,
+    db_session: Session,
+) -> None:
+    _zone, officer = _seed_high_risk_prediction_world(db_session)
+
+    # Create alert via prediction engine
+    gen = operator_client.post(
+        "/api/v1/alerts/generate-from-prediction",
+        json={"horizon_hours": 24, "min_severity": "High"},
+    )
+    alert_id = gen.json()["generated_alerts"][0]["id"]
+
+    # Invalid direct jump New -> Resolved must be rejected (HTTP 409)
+    bad_jump = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/transition",
+        json={"target_status": "Resolved", "note": "Skipping ack"},
+    )
+    assert bad_jump.status_code == 409
+
+    # Valid transition: Operator acknowledges alert (New -> Acknowledged)
+    ack = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/acknowledge",
+        json={"note": "Verified alert details at range desk."},
+    )
+    assert ack.status_code == 200
+    assert ack.json()["lifecycle_status"] == "Acknowledged"
+    assert ack.json()["acknowledged"] is True
+
+    # RBAC check: Operator cannot assign officer (403) or dismiss alert (403)
+    op_assign = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/assign",
+        json={"officer_id": str(officer.id)},
+    )
+    assert op_assign.status_code == 403
+
+    op_dismiss = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/transition",
+        json={"target_status": "Dismissed", "note": "Unauthorized dismiss attempt"},
+    )
+    assert op_dismiss.status_code == 403
+
+    # Reviewer assigns officer (Acknowledged -> Assigned)
+    rev_assign = reviewer_client.post(
+        f"/api/v1/alerts/{alert_id}/assign",
+        json={"officer_id": str(officer.id), "note": "Assigning range duty officer."},
+    )
+    assert rev_assign.status_code == 200
+    assert rev_assign.json()["lifecycle_status"] == "Assigned"
+    assert rev_assign.json()["assigned_officer_id"] == str(officer.id)
+    assert rev_assign.json()["assigned_officer"] == officer.name
+
+    # Assigned -> In Progress -> Resolved
+    in_prog = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/transition",
+        json={"target_status": "In Progress", "note": "Field verification underway."},
+    )
+    assert in_prog.status_code == 200
+    assert in_prog.json()["lifecycle_status"] == "In Progress"
+
+    resolved = operator_client.post(
+        f"/api/v1/alerts/{alert_id}/transition",
+        json={"target_status": "Resolved", "note": "Corridor verified clear."},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["lifecycle_status"] == "Resolved"
+    assert resolved.json()["resolved_by"] is not None
+
+    # Terminal state protection: Resolved -> In Progress must be rejected (409)
+    post_terminal = reviewer_client.post(
+        f"/api/v1/alerts/{alert_id}/transition",
+        json={"target_status": "In Progress"},
+    )
+    assert post_terminal.status_code == 409
+
+    # Audit history completeness check
+    detail = operator_client.get(f"/api/v1/alerts/{alert_id}/detail")
+    assert detail.status_code == 200
+    actions = [entry["action"] for entry in detail.json()["audit_logs"]]
+    assert "generated_from_prediction" in actions
+    assert "acknowledged" in actions
+    assert "assigned" in actions
+    assert "in_progress" in actions
+    assert "resolved" in actions
+
+
+def test_notification_deduplication_unconfigured_and_failure_recording(
+    reviewer_client: TestClient,
+    db_session: Session,
+) -> None:
+    _zone, officer = _seed_high_risk_prediction_world(db_session)
+    alert = Alert(
+        title="Notification Dedup Test Alert",
+        message="Advisory test alert.",
+        severity="High",
+        species="Bengal Tiger",
+        affected_village="Dudhwa Buffer Village",
+        district="Dudhwa Division",
+        forest_range="Gauriphanta Range",
+        latitude=28.502,
+        longitude=80.652,
+        geom=make_point_geom(28.502, 80.652, False),
+        alert_time="2026-12-09 10:00 UTC",
+        triggered_at=datetime.now(timezone.utc),
+        acknowledged=False,
+        response_status="Pending Dispatch",
+        lifecycle_status="New",
+        source_type="manual",
+        assigned_officer_id=officer.id,
+        assigned_officer=officer.name,
+    )
+    db_session.add(alert)
+    db_session.commit()
+    db_session.refresh(alert)
+
+    # First dispatch: in_app delivers, whatsapp & sms are honestly disabled
+    r1 = reviewer_client.post(
+        f"/api/v1/alerts/{alert.id}/notify",
+        json={"channels": ["in_app", "whatsapp", "sms"], "officer_ids": [str(officer.id)]},
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["dispatched_count"] == 1
+    assert d1["unconfigured_count"] == 2
+    assert d1["failed_count"] == 0
+
+    # Immediate duplicate dispatch must be deduplicated
+    r2 = reviewer_client.post(
+        f"/api/v1/alerts/{alert.id}/notify",
+        json={"channels": ["in_app", "whatsapp", "sms"], "officer_ids": [str(officer.id)]},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["dispatched_count"] == 0
+    assert d2["skipped_duplicates_count"] == 3
+
+    # Provider failure handling when configured URL fails SSRF/network check
+    failing_settings: Settings = make_test_settings(
+        whatsapp_provider_enabled=True,
+        whatsapp_api_url="http://127.0.0.1:9999/unsafe",  # Blocked by HTTPS/loopback guard
+        whatsapp_api_token="test-token-value",
+    )
+    fail_result = dispatch_alert_notifications(
+        db_session,
+        alert=alert,
+        channels=["whatsapp"],
+        officer_ids=[officer.id],
+        force_retry_failed=True,
+        settings=failing_settings,
+    )
+    db_session.commit()
+    assert fail_result["failed_count"] == 1
+    assert fail_result["deliveries"][0].status == "failed"
+    assert fail_result["deliveries"][0].error_code == "invalid_provider_url"
+
+
+def test_authentication_required_and_existing_alert_patrol_regression(
+    anon_client: TestClient,
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    # Unauthenticated requests must be rejected with 401
+    assert anon_client.get("/api/v1/alerts/summary").status_code == 401
+    assert anon_client.post("/api/v1/alerts/generate-from-prediction", json={"horizon_hours": 24}).status_code == 401
+
+    # Existing Alert CRUD (POST -> GET -> PUT -> DELETE) still works seamlessly
+    create_resp = client.post(
+        "/api/v1/alerts",
+        json={
+            "title": "Regression Test Alert",
+            "message": "Manual corridor advisory.",
+            "severity": "Medium",
+            "species": "Asian Elephant",
+            "affected_village": "Katerniaghat Village",
+            "district": "Katerniaghat Division",
+            "latitude": 28.33,
+            "longitude": 81.12,
+            "response_status": "Pending Dispatch",
+        },
+    )
+    assert create_resp.status_code == 201
+    created = create_resp.json()
+    assert created["lifecycle_status"] == "New"
+
+    # Audit log created on POST
+    logs = list(
+        db_session.scalars(
+            select(AlertAuditLog).where(AlertAuditLog.alert_id == uuid.UUID(created["id"]))
+        ).all()
+    )
+    assert len(logs) == 1
+    assert logs[0].action == "created"
+
+    # Existing Patrols API unaffected
+    patrols_resp = client.get("/api/v1/patrols")
+    assert patrols_resp.status_code == 200
+    assert "items" in patrols_resp.json()
+
+    del_resp = client.delete(f"/api/v1/alerts/{created['id']}")
+    assert del_resp.status_code == 200

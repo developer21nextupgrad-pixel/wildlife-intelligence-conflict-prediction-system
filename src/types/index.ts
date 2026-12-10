@@ -99,14 +99,82 @@ export interface VillageRiskProfile {
   isDemo?: boolean;
 }
 
+export type AlertSeverity = IncidentSeverity | 'Medium';
+
+export type AlertLifecycleStatus =
+  | 'New'
+  | 'Acknowledged'
+  | 'Assigned'
+  | 'In Progress'
+  | 'Resolved'
+  | 'Dismissed';
+
+export type AlertSourceType = 'manual' | 'detection_rule' | 'conflict_prediction';
+
+export type AlertNotificationChannel = 'in_app' | 'whatsapp' | 'sms';
+
+export interface AlertRecommendation {
+  actionKey: string;
+  category: string;
+  title: string;
+  description: string;
+  priority: 'Critical' | 'High' | 'Medium' | 'Low';
+  advisoryOnly: boolean;
+  autoDispatched: boolean;
+  evidenceBasis?: string;
+}
+
+export interface AlertAuditLog {
+  id: string;
+  alertId: string;
+  action: string;
+  fromStatus?: string | null;
+  toStatus?: string | null;
+  actorName: string;
+  actorRole?: string | null;
+  actedByUserId?: string | null;
+  note?: string | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface AlertDeliveryRecord {
+  id: string;
+  alertId: string;
+  officerId?: string | null;
+  recipientUserId?: string | null;
+  officerName: string;
+  channel: string;
+  providerName?: string | null;
+  routingBasis: string;
+  distanceKm?: number | null;
+  status: string;
+  attemptNumber: number;
+  dedupKey?: string | null;
+  errorCode?: string | null;
+  detail?: string | null;
+  readAt?: string | null;
+  attemptedAt: string;
+}
+
+export interface NotificationChannelStatus {
+  channel: AlertNotificationChannel;
+  enabled: boolean;
+  configured: boolean;
+  status: 'ready' | 'disabled' | 'configuration_required';
+  providerName: string;
+  detail: string;
+}
+
 export interface AlertNotification {
   id: string;
   title: string;
   message: string;
-  severity: IncidentSeverity;
+  severity: AlertSeverity;
   species: SpeciesType;
   affectedVillage: string;
   district: string;
+  forestRange?: string;
   coordinates: [number, number];
   alertTime: string;
   triggeredAt?: string;
@@ -114,10 +182,96 @@ export interface AlertNotification {
   acknowledgedBy?: string;
   acknowledgedAt?: string;
   assignedOfficer?: string;
+  assignedOfficerId?: string;
+  assignedAt?: string;
+  assignedBy?: string;
   responseStatus: 'Pending Dispatch' | 'RRT En Route' | 'On Scene' | 'Area Cleared' | 'False Alarm';
+  lifecycleStatus?: AlertLifecycleStatus;
+  sourceType?: AlertSourceType;
+  riskZoneId?: string;
+  predictionZoneRef?: string;
+  riskScore?: number | null;
+  isHeuristicScore?: boolean;
+  forecastHorizonHours?: number | null;
+  predictionTimestamp?: string;
+  scoringVersion?: string;
+  supportingEvidence?: Record<string, unknown> | null;
+  recommendedActions?: AlertRecommendation[];
+  dedupKey?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNotes?: string;
+  updatedBy?: string;
+  riskReason?: string;
   isDemo?: boolean;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface AlertDetailBundle {
+  alert: AlertNotification;
+  allowedTransitions: AlertLifecycleStatus[];
+  recommendations: AlertRecommendation[];
+  advisoryNotice: string;
+  auditLogs: AlertAuditLog[];
+  deliveries: AlertDeliveryRecord[];
+  channelStatus: NotificationChannelStatus[];
+}
+
+export interface AlertGenerateResult {
+  horizonHours: number;
+  predictionTimestamp?: string | null;
+  scoringVersion?: string | null;
+  evaluatedZonesCount: number;
+  eligibleZonesCount: number;
+  generatedCount: number;
+  skippedDuplicatesCount: number;
+  predictionAvailable: boolean;
+  advisoryNotice: string;
+  statusMessage: string;
+  generatedAlerts: AlertNotification[];
+  skippedZoneRefs: string[];
+}
+
+export interface AlertSummary {
+  total: number;
+  activeCount: number;
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  byLifecycleStatus: Record<string, number>;
+  bySourceType: Record<string, number>;
+  predictionGeneratedCount: number;
+  unassignedActiveCount: number;
+  unreadInAppNotifications: number;
+  channelStatus: NotificationChannelStatus[];
+}
+
+export interface InAppNotification {
+  deliveryId: string;
+  alertId: string;
+  alertTitle: string;
+  severity: string;
+  lifecycleStatus: string;
+  species: string;
+  affectedVillage: string;
+  district: string;
+  recipientName: string;
+  status: string;
+  detail?: string | null;
+  readAt?: string | null;
+  createdAt: string;
+}
+
+export interface AlertNotifyResult {
+  alertId: string;
+  dispatchedCount: number;
+  skippedDuplicatesCount: number;
+  failedCount: number;
+  unconfiguredCount: number;
+  deliveries: AlertDeliveryRecord[];
+  channelStatus: NotificationChannelStatus[];
 }
 
 export interface PredictionFactor {

@@ -920,11 +920,15 @@ export default function App() {
           {resolvedTab === 'alert-management' && (
             <AlertsView
               alerts={filteredData.alerts}
+              currentUser={currentUser}
+              selectedDistrict={selectedDistrict}
+              staff={staff}
               onCreateAlert={handleCreateAlert}
               onUpdateAlert={handleUpdateAlert}
               onDeleteAlert={canManageAdmin(currentUser) ? handleDeleteAlert : undefined}
               onAcknowledge={handleAcknowledgeAlert}
               onUpdateResponseStatus={handleUpdateAlertResponse}
+              onRefreshAlerts={handleManualRetrySync}
               isApiLoading={isSyncingApi}
               apiError={apiError}
               onRetrySync={handleManualRetrySync}

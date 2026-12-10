@@ -273,6 +273,7 @@ class AlertDeliveryAttempt(Base):
         Index("ix_alert_delivery_attempts_alert_id", "alert_id"),
         Index("ix_alert_delivery_attempts_officer_id", "officer_id"),
         Index("ix_alert_delivery_attempts_attempted_at", "attempted_at"),
+        Index("ix_alert_delivery_attempts_dedup_key", "dedup_key"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -282,13 +283,20 @@ class AlertDeliveryAttempt(Base):
     officer_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("forest_officers.id", ondelete="SET NULL"), nullable=True
     )
+    recipient_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     officer_name: Mapped[str] = mapped_column(String(160), nullable=False)
     channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     routing_basis: Mapped[str] = mapped_column(String(48), nullable=False)
     distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(48), nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    dedup_key: Mapped[str | None] = mapped_column(String(220), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

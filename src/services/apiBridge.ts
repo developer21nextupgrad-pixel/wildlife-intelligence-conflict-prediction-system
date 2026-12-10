@@ -1,9 +1,17 @@
 import {
   AlertDeliveryAttemptRecord,
+  AlertDetailBundle,
+  AlertGenerateResult,
+  AlertLifecycleStatus,
   AlertNotification,
+  AlertNotificationChannel,
+  AlertNotifyResult,
   AlertRuleCreateInput,
   AlertRuleRecord,
+  AlertSummary,
   AnimalDetectionRecord,
+  InAppNotification,
+  NotificationChannelStatus,
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
   AnimalIdentityDeleteResult,
@@ -79,8 +87,12 @@ import { generateDemoPrediction, DemoPredictionOptions } from '../utils/conflict
 import {
   AlertUpsertInput,
   ApiAlertDeliveryAttemptDto,
+  ApiAlertDetailDto,
   ApiAlertDto,
+  ApiAlertGenerateDto,
+  ApiAlertNotifyDto,
   ApiAlertRuleDto,
+  ApiAlertSummaryDto,
   ApiAnimalDetectionDto,
   ApiAnimalIdentityDetailDto,
   ApiAnimalIdentitySummaryDto,
@@ -90,8 +102,10 @@ import {
   ApiDevSampleIngestDto,
   ApiForestOfficerDto,
   ApiGeoJsonFeatureCollectionDto,
+  ApiInAppNotificationDto,
   ApiIncidentDto,
   ApiIotEventDto,
+  ApiNotificationChannelStatusDto,
   ApiPatrolDto,
   ApiReidMatchDto,
   ApiRiskZoneFeatureDto,
@@ -103,12 +117,18 @@ import {
   extractApiErrorMessage,
   IncidentUpsertInput,
   mapAlertDeliveryAttemptFromApi,
+  mapAlertDetailFromApi,
   mapAlertFromApi,
+  mapAlertGenerateFromApi,
+  mapAlertNotifyFromApi,
   mapAlertRuleFromApi,
   mapAlertRuleToCreatePayload,
+  mapAlertSummaryFromApi,
   mapAlertToCreatePayload,
   mapAlertToUpdatePayload,
   mapAnimalDetectionFromApi,
+  mapInAppNotificationFromApi,
+  mapNotificationChannelStatusFromApi,
   mapAnimalIdentityDetailFromApi,
   mapAnimalIdentitySummaryFromApi,
   mapAnimalMergeResultFromApi,
@@ -980,6 +1000,133 @@ export const apiBridge = {
       }),
     });
     return mapAlertFromApi(updated);
+  },
+
+  async getAlertSummary(params?: {
+    division?: string;
+    forestRange?: string;
+  }): Promise<AlertSummary> {
+    const qs = new URLSearchParams();
+    if (params?.division && params.division !== 'All Divisions') {
+      qs.set('division', params.division);
+    }
+    if (params?.forestRange && params.forestRange !== 'All') {
+      qs.set('forest_range', params.forestRange);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const dto = await apiRequest<ApiAlertSummaryDto>(`/alerts/summary${suffix}`);
+    return mapAlertSummaryFromApi(dto);
+  },
+
+  async getAlertDetail(id: string): Promise<AlertDetailBundle> {
+    const dto = await apiRequest<ApiAlertDetailDto>(`/alerts/${id}/detail`);
+    return mapAlertDetailFromApi(dto);
+  },
+
+  async generateAlertsFromPrediction(input: {
+    horizonHours: 24 | 48 | 72;
+    division?: string;
+    species?: string;
+    minSeverity?: 'High' | 'Critical';
+    notifyChannels?: AlertNotificationChannel[];
+  }): Promise<AlertGenerateResult> {
+    const dto = await apiRequest<ApiAlertGenerateDto>('/alerts/generate-from-prediction', {
+      method: 'POST',
+      body: JSON.stringify({
+        horizon_hours: input.horizonHours,
+        division:
+          input.division && input.division !== 'All Divisions' ? input.division : null,
+        species: input.species && input.species !== 'All' ? input.species : null,
+        min_severity: input.minSeverity || 'High',
+        notify_channels: input.notifyChannels || ['in_app'],
+      }),
+    });
+    return mapAlertGenerateFromApi(dto);
+  },
+
+  async acknowledgeAlertLifecycle(id: string, note?: string): Promise<AlertNotification> {
+    const dto = await apiRequest<ApiAlertDto>(`/alerts/${id}/acknowledge`, {
+      method: 'POST',
+      body: JSON.stringify({ note: note?.trim() || null }),
+    });
+    return mapAlertFromApi(dto);
+  },
+
+  async assignAlertOfficer(
+    id: string,
+    input: {
+      officerId: string;
+      note?: string;
+      notifyChannels?: AlertNotificationChannel[];
+    }
+  ): Promise<AlertNotification> {
+    const dto = await apiRequest<ApiAlertDto>(`/alerts/${id}/assign`, {
+      method: 'POST',
+      body: JSON.stringify({
+        officer_id: input.officerId,
+        note: input.note?.trim() || null,
+        notify_channels: input.notifyChannels || ['in_app'],
+      }),
+    });
+    return mapAlertFromApi(dto);
+  },
+
+  async transitionAlertLifecycle(
+    id: string,
+    input: {
+      targetStatus: AlertLifecycleStatus;
+      note?: string;
+      responseStatus?: AlertNotification['responseStatus'];
+    }
+  ): Promise<AlertNotification> {
+    const dto = await apiRequest<ApiAlertDto>(`/alerts/${id}/transition`, {
+      method: 'POST',
+      body: JSON.stringify({
+        target_status: input.targetStatus,
+        note: input.note?.trim() || null,
+        response_status: input.responseStatus || null,
+      }),
+    });
+    return mapAlertFromApi(dto);
+  },
+
+  async dispatchAlertNotifications(
+    id: string,
+    input: {
+      channels: AlertNotificationChannel[];
+      officerIds?: string[];
+      forceRetryFailed?: boolean;
+    }
+  ): Promise<AlertNotifyResult> {
+    const dto = await apiRequest<ApiAlertNotifyDto>(`/alerts/${id}/notify`, {
+      method: 'POST',
+      body: JSON.stringify({
+        channels: input.channels,
+        officer_ids: input.officerIds && input.officerIds.length > 0 ? input.officerIds : null,
+        force_retry_failed: Boolean(input.forceRetryFailed),
+      }),
+    });
+    return mapAlertNotifyFromApi(dto);
+  },
+
+  async getNotificationChannelStatus(): Promise<NotificationChannelStatus[]> {
+    const rows = await apiRequest<ApiNotificationChannelStatusDto[]>(
+      '/alerts/notifications/status'
+    );
+    return rows.map(mapNotificationChannelStatusFromApi);
+  },
+
+  async getInAppNotifications(unreadOnly = false): Promise<InAppNotification[]> {
+    const rows = await apiRequest<ApiInAppNotificationDto[]>(
+      `/alerts/notifications/in-app?unread_only=${unreadOnly ? 'true' : 'false'}`
+    );
+    return rows.map(mapInAppNotificationFromApi);
+  },
+
+  async markInAppNotificationRead(deliveryId: string): Promise<void> {
+    await apiRequest(`/alerts/notifications/${deliveryId}/read`, {
+      method: 'POST',
+    });
   },
 
   async updateAlertResponse(

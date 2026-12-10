@@ -181,6 +181,16 @@ class Settings(BaseSettings):
     # Phase 3: Notification provider mode & IoT boundary contract settings
     notification_provider_mode: str = "stub"  # "stub" | "webhook_disabled"
     default_sighting_repeat_window_minutes: int = 120
+    whatsapp_provider_enabled: bool = False
+    whatsapp_api_url: str | None = None
+    whatsapp_api_token: str | None = None
+    whatsapp_from_number: str | None = None
+    sms_provider_enabled: bool = False
+    sms_api_url: str | None = None
+    sms_api_token: str | None = None
+    sms_from_number: str | None = None
+    notification_allowed_hosts: str = ""
+    notification_timeout_seconds: float = 10.0
 
     @model_validator(mode="before")
     @classmethod
@@ -196,6 +206,7 @@ class Settings(BaseSettings):
             "rtsp_allowed_hosts",
             "cctv_allowed_hosts",
             "cctv_allowed_cidrs",
+            "notification_allowed_hosts",
         }
         cleaned: dict[str, Any] = {}
         for key, value in data.items():
@@ -231,6 +242,12 @@ class Settings(BaseSettings):
         "frontend_url",
         "gemini_api_key",
         "cctv_credentials_encryption_key",
+        "whatsapp_api_url",
+        "whatsapp_api_token",
+        "whatsapp_from_number",
+        "sms_api_url",
+        "sms_api_token",
+        "sms_from_number",
         mode="before",
     )
     @classmethod

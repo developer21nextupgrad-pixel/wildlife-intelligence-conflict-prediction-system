@@ -167,6 +167,7 @@ interface AlertRecord {
   affected_village: string;
   village_id: string | null;
   district: string;
+  forest_range?: string | null;
   latitude: number;
   longitude: number;
   alert_time: string;
@@ -175,7 +176,27 @@ interface AlertRecord {
   acknowledged_by: string | null;
   acknowledged_at: string | null;
   assigned_officer: string | null;
+  assigned_officer_id?: string | null;
+  assigned_at?: string | null;
+  assigned_by?: string | null;
   response_status: string;
+  lifecycle_status?: string;
+  source_type?: string;
+  risk_zone_id?: string | null;
+  prediction_zone_ref?: string | null;
+  risk_score?: number | null;
+  is_heuristic_score?: boolean;
+  forecast_horizon_hours?: number | null;
+  prediction_timestamp?: string | null;
+  scoring_version?: string | null;
+  supporting_evidence_json?: Record<string, unknown> | null;
+  recommended_actions_json?: Array<Record<string, unknown>> | null;
+  dedup_key?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  resolution_notes?: string | null;
+  updated_by?: string | null;
+  risk_reason?: string | null;
   is_demo: boolean;
   created_at: string;
   updated_at: string;
@@ -1373,6 +1394,7 @@ app.use(
     `${API_PREFIX}/ingest`,
     `${API_PREFIX}/detections`,
     `${API_PREFIX}/animal-intelligence`,
+    `${API_PREFIX}/conflict-prediction`,
     `${API_PREFIX}/iot`,
   ],
   (req: Request, res: Response) => forwardToFastApiSidecar(req, res)
@@ -1926,19 +1948,197 @@ api.delete('/sightings/:id', (req: Request, res: Response) => {
   res.json({ status: 'deleted', id: req.params.id });
 });
 
-// Alerts CRUD
+// Phase 3 Alert & Decision Engine in-memory preview fallback state (used only when FastAPI sidecar is absent)
+interface PreviewAlertAuditLog {
+  id: string;
+  alert_id: string;
+  action: string;
+  from_status: string | null;
+  to_status: string | null;
+  actor_name: string;
+  actor_role: string | null;
+  acted_by_user_id: string | null;
+  note: string | null;
+  metadata_json: Record<string, unknown> | null;
+  created_at: string;
+}
+
+interface PreviewAlertDelivery {
+  id: string;
+  alert_id: string;
+  officer_id: string | null;
+  recipient_user_id: string | null;
+  officer_name: string;
+  channel: string;
+  provider_name: string | null;
+  routing_basis: string;
+  distance_km: number | null;
+  status: string;
+  attempt_number: number;
+  dedup_key: string | null;
+  error_code: string | null;
+  detail: string | null;
+  read_at: string | null;
+  attempted_at: string;
+}
+
+const previewAlertAuditLogs: PreviewAlertAuditLog[] = [];
+const previewAlertDeliveries: PreviewAlertDelivery[] = [];
+
+const PREVIEW_ADVISORY_NOTICE =
+  'Advisory decision support only: risk alerts reflect heuristic conflict risk scores (0-100), not calibrated probabilities or confirmed wildlife attacks. Forest Department officers must verify evidence before authorizing patrol dispatch or community communication. No patrols or emergency hardware are automatically dispatched.';
+
+const PREVIEW_ALLOWED_TRANSITIONS: Record<string, string[]> = {
+  New: ['Acknowledged', 'Assigned', 'Dismissed'],
+  Acknowledged: ['Assigned', 'In Progress', 'Resolved', 'Dismissed'],
+  Assigned: ['Assigned', 'In Progress', 'Resolved', 'Dismissed'],
+  'In Progress': ['Assigned', 'Resolved', 'Dismissed'],
+  Resolved: [],
+  Dismissed: [],
+};
+
+function inferPreviewLifecycle(a: AlertRecord): string {
+  if (a.lifecycle_status && PREVIEW_ALLOWED_TRANSITIONS[a.lifecycle_status] !== undefined) {
+    return a.lifecycle_status;
+  }
+  if (a.response_status === 'Area Cleared') return 'Resolved';
+  if (a.response_status === 'False Alarm') return 'Dismissed';
+  if (a.response_status === 'RRT En Route' || a.response_status === 'On Scene') return 'In Progress';
+  if (a.assigned_officer && a.assigned_officer.trim()) return 'Assigned';
+  if (a.acknowledged) return 'Acknowledged';
+  return 'New';
+}
+
+function getPreviewChannelStatus() {
+  return [
+    {
+      channel: 'in_app',
+      enabled: true,
+      configured: true,
+      status: 'ready',
+      provider_name: 'wicps_in_app_inbox',
+      detail: 'In-app notifications are active and persisted for authorized WICPS officers.',
+    },
+    {
+      channel: 'whatsapp',
+      enabled: process.env.WHATSAPP_PROVIDER_ENABLED === 'true',
+      configured: Boolean(process.env.WHATSAPP_API_URL && process.env.WHATSAPP_API_TOKEN),
+      status:
+        process.env.WHATSAPP_PROVIDER_ENABLED !== 'true'
+          ? 'disabled'
+          : process.env.WHATSAPP_API_URL && process.env.WHATSAPP_API_TOKEN
+            ? 'ready'
+            : 'configuration_required',
+      provider_name:
+        process.env.WHATSAPP_API_URL && process.env.WHATSAPP_API_TOKEN
+          ? 'whatsapp_webhook'
+          : 'unconfigured',
+      detail:
+        'WhatsApp gateway is disabled (set WHATSAPP_PROVIDER_ENABLED=true and provider credentials to activate).',
+    },
+    {
+      channel: 'sms',
+      enabled: process.env.SMS_PROVIDER_ENABLED === 'true',
+      configured: Boolean(process.env.SMS_API_URL && process.env.SMS_API_TOKEN),
+      status:
+        process.env.SMS_PROVIDER_ENABLED !== 'true'
+          ? 'disabled'
+          : process.env.SMS_API_URL && process.env.SMS_API_TOKEN
+            ? 'ready'
+            : 'configuration_required',
+      provider_name:
+        process.env.SMS_API_URL && process.env.SMS_API_TOKEN ? 'sms_webhook' : 'unconfigured',
+      detail:
+        'SMS gateway is disabled (set SMS_PROVIDER_ENABLED=true and provider credentials to activate).',
+    },
+  ];
+}
+
+function buildPreviewRecommendations(a: AlertRecord) {
+  const priority =
+    a.severity === 'Critical' || a.severity === 'High' || a.severity === 'Low'
+      ? a.severity
+      : 'Medium';
+  return [
+    {
+      action_key: 'verify_recent_sightings',
+      category: 'verification',
+      title: 'Verify recent wildlife sightings & camera evidence',
+      description: `Review recent sightings involving ${a.species} near ${a.affected_village} before escalating field intervention.`,
+      priority: priority === 'Critical' ? 'Critical' : 'High',
+      advisory_only: true,
+      auto_dispatched: false,
+      evidence_basis: `Species: ${a.species}`,
+    },
+    {
+      action_key: 'coordinate_forest_range',
+      category: 'coordination',
+      title: `Coordinate with ${a.forest_range || a.district} range duty office`,
+      description: `Share the heuristic conflict risk summary with the ${a.forest_range || a.district} Range Forest Officer to confirm beat readiness.`,
+      priority,
+      advisory_only: true,
+      auto_dispatched: false,
+      evidence_basis: `Jurisdiction: ${a.district}`,
+    },
+    {
+      action_key: 'recommend_field_inspection_and_patrol',
+      category: 'patrol_advisory',
+      title: 'Recommend targeted field inspection & patrol coverage',
+      description: `Advise an authorized supervisor to review patrol coverage near ${a.affected_village}. Patrol teams must be scheduled manually in Patrol Operations.`,
+      priority,
+      advisory_only: true,
+      auto_dispatched: false,
+      evidence_basis: a.risk_score !== undefined && a.risk_score !== null ? `Heuristic risk score ${a.risk_score}/100` : `Severity: ${a.severity}`,
+    },
+    {
+      action_key: 'inform_nearby_villages',
+      category: 'community_advisory',
+      title: 'Inform nearby villages through authorized forest channels',
+      description: `Prepare precautionary awareness guidance for ${a.affected_village} via authorized village forest committees. Communicate as elevated risk, not a confirmed attack.`,
+      priority: priority === 'Critical' ? 'Critical' : 'High',
+      advisory_only: true,
+      auto_dispatched: false,
+      evidence_basis: `Settlement: ${a.affected_village}`,
+    },
+  ];
+}
+
+function normalizePreviewAlert(a: AlertRecord): AlertRecord {
+  return {
+    ...a,
+    lifecycle_status: inferPreviewLifecycle(a),
+    source_type: a.source_type || 'manual',
+    is_heuristic_score: a.is_heuristic_score ?? true,
+    recommended_actions_json: a.recommended_actions_json || buildPreviewRecommendations(a),
+  };
+}
+
+// Alerts CRUD & Phase 3 Decision Engine
 api.get('/alerts', (req: Request, res: Response) => {
   const q = req.query as Record<string, string | undefined>;
   const filtered = store.alerts
+    .map(normalizePreviewAlert)
     .filter((item) =>
       matchesDivision(q.division || q.district, [
         item.district,
+        item.forest_range || '',
         item.affected_village,
         item.title,
         item.message,
       ])
     )
-    .filter((item) => (!q.severity || q.severity === 'All' ? true : item.severity === q.severity))
+    .filter((item) =>
+      !q.forest_range || q.forest_range === 'All'
+        ? true
+        : (item.forest_range || '').toLowerCase().includes(q.forest_range.trim().toLowerCase())
+    )
+    .filter((item) => {
+      if (!q.severity || q.severity === 'All') return true;
+      if (q.severity === 'Medium' || q.severity === 'Moderate') {
+        return item.severity === 'Medium' || item.severity === 'Moderate';
+      }
+      return item.severity === q.severity;
+    })
     .filter((item) =>
       q.acknowledged !== undefined ? item.acknowledged === (q.acknowledged === 'true') : true
     )
@@ -1946,14 +2146,26 @@ api.get('/alerts', (req: Request, res: Response) => {
       !q.status || q.status === 'All' ? true : item.response_status === q.status
     )
     .filter((item) =>
+      !q.lifecycle_status || q.lifecycle_status === 'All'
+        ? true
+        : item.lifecycle_status === q.lifecycle_status
+    )
+    .filter((item) =>
+      !q.source_type || q.source_type === 'All' ? true : item.source_type === q.source_type
+    )
+    .filter((item) =>
       q.is_demo !== undefined ? item.is_demo === (q.is_demo === 'true') : true
     )
     .filter((item) => {
       if (!q.search || !q.search.trim()) return true;
       const term = q.search.trim().toLowerCase();
-      return [item.title, item.message, item.affected_village, item.species].some((f) =>
-        f.toLowerCase().includes(term)
-      );
+      return [
+        item.title,
+        item.message,
+        item.affected_village,
+        item.species,
+        item.forest_range || '',
+      ].some((f) => f.toLowerCase().includes(term));
     })
     .filter((item) => matchesDateWindow(item.triggered_at, q.date_from, q.date_to, q.date_range))
     .sort((a, b) => {
@@ -1964,10 +2176,421 @@ api.get('/alerts', (req: Request, res: Response) => {
   res.json(paginate(filtered, q.page, q.page_size));
 });
 
+api.get('/alerts/summary', (req: Request, res: Response) => {
+  const q = req.query as Record<string, string | undefined>;
+  const items = store.alerts
+    .map(normalizePreviewAlert)
+    .filter((item) => matchesDivision(q.division, [item.district, item.forest_range || '']));
+  const byLifecycle: Record<string, number> = {
+    New: 0,
+    Acknowledged: 0,
+    Assigned: 0,
+    'In Progress': 0,
+    Resolved: 0,
+    Dismissed: 0,
+  };
+  const bySource: Record<string, number> = {};
+  let active = 0;
+  let unassigned = 0;
+  let critical = 0;
+  let high = 0;
+  let medium = 0;
+  let low = 0;
+  let predCount = 0;
+  for (const a of items) {
+    const ls = inferPreviewLifecycle(a);
+    byLifecycle[ls] = (byLifecycle[ls] || 0) + 1;
+    const src = a.source_type || 'manual';
+    bySource[src] = (bySource[src] || 0) + 1;
+    if (src === 'conflict_prediction') predCount += 1;
+    if (ls !== 'Resolved' && ls !== 'Dismissed') {
+      active += 1;
+      if (!a.assigned_officer) unassigned += 1;
+    }
+    if (a.severity === 'Critical') critical += 1;
+    else if (a.severity === 'High') high += 1;
+    else if (a.severity === 'Medium' || a.severity === 'Moderate') medium += 1;
+    else low += 1;
+  }
+  const unreadInApp = previewAlertDeliveries.filter(
+    (d) => d.channel === 'in_app' && d.status === 'delivered' && !d.read_at
+  ).length;
+  res.json({
+    total: items.length,
+    active_count: active,
+    critical_count: critical,
+    high_count: high,
+    medium_count: medium,
+    low_count: low,
+    by_lifecycle_status: byLifecycle,
+    by_source_type: bySource,
+    prediction_generated_count: predCount,
+    unassigned_active_count: unassigned,
+    unread_in_app_notifications: unreadInApp,
+    channel_status: getPreviewChannelStatus(),
+  });
+});
+
+api.get('/alerts/notifications/status', (_req: Request, res: Response) => {
+  res.json(getPreviewChannelStatus());
+});
+
+api.get('/alerts/notifications/in-app', (req: Request, res: Response) => {
+  const unreadOnly = req.query.unread_only === 'true';
+  const list = previewAlertDeliveries
+    .filter((d) => d.channel === 'in_app' && d.status === 'delivered' && (!unreadOnly || !d.read_at))
+    .slice(0, 30)
+    .map((d) => {
+      const a = store.alerts.find((x) => x.id === d.alert_id);
+      return {
+        delivery_id: d.id,
+        alert_id: d.alert_id,
+        alert_title: a?.title || 'WICPS Alert',
+        severity: a?.severity || 'High',
+        lifecycle_status: a ? inferPreviewLifecycle(a) : 'New',
+        species: a?.species || 'Asian Elephant',
+        affected_village: a?.affected_village || 'Unknown',
+        district: a?.district || 'Bandipur Division',
+        recipient_name: d.officer_name,
+        status: d.status,
+        detail: d.detail,
+        read_at: d.read_at,
+        created_at: d.attempted_at,
+      };
+    });
+  res.json(list);
+});
+
+api.post('/alerts/notifications/:deliveryId/read', (req: Request, res: Response) => {
+  const item = previewAlertDeliveries.find((d) => d.id === req.params.deliveryId);
+  if (!item) return res.status(404).json({ detail: 'Notification delivery record not found.' });
+  if (!item.read_at) item.read_at = new Date().toISOString();
+  res.json(item);
+});
+
+api.post('/alerts/generate-from-prediction', (req: Request, res: Response) => {
+  const body = req.body ?? {};
+  const horizon = Number(body.horizon_hours || 24);
+  if (![24, 48, 72].includes(horizon)) {
+    return res.status(422).json({ detail: 'horizon_hours must be one of 24, 48, or 72.' });
+  }
+  const minSev = body.min_severity === 'Critical' ? 'Critical' : 'High';
+  const divisionFilter = typeof body.division === 'string' ? body.division : undefined;
+  const now = new Date().toISOString();
+  const zones = store.riskZones.filter((rz) =>
+    matchesDivision(divisionFilter, [rz.district, rz.forest_range, rz.name])
+  );
+  const eligible = zones.filter((rz) =>
+    minSev === 'Critical'
+      ? rz.risk_level === 'Critical'
+      : rz.risk_level === 'Critical' || rz.risk_level === 'High'
+  );
+  const generated: AlertRecord[] = [];
+  const skippedRefs: string[] = [];
+
+  for (const rz of eligible) {
+    const zoneRef = `rz:${rz.id}`;
+    const dedupKey = `pred:${zoneRef}:${horizon}h:${rz.dominant_species.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    const duplicate = store.alerts.find(
+      (a) =>
+        a.dedup_key === dedupKey &&
+        !['Resolved', 'Dismissed'].includes(inferPreviewLifecycle(a))
+    );
+    if (duplicate) {
+      skippedRefs.push(zoneRef);
+      continue;
+    }
+    const village = store.villages.find((v) => v.id === rz.village_id)?.name || rz.name;
+    const created: AlertRecord = {
+      id: crypto.randomUUID(),
+      title: `Predicted ${rz.risk_level} Conflict Risk (${horizon}h): ${rz.dominant_species} — ${rz.name}`,
+      message: `Advisory predicted conflict risk for ${rz.name} (${rz.district}, ${rz.forest_range}) over the next ${horizon} hours. Heuristic Risk Score: ${rz.risk_score}/100 (${rz.risk_level}) — not a calibrated probability or confirmed wildlife attack.`,
+      severity: rz.risk_level,
+      species: rz.dominant_species,
+      affected_village: village,
+      village_id: rz.village_id,
+      district: rz.district,
+      forest_range: rz.forest_range,
+      latitude: rz.center_lat,
+      longitude: rz.center_lng,
+      alert_time: `${now.slice(0, 16).replace('T', ' ')} UTC`,
+      triggered_at: now,
+      acknowledged: false,
+      acknowledged_by: null,
+      acknowledged_at: null,
+      assigned_officer: null,
+      assigned_officer_id: null,
+      response_status: 'Pending Dispatch',
+      lifecycle_status: 'New',
+      source_type: 'conflict_prediction',
+      risk_zone_id: rz.id,
+      prediction_zone_ref: zoneRef,
+      risk_score: rz.risk_score,
+      is_heuristic_score: true,
+      forecast_horizon_hours: horizon,
+      prediction_timestamp: now,
+      scoring_version: 'wicps-heuristic-v1.0',
+      supporting_evidence_json: {
+        zone_id: zoneRef,
+        zone_name: rz.name,
+        zone_source: 'registered_risk_zone',
+        historical_incidents_count: store.incidents.filter((i) => i.district === rz.district).length,
+        confirmed_sightings_count: store.sightings.filter((s) => s.verified_by_forest_guard && s.district === rz.district).length,
+        provisional_sightings_count: store.sightings.filter((s) => !s.verified_by_forest_guard && s.district === rz.district).length,
+        nearest_village_name: village,
+        is_heuristic_score: true,
+        calibrated_probability: null,
+      },
+      dedup_key: dedupKey,
+      risk_reason: rz.primary_risk_factor,
+      is_demo: false,
+      created_at: now,
+      updated_at: now,
+    };
+    created.recommended_actions_json = buildPreviewRecommendations(created);
+    store.alerts.unshift(created);
+    previewAlertAuditLogs.unshift({
+      id: crypto.randomUUID(),
+      alert_id: created.id,
+      action: 'generated_from_prediction',
+      from_status: null,
+      to_status: 'New',
+      actor_name: 'Duty Officer (Preview)',
+      actor_role: 'operator',
+      acted_by_user_id: null,
+      note: `Generated advisory ${rz.risk_level} risk alert from ${horizon}h conflict forecast (heuristic score ${rz.risk_score}/100).`,
+      metadata_json: { zone_ref: zoneRef, risk_score: rz.risk_score, horizon_hours: horizon },
+      created_at: now,
+    });
+    previewAlertDeliveries.unshift({
+      id: crypto.randomUUID(),
+      alert_id: created.id,
+      officer_id: null,
+      recipient_user_id: null,
+      officer_name: 'Range Duty Desk',
+      channel: 'in_app',
+      provider_name: 'wicps_in_app_inbox',
+      routing_basis: 'authorized_console_user',
+      distance_km: null,
+      status: 'delivered',
+      attempt_number: 1,
+      dedup_key: `alert:${created.id}:ch:in_app:desk`,
+      error_code: null,
+      detail: `In-app alert notification recorded for ${rz.risk_level} risk alert near ${village}.`,
+      read_at: null,
+      attempted_at: now,
+    });
+    generated.push(created);
+  }
+
+  res.json({
+    horizon_hours: horizon,
+    prediction_timestamp: now,
+    scoring_version: 'wicps-heuristic-v1.0',
+    evaluated_zones_count: zones.length,
+    eligible_zones_count: eligible.length,
+    generated_count: generated.length,
+    skipped_duplicates_count: skippedRefs.length,
+    prediction_available: true,
+    advisory_notice: PREVIEW_ADVISORY_NOTICE,
+    status_message: generated.length
+      ? `Generated ${generated.length} new advisory risk alert(s) for the ${horizon}h horizon${skippedRefs.length ? ` (${skippedRefs.length} duplicate active alert(s) skipped).` : '.'}`
+      : skippedRefs.length
+        ? `All ${skippedRefs.length} eligible ${minSev}+ risk zone(s) for the ${horizon}h horizon already have active alerts.`
+        : `No risk zones met the ${minSev}+ threshold.`,
+    generated_alerts: generated,
+    skipped_zone_refs: skippedRefs,
+  });
+});
+
+api.get('/alerts/:id/detail', (req: Request, res: Response) => {
+  const record = store.alerts.find((a) => a.id === req.params.id);
+  if (!record) return res.status(404).json({ detail: 'Alert not found.' });
+  const normalized = normalizePreviewAlert(record);
+  const current = inferPreviewLifecycle(normalized);
+  res.json({
+    alert: normalized,
+    allowed_transitions: (PREVIEW_ALLOWED_TRANSITIONS[current] || []).filter((s) => s !== current),
+    recommendations: normalized.recommended_actions_json || buildPreviewRecommendations(normalized),
+    advisory_notice: PREVIEW_ADVISORY_NOTICE,
+    audit_logs: previewAlertAuditLogs.filter((l) => l.alert_id === record.id),
+    deliveries: previewAlertDeliveries.filter((d) => d.alert_id === record.id),
+    channel_status: getPreviewChannelStatus(),
+  });
+});
+
+api.post('/alerts/:id/acknowledge', (req: Request, res: Response) => {
+  const idx = store.alerts.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ detail: 'Alert not found.' });
+  const record = store.alerts[idx];
+  const current = inferPreviewLifecycle(record);
+  if (current !== 'New') {
+    return res.status(409).json({ detail: `Cannot acknowledge alert from status '${current}'.` });
+  }
+  const now = new Date().toISOString();
+  record.lifecycle_status = 'Acknowledged';
+  record.acknowledged = true;
+  record.acknowledged_at = now;
+  record.acknowledged_by = 'Duty Officer';
+  record.updated_at = now;
+  previewAlertAuditLogs.unshift({
+    id: crypto.randomUUID(),
+    alert_id: record.id,
+    action: 'acknowledged',
+    from_status: current,
+    to_status: 'Acknowledged',
+    actor_name: 'Duty Officer',
+    actor_role: 'operator',
+    acted_by_user_id: null,
+    note: req.body?.note || 'Alert acknowledged by duty personnel.',
+    metadata_json: null,
+    created_at: now,
+  });
+  res.json(normalizePreviewAlert(record));
+});
+
+api.post('/alerts/:id/assign', (req: Request, res: Response) => {
+  const idx = store.alerts.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ detail: 'Alert not found.' });
+  const record = store.alerts[idx];
+  const current = inferPreviewLifecycle(record);
+  if (!(PREVIEW_ALLOWED_TRANSITIONS[current] || []).includes('Assigned')) {
+    return res.status(409).json({ detail: `Cannot assign alert from status '${current}'.` });
+  }
+  const now = new Date().toISOString();
+  const officerId = String(req.body?.officer_id || '');
+  const officerName =
+    typeof req.body?.officer_name === 'string' && req.body.officer_name.trim()
+      ? req.body.officer_name.trim()
+      : officerId
+        ? `Officer (${officerId.slice(0, 8)})`
+        : 'Assigned Forest Officer';
+  record.lifecycle_status = 'Assigned';
+  record.assigned_officer_id = officerId || null;
+  record.assigned_officer = officerName;
+  record.assigned_at = now;
+  record.assigned_by = 'Supervisor';
+  record.acknowledged = true;
+  record.acknowledged_at = record.acknowledged_at || now;
+  record.updated_at = now;
+  previewAlertAuditLogs.unshift({
+    id: crypto.randomUUID(),
+    alert_id: record.id,
+    action: 'assigned',
+    from_status: current,
+    to_status: 'Assigned',
+    actor_name: 'Supervisor',
+    actor_role: 'reviewer',
+    acted_by_user_id: null,
+    note: req.body?.note || `Assigned alert to ${officerName}.`,
+    metadata_json: { officer_id: officerId, officer_name: officerName },
+    created_at: now,
+  });
+  res.json(normalizePreviewAlert(record));
+});
+
+api.post('/alerts/:id/transition', (req: Request, res: Response) => {
+  const idx = store.alerts.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ detail: 'Alert not found.' });
+  const record = store.alerts[idx];
+  const current = inferPreviewLifecycle(record);
+  const target = String(req.body?.target_status || '');
+  if (!(PREVIEW_ALLOWED_TRANSITIONS[current] || []).includes(target)) {
+    return res.status(409).json({
+      detail: `Invalid alert lifecycle transition from '${current}' to '${target}'.`,
+    });
+  }
+  const now = new Date().toISOString();
+  record.lifecycle_status = target;
+  record.acknowledged = true;
+  record.acknowledged_at = record.acknowledged_at || now;
+  if (target === 'Resolved') {
+    record.response_status = req.body?.response_status || 'Area Cleared';
+    record.resolved_at = now;
+    record.resolved_by = 'Duty Officer';
+    record.resolution_notes = req.body?.note || null;
+  } else if (target === 'Dismissed') {
+    record.response_status = req.body?.response_status || 'False Alarm';
+    record.resolved_at = now;
+    record.resolved_by = 'Supervisor';
+    record.resolution_notes = req.body?.note || null;
+  } else if (target === 'In Progress') {
+    record.response_status = req.body?.response_status || 'RRT En Route';
+  }
+  record.updated_at = now;
+  previewAlertAuditLogs.unshift({
+    id: crypto.randomUUID(),
+    alert_id: record.id,
+    action: target.toLowerCase().replace(' ', '_'),
+    from_status: current,
+    to_status: target,
+    actor_name: 'Duty Officer',
+    actor_role: 'reviewer',
+    acted_by_user_id: null,
+    note: req.body?.note || `Moved lifecycle from ${current} to ${target}.`,
+    metadata_json: { response_status: record.response_status },
+    created_at: now,
+  });
+  res.json(normalizePreviewAlert(record));
+});
+
+api.post('/alerts/:id/notify', (req: Request, res: Response) => {
+  const record = store.alerts.find((a) => a.id === req.params.id);
+  if (!record) return res.status(404).json({ detail: 'Alert not found.' });
+  const channels: string[] = Array.isArray(req.body?.channels) ? req.body.channels : ['in_app'];
+  const now = new Date().toISOString();
+  const created: PreviewAlertDelivery[] = [];
+  let dispatched = 0;
+  let skipped = 0;
+  let unconfigured = 0;
+  for (const ch of channels) {
+    const dedup = `alert:${record.id}:ch:${ch}:preview`;
+    if (previewAlertDeliveries.some((d) => d.dedup_key === dedup) && !req.body?.force_retry_failed) {
+      skipped += 1;
+      continue;
+    }
+    const isExternal = ch === 'whatsapp' || ch === 'sms';
+    const dStatus = isExternal ? 'disabled' : 'delivered';
+    if (isExternal) unconfigured += 1;
+    else dispatched += 1;
+    const entry: PreviewAlertDelivery = {
+      id: crypto.randomUUID(),
+      alert_id: record.id,
+      officer_id: record.assigned_officer_id || null,
+      recipient_user_id: null,
+      officer_name: record.assigned_officer || 'Range Duty Desk',
+      channel: ch,
+      provider_name: isExternal ? 'unconfigured' : 'wicps_in_app_inbox',
+      routing_basis: record.assigned_officer ? 'assigned_officer' : 'authorized_console_user',
+      distance_km: null,
+      status: dStatus,
+      attempt_number: 1,
+      dedup_key: dedup,
+      error_code: isExternal ? 'provider_disabled' : null,
+      detail: isExternal
+        ? `${ch.toUpperCase()} notifications are disabled in system configuration.`
+        : `In-app notification delivered to ${record.assigned_officer || 'Range Duty Desk'}.`,
+      read_at: null,
+      attempted_at: now,
+    };
+    previewAlertDeliveries.unshift(entry);
+    created.push(entry);
+  }
+  res.json({
+    alert_id: record.id,
+    dispatched_count: dispatched,
+    skipped_duplicates_count: skipped,
+    failed_count: 0,
+    unconfigured_count: unconfigured,
+    deliveries: created,
+    channel_status: getPreviewChannelStatus(),
+  });
+});
+
 api.get('/alerts/:id', (req: Request, res: Response) => {
   const record = store.alerts.find((a) => a.id === req.params.id);
   if (!record) return res.status(404).json({ detail: 'Alert not found.' });
-  res.json(record);
+  res.json(normalizePreviewAlert(record));
 });
 
 api.post('/alerts', (req: Request, res: Response) => {

@@ -1,11 +1,26 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertGenerateResult,
+  AlertLifecycleStatus,
   AlertNotification,
-  IncidentSeverity,
+  AlertSeverity,
+  ForestOfficerRecord,
+  NotificationChannelStatus,
   SpeciesType,
+  UserStaff,
 } from '../types';
 import { AlertUpsertInput } from '../utils/apiMappers';
 import { validateAlertInput } from '../utils/wicpsFilters';
+import { apiBridge } from '../services/apiBridge';
+import { AuthenticatedUserProfile } from '../utils/authStorage';
+import {
+  ALERT_LIFECYCLE_STATES,
+  computeAlertKpis,
+  filterAndSortAlerts,
+  inferAlertLifecycleStatus,
+  isAlertTerminal,
+} from '../utils/alertDecisionHelpers';
+import { AlertDetailDrawer } from './AlertDetailDrawer';
 import {
   Flame,
   CheckCircle2,
@@ -20,6 +35,12 @@ import {
   Pencil,
   Trash2,
   X,
+  ShieldAlert,
+  Sparkles,
+  Search,
+  Eye,
+  Bell,
+  RefreshCw,
 } from 'lucide-react';
 import { formatCoordinates } from '../utils/conflictCalculations';
 
@@ -45,7 +66,7 @@ const RESPONSE_STATUS_OPTIONS: AlertNotification['responseStatus'][] = [
 interface AlertFormState {
   title: string;
   message: string;
-  severity: IncidentSeverity | '';
+  severity: AlertSeverity | '';
   species: SpeciesType | '';
   affectedVillage: string;
   district: string;
@@ -108,6 +129,9 @@ function buildEditForm(alert: AlertNotification): AlertFormState {
 
 interface AlertsViewProps {
   alerts: AlertNotification[];
+  currentUser?: AuthenticatedUserProfile | null;
+  selectedDistrict?: string;
+  staff?: UserStaff[];
   onCreateAlert: (data: AlertUpsertInput) => Promise<void>;
   onUpdateAlert: (id: string, data: Partial<AlertUpsertInput>) => Promise<void>;
   onDeleteAlert?: (id: string) => Promise<void>;
@@ -117,25 +141,53 @@ interface AlertsViewProps {
     status: AlertNotification['responseStatus'],
     assignedOfficer?: string
   ) => Promise<void>;
+  onRefreshAlerts?: () => Promise<void> | void;
   isApiLoading?: boolean;
   apiError?: string | null;
   onRetrySync?: () => void;
 }
 
+const LIFECYCLE_PILL_STYLES: Record<AlertLifecycleStatus, string> = {
+  New: 'bg-red-950/90 text-red-200 border-red-700/80',
+  Acknowledged: 'bg-amber-950/90 text-amber-200 border-amber-700/80',
+  Assigned: 'bg-sky-950/90 text-sky-200 border-sky-700/80',
+  'In Progress': 'bg-indigo-950/90 text-indigo-200 border-indigo-700/80',
+  Resolved: 'bg-emerald-950/90 text-emerald-200 border-emerald-700/80',
+  Dismissed: 'bg-slate-800 text-slate-300 border-slate-700',
+};
+
 export const AlertsView: React.FC<AlertsViewProps> = ({
   alerts,
+  currentUser = null,
+  selectedDistrict = 'All Divisions',
+  staff = [],
   onCreateAlert,
   onUpdateAlert,
   onDeleteAlert,
   onAcknowledge,
   onUpdateResponseStatus,
+  onRefreshAlerts,
   isApiLoading = false,
   apiError = null,
   onRetrySync,
 }) => {
   const [filterSeverity, setFilterSeverity] = useState('All');
   const [filterStatus, setFilterStatus] = useState('All');
+  const [filterDivision, setFilterDivision] = useState('All');
+  const [filterRange, setFilterRange] = useState('All');
+  const [filterSource, setFilterSource] = useState('All');
+  const [searchQuery, setSearchQuery] = useState('');
   const [isMuted, setIsMuted] = useState(false);
+
+  // Phase 3 Decision Engine states
+  const [inspectedAlertId, setInspectedAlertId] = useState<string | null>(null);
+  const [officers, setOfficers] = useState<ForestOfficerRecord[]>([]);
+  const [channelStatus, setChannelStatus] = useState<NotificationChannelStatus[]>([]);
+  const [generateHorizon, setGenerateHorizon] = useState<24 | 48 | 72>(24);
+  const [generateMinSeverity, setGenerateMinSeverity] = useState<'High' | 'Critical'>('High');
+  const [isGeneratingFromPrediction, setIsGeneratingFromPrediction] = useState(false);
+  const [lastGenerateResult, setLastGenerateResult] = useState<AlertGenerateResult | null>(null);
+
   const [selectedAlertForDispatch, setSelectedAlertForDispatch] =
     useState<AlertNotification | null>(null);
   const [assignedOfficerInput, setAssignedOfficerInput] = useState('');
@@ -160,18 +212,103 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [isDeletingAlert, setIsDeletingAlert] = useState(false);
 
-  const filtered = alerts.filter((a) => {
-    if (filterSeverity !== 'All' && a.severity !== filterSeverity) return false;
-    if (filterStatus === 'Unacknowledged' && a.acknowledged) return false;
-    if (filterStatus === 'Acknowledged' && !a.acknowledged) return false;
-    return true;
-  });
+  useEffect(() => {
+    let active = true;
+    void apiBridge
+      .getNotificationChannelStatus()
+      .then((rows) => {
+        if (active) setChannelStatus(rows);
+      })
+      .catch(() => {
+        // Non-blocking: channel badges remain optional if backend is unreachable
+      });
+    void apiBridge
+      .getForestOfficers()
+      .then((rows) => {
+        if (active) setOfficers(rows);
+      })
+      .catch(() => {
+        // Non-blocking: AlertDetailDrawer falls back cleanly to staff roster
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const kpis = useMemo(() => computeAlertKpis(alerts), [alerts]);
+
+  const divisionOptions = useMemo(() => {
+    const unique = new Set<string>();
+    for (const a of alerts) {
+      if (a.district?.trim()) unique.add(a.district.trim());
+    }
+    return Array.from(unique).sort();
+  }, [alerts]);
+
+  const rangeOptions = useMemo(() => {
+    const unique = new Set<string>();
+    for (const a of alerts) {
+      if (a.forestRange?.trim()) unique.add(a.forestRange.trim());
+    }
+    return Array.from(unique).sort();
+  }, [alerts]);
+
+  const filtered = useMemo(
+    () =>
+      filterAndSortAlerts(alerts, {
+        severity: filterSeverity,
+        lifecycleStatus: filterStatus,
+        division: filterDivision,
+        forestRange: filterRange,
+        sourceType: filterSource,
+        search: searchQuery,
+      }),
+    [alerts, filterSeverity, filterStatus, filterDivision, filterRange, filterSource, searchQuery]
+  );
+
+  const inspectedAlert = useMemo(
+    () => (inspectedAlertId ? alerts.find((a) => a.id === inspectedAlertId) || null : null),
+    [alerts, inspectedAlertId]
+  );
 
   const showSuccessBanner = (message: string) => {
     setActionSuccess(message);
     setTimeout(() => {
       setActionSuccess((current) => (current === message ? null : current));
-    }, 4500);
+    }, 5500);
+  };
+
+  const handleGenerateFromPrediction = async () => {
+    if (isGeneratingFromPrediction) return;
+    setIsGeneratingFromPrediction(true);
+    setActionError(null);
+    setLastGenerateResult(null);
+    try {
+      const result = await apiBridge.generateAlertsFromPrediction({
+        horizonHours: generateHorizon,
+        division:
+          filterDivision !== 'All'
+            ? filterDivision
+            : selectedDistrict !== 'All Divisions'
+              ? selectedDistrict
+              : undefined,
+        minSeverity: generateMinSeverity,
+        notifyChannels: ['in_app'],
+      });
+      setLastGenerateResult(result);
+      showSuccessBanner(result.statusMessage);
+      if (onRefreshAlerts) {
+        await onRefreshAlerts();
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to evaluate conflict predictions for alert generation.'
+      );
+    } finally {
+      setIsGeneratingFromPrediction(false);
+    }
   };
 
   const handleOpenCreateModal = () => {
@@ -230,7 +367,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
     const payload: AlertUpsertInput = {
       title: formState.title.trim(),
       message: formState.message.trim(),
-      severity: formState.severity as IncidentSeverity,
+      severity: formState.severity as AlertSeverity,
       species: formState.species as SpeciesType,
       affectedVillage: formState.affectedVillage.trim(),
       district: formState.district.trim(),
@@ -411,11 +548,182 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
         </div>
       )}
 
+      {/* Summary KPI Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Active Alerts
+          </p>
+          <p className="text-2xl font-extrabold text-white mt-1">{kpis.active}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">{kpis.newCount} awaiting ack</p>
+        </div>
+        <div className="bg-red-950/35 border border-red-900/70 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-red-300">
+            Critical Risk
+          </p>
+          <p className="text-2xl font-extrabold text-red-400 mt-1">{kpis.critical}</p>
+          <p className="text-[11px] text-red-300/80 mt-0.5">Priority review</p>
+        </div>
+        <div className="bg-amber-950/30 border border-amber-900/60 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+            High Risk
+          </p>
+          <p className="text-2xl font-extrabold text-amber-400 mt-1">{kpis.high}</p>
+          <p className="text-[11px] text-amber-300/80 mt-0.5">{kpis.medium} medium / {kpis.low} low</p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+            Assigned / Active
+          </p>
+          <p className="text-2xl font-extrabold text-sky-400 mt-1">{kpis.inProgressOrAssigned}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">{kpis.unassignedActive} unassigned</p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+            Forecast-Linked
+          </p>
+          <p className="text-2xl font-extrabold text-emerald-400 mt-1">{kpis.predictionLinked}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">Heuristic risk alerts</p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Closed
+          </p>
+          <p className="text-2xl font-extrabold text-slate-200 mt-1">{kpis.resolvedOrDismissed}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">Resolved / Dismissed</p>
+        </div>
+      </div>
+
+      {/* Phase 3: Conflict Prediction Alert Generation & Notification Channel Bar */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-400">
+              <Sparkles className="w-4 h-4" />
+              <span>Alert &amp; Decision Engine — Conflict Prediction Bridge</span>
+            </div>
+            <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
+              Evaluate the Conflict Prediction Engine to generate deduplicated advisory alerts for{' '}
+              <strong className="text-white">High</strong> and{' '}
+              <strong className="text-white">Critical</strong> heuristic risk zones. Predictions
+              are advisory risk scores (0–100), not confirmed wildlife attacks, and never
+              auto-dispatch patrol teams.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              aria-label="Forecast horizon for alert generation"
+              value={generateHorizon}
+              onChange={(e) => setGenerateHorizon(Number(e.target.value) as 24 | 48 | 72)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 font-semibold"
+            >
+              <option value={24}>24h Horizon</option>
+              <option value={48}>48h Horizon</option>
+              <option value={72}>72h Horizon</option>
+            </select>
+
+            <select
+              aria-label="Minimum severity threshold"
+              value={generateMinSeverity}
+              onChange={(e) => setGenerateMinSeverity(e.target.value as 'High' | 'Critical')}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 font-semibold"
+            >
+              <option value="High">High &amp; Critical Zones</option>
+              <option value="Critical">Critical Zones Only</option>
+            </select>
+
+            <button
+              type="button"
+              disabled={isGeneratingFromPrediction}
+              onClick={() => void handleGenerateFromPrediction()}
+              className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold px-3.5 py-2 rounded-lg shadow-sm transition disabled:opacity-60"
+            >
+              {isGeneratingFromPrediction ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldAlert className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isGeneratingFromPrediction
+                  ? 'Evaluating Forecast...'
+                  : 'Generate Risk Alerts from Forecast'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Notification Channel Readiness Strip */}
+        {channelStatus.length > 0 && (
+          <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1 text-slate-400 font-semibold mr-1">
+              <Bell className="w-3.5 h-3.5 text-sky-400" />
+              Notification Channels:
+            </span>
+            {channelStatus.map((ch) => (
+              <span
+                key={ch.channel}
+                title={ch.detail}
+                className={`px-2 py-0.5 rounded border font-semibold ${
+                  ch.status === 'ready'
+                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
+                    : ch.status === 'configuration_required'
+                      ? 'bg-amber-950/70 text-amber-300 border-amber-800/70'
+                      : 'bg-slate-950 text-slate-400 border-slate-800'
+                }`}
+              >
+                {ch.channel === 'in_app' ? 'In-App' : ch.channel.toUpperCase()}:{' '}
+                {ch.status === 'ready'
+                  ? 'Active'
+                  : ch.status === 'configuration_required'
+                    ? 'Config Required'
+                    : 'Disabled'}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {lastGenerateResult && (
+          <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Evaluated <strong className="text-white">{lastGenerateResult.evaluatedZonesCount}</strong>{' '}
+              zone(s) ({lastGenerateResult.horizonHours}h):{' '}
+              <strong className="text-emerald-400">{lastGenerateResult.generatedCount} created</strong>,{' '}
+              <strong className="text-amber-300">
+                {lastGenerateResult.skippedDuplicatesCount} duplicate(s) skipped
+              </strong>
+              .
+            </span>
+            <button
+              type="button"
+              onClick={() => setLastGenerateResult(null)}
+              className="text-slate-400 hover:text-white font-semibold"
+            >
+              Close
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Filter Bar */}
-      <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2 font-semibold text-slate-300">
-          <Filter className="w-4 h-4 text-red-400" />
-          <span>Filter Risk Alerts:</span>
+      <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-xs space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-semibold text-slate-300">
+            <Filter className="w-4 h-4 text-red-400" />
+            <span>Filter &amp; Triage Alerts ({filtered.length} shown):</span>
+          </div>
+
+          <div className="relative flex-1 min-w-[200px] max-w-sm">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              aria-label="Search alerts"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search village, species, officer, title..."
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-slate-200 placeholder-slate-500 focus:ring-1 focus:ring-emerald-500 focus:outline-hidden"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -428,19 +736,89 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
             <option value="All">All Severities</option>
             <option value="Critical">Critical</option>
             <option value="High">High</option>
-            <option value="Moderate">Moderate</option>
+            <option value="Medium">Medium / Moderate</option>
+            <option value="Low">Low</option>
           </select>
 
           <select
-            aria-label="Filter alerts by acknowledgment status"
+            aria-label="Filter alerts by lifecycle status"
             value={filterStatus}
             onChange={(e) => setFilterStatus(e.target.value)}
             className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-medium focus:ring-1 focus:ring-red-500 focus:outline-hidden"
           >
-            <option value="All">All Acknowledgment Status</option>
-            <option value="Unacknowledged">Action Required (Pending)</option>
-            <option value="Acknowledged">Acknowledged / In Progress</option>
+            <option value="All">All Lifecycle Statuses</option>
+            <option value="Active">Active (Open)</option>
+            <option value="Unacknowledged">Unacknowledged (New)</option>
+            {ALERT_LIFECYCLE_STATES.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
           </select>
+
+          <select
+            aria-label="Filter alerts by division"
+            value={filterDivision}
+            onChange={(e) => setFilterDivision(e.target.value)}
+            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-medium focus:ring-1 focus:ring-red-500 focus:outline-hidden"
+          >
+            <option value="All">All Divisions</option>
+            {divisionOptions.map((div) => (
+              <option key={div} value={div}>
+                {div}
+              </option>
+            ))}
+          </select>
+
+          {rangeOptions.length > 0 && (
+            <select
+              aria-label="Filter alerts by forest range"
+              value={filterRange}
+              onChange={(e) => setFilterRange(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-medium focus:ring-1 focus:ring-red-500 focus:outline-hidden"
+            >
+              <option value="All">All Forest Ranges</option>
+              {rangeOptions.map((rng) => (
+                <option key={rng} value={rng}>
+                  {rng}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <select
+            aria-label="Filter alerts by source"
+            value={filterSource}
+            onChange={(e) => setFilterSource(e.target.value)}
+            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-medium focus:ring-1 focus:ring-red-500 focus:outline-hidden"
+          >
+            <option value="All">All Alert Sources</option>
+            <option value="conflict_prediction">Conflict Prediction Engine</option>
+            <option value="detection_rule">Detection / Camera Rules</option>
+            <option value="manual">Manual Alerts</option>
+          </select>
+
+          {(filterSeverity !== 'All' ||
+            filterStatus !== 'All' ||
+            filterDivision !== 'All' ||
+            filterRange !== 'All' ||
+            filterSource !== 'All' ||
+            searchQuery.trim() !== '') && (
+            <button
+              type="button"
+              onClick={() => {
+                setFilterSeverity('All');
+                setFilterStatus('All');
+                setFilterDivision('All');
+                setFilterRange('All');
+                setFilterSource('All');
+                setSearchQuery('');
+              }}
+              className="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 font-semibold"
+            >
+              Reset Filters
+            </button>
+          )}
         </div>
       </div>
 
@@ -472,13 +850,16 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
             )}
           </div>
         ) : (
-          filtered.map((alert) => (
+          filtered.map((alert) => {
+            const lifecycle = inferAlertLifecycleStatus(alert);
+            const terminal = isAlertTerminal(lifecycle);
+            return (
             <div
               key={alert.id}
               className={`p-5 rounded-2xl border shadow-xs transition ${
-                !alert.acknowledged && alert.severity === 'Critical'
+                !terminal && !alert.acknowledged && alert.severity === 'Critical'
                   ? 'bg-red-950/30 border-red-800/80'
-                  : !alert.acknowledged
+                  : !terminal && !alert.acknowledged
                   ? 'bg-amber-950/25 border-amber-800/70'
                   : 'bg-slate-900 border-slate-800'
               }`}
@@ -500,6 +881,21 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
                       {alert.severity === 'Critical' && <Flame className="w-3 h-3" />}
                       {alert.severity} Risk
                     </span>
+
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${LIFECYCLE_PILL_STYLES[lifecycle]}`}
+                    >
+                      {lifecycle}
+                    </span>
+
+                    {alert.sourceType === 'conflict_prediction' && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-700/70">
+                        Forecast {alert.forecastHorizonHours || 24}h
+                        {alert.riskScore !== null && alert.riskScore !== undefined
+                          ? ` • Score ${alert.riskScore.toFixed(1)}/100`
+                          : ''}
+                      </span>
+                    )}
 
                     <span
                       className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
@@ -529,7 +925,9 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
                       <MapPin className="w-3.5 h-3.5 text-slate-500" />
                       <span>
                         Village: <strong className="text-slate-200">{alert.affectedVillage}</strong>
-                        {alert.district ? ` (${alert.district})` : ''}
+                        {alert.district ? ` (${alert.district}` : ''}
+                        {alert.forestRange ? ` • ${alert.forestRange}` : ''}
+                        {alert.district ? ')' : ''}
                       </span>
                     </div>
 
@@ -563,23 +961,32 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
 
                 {/* Right: Actions */}
                 <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 shrink-0">
-                  {!alert.acknowledged ? (
+                  <button
+                    type="button"
+                    onClick={() => setInspectedAlertId(alert.id)}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs px-3.5 py-2 rounded-lg shadow-sm transition flex items-center gap-1.5"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Inspect &amp; Decide</span>
+                  </button>
+
+                  {!alert.acknowledged && !terminal ? (
                     <button
                       type="button"
                       disabled={acknowledgingId === alert.id}
                       onClick={() => handleAcknowledgeClick(alert.id)}
-                      className="bg-red-600 hover:bg-red-500 text-white font-bold text-xs px-3.5 py-2 rounded-lg shadow-sm transition flex items-center gap-1.5 disabled:opacity-60"
+                      className="bg-red-600 hover:bg-red-500 text-white font-bold text-xs px-3.5 py-1.5 rounded-lg shadow-sm transition flex items-center gap-1.5 disabled:opacity-60"
                     >
-                      <Check className="w-4 h-4" />
+                      <Check className="w-3.5 h-3.5" />
                       <span>
-                        {acknowledgingId === alert.id ? 'Saving...' : 'Acknowledge Alert'}
+                        {acknowledgingId === alert.id ? 'Saving...' : 'Acknowledge'}
                       </span>
                     </button>
                   ) : (
                     <div className="flex flex-col items-end gap-0.5">
                       <div className="flex items-center gap-1 text-emerald-300 text-xs font-bold bg-emerald-950 px-2.5 py-1 rounded-md border border-emerald-800/60">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Acknowledged</span>
+                        <span>{lifecycle}</span>
                       </div>
                       {alert.acknowledgedBy && (
                         <span className="text-[10px] text-slate-400 font-mono">
@@ -626,7 +1033,8 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
                 </div>
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -717,7 +1125,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
                     onChange={(e) =>
                       setFormState({
                         ...formState,
-                        severity: e.target.value as IncidentSeverity | '',
+                        severity: e.target.value as AlertSeverity | '',
                       })
                     }
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-slate-100 focus:ring-1 focus:ring-emerald-500 focus:outline-hidden"
@@ -725,7 +1133,9 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
                     <option value="">Select severity level...</option>
                     <option value="Critical">Critical</option>
                     <option value="High">High</option>
+                    <option value="Medium">Medium</option>
                     <option value="Moderate">Moderate</option>
+                    <option value="Low">Low</option>
                   </select>
                   {formFieldErrors.severity && (
                     <p className="text-red-400 text-[11px] mt-1">{formFieldErrors.severity}</p>
@@ -1060,6 +1470,22 @@ export const AlertsView: React.FC<AlertsViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Phase 3 Alert Detail, Evidence, Decision Support & Audit Inspector Drawer */}
+      {inspectedAlert && (
+        <AlertDetailDrawer
+          alert={inspectedAlert}
+          currentUser={currentUser}
+          officers={officers}
+          staffFallback={staff}
+          onClose={() => setInspectedAlertId(null)}
+          onAlertMutated={async () => {
+            if (onRefreshAlerts) {
+              await onRefreshAlerts();
+            }
+          }}
+        />
       )}
     </div>
   );

@@ -1,5 +1,5 @@
 from app.core.database import Base
-from app.models.alert import Alert
+from app.models.alert import Alert, AlertAuditLog
 from app.models.animal_detection import AnimalDetection
 from app.models.animal_intelligence import (
     AlertDeliveryAttempt,
@@ -32,6 +32,7 @@ __all__ = [
     "Village",
     "RiskZone",
     "Alert",
+    "AlertAuditLog",
     "Patrol",
     "PatrolRecommendationAction",
     "TelemetryRecord",

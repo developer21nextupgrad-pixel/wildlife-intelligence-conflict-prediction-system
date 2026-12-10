@@ -15,7 +15,28 @@ SpeciesLiteral = Literal[
     "Gaur",
 ]
 
-SeverityLiteral = Literal["Low", "Moderate", "High", "Critical"]
+SeverityLiteral = Literal["Low", "Medium", "Moderate", "High", "Critical"]
+
+AlertLifecycleStatusLiteral = Literal[
+    "New",
+    "Acknowledged",
+    "Assigned",
+    "In Progress",
+    "Resolved",
+    "Dismissed",
+]
+
+AlertSourceTypeLiteral = Literal[
+    "manual",
+    "detection_rule",
+    "conflict_prediction",
+]
+
+NotificationChannelLiteral = Literal[
+    "in_app",
+    "whatsapp",
+    "sms",
+]
 
 IncidentStatusLiteral = Literal[
     "Reported",
