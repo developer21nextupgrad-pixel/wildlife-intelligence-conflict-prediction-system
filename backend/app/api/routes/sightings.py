@@ -112,7 +112,7 @@ def create_sighting(
         else f"SIGHT-2026-{uuid.uuid4().hex[:6].upper()}"
     )
     bearing = resolve_bearing(payload.movement_direction, payload.bearing_degrees)
-    _lat, _lng, gps_valid, _errs, gps_warns, gps_flags = validate_gps_coordinates(
+    _lat, _lng, gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
         payload.latitude, payload.longitude
     )
     now_utc = datetime.now(timezone.utc)
@@ -153,7 +153,7 @@ def create_sighting(
         submitted_by=principal.audit_label[:160],
         submitted_by_user_id=principal.user_id,
         gps_valid=gps_valid,
-        validation_issues_json=(gps_warns + gps_flags) or None,
+        validation_issues_json=(gps_errs + gps_warns + gps_flags) or None,
         raw_record_json=payload.model_dump(mode="json"),
         content_fingerprint=fingerprint,
     )

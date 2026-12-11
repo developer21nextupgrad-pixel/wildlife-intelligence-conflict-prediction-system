@@ -7,7 +7,7 @@ Create Date: 2026-04-20
 
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
@@ -20,24 +20,45 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _has_table(bind, table_name: str) -> bool:
+def _is_offline_mode() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except (NameError, AttributeError):
+        return False
+
+
+def _has_table(bind, table_name: str, *, offline_default: bool = False) -> bool:
+    if _is_offline_mode():
+        return offline_default
     return table_name in inspect(bind).get_table_names()
 
 
-def _has_columns(bind, table_name: str, columns: Sequence[str]) -> bool:
+def _has_columns(
+    bind, table_name: str, columns: Sequence[str], *, offline_default: bool = True
+) -> bool:
+    if _is_offline_mode():
+        return offline_default
     if not _has_table(bind, table_name):
         return False
     existing = {col.get("name") for col in inspect(bind).get_columns(table_name)}
     return all(col in existing for col in columns)
 
 
-def _has_index(bind, table_name: str, index_name: str) -> bool:
+def _has_index(
+    bind, table_name: str, index_name: str, *, offline_default: bool = False
+) -> bool:
+    if _is_offline_mode():
+        return offline_default
     if not _has_table(bind, table_name):
         return False
     return any(idx.get("name") == index_name for idx in inspect(bind).get_indexes(table_name))
 
 
-def _has_index_on_columns(bind, table_name: str, columns: Sequence[str]) -> bool:
+def _has_index_on_columns(
+    bind, table_name: str, columns: Sequence[str], *, offline_default: bool = False
+) -> bool:
+    if _is_offline_mode():
+        return offline_default
     if not _has_table(bind, table_name):
         return False
     target = list(columns)
@@ -54,6 +75,8 @@ def _is_postgres(bind) -> bool:
 def _has_postgis(bind) -> bool:
     if not _is_postgres(bind):
         return False
+    if _is_offline_mode():
+        return True
     row = bind.execute(
         sa.text("SELECT 1 FROM pg_extension WHERE extname = 'postgis'")
     ).first()
@@ -146,7 +169,10 @@ def upgrade() -> None:
         _has_columns(bind, "animal_embeddings", ["animal_identity_id", "observed_at"])
         and not _has_index(bind, "animal_embeddings", "ix_animal_embeddings_identity_observed")
         and not _has_index_on_columns(
-            bind, "animal_embeddings", ["animal_identity_id", "observed_at"]
+            bind,
+            "animal_embeddings",
+            ["animal_identity_id", "observed_at"],
+            offline_default=True,
         )
     ):
         op.create_index(
@@ -155,7 +181,7 @@ def upgrade() -> None:
             ["animal_identity_id", "observed_at"],
         )
 
-    if _has_table(bind, "reid_matches"):
+    if _has_table(bind, "reid_matches", offline_default=True):
         if (
             _has_columns(bind, "reid_matches", ["matched_animal_id", "review_status"])
             and not _has_index(bind, "reid_matches", "ix_reid_matches_matched_review")
@@ -227,8 +253,13 @@ def downgrade() -> None:
         ("patrol_recommendation_actions", "ix_patrol_rec_actions_zone_horizon"),
         ("patrol_recommendation_actions", "ix_patrol_rec_actions_key_acted"),
     ]:
-        if _has_index(bind, table_name, index_name):
+        if _has_index(
+            bind,
+            table_name,
+            index_name,
+            offline_default=(index_name != "ix_animal_embeddings_identity_observed"),
+        ):
             op.drop_index(index_name, table_name=table_name)
 
-    if _has_table(bind, "patrol_recommendation_actions"):
+    if _has_table(bind, "patrol_recommendation_actions", offline_default=True):
         op.drop_table("patrol_recommendation_actions")

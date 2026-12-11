@@ -471,8 +471,11 @@ def test_authentication_required_and_existing_alert_patrol_regression(
     client: TestClient,
     db_session: Session,
 ) -> None:
-    # Unauthenticated requests must be rejected with 401
+    # Unauthenticated requests must be rejected with 401 across all alert & notification routes
+    assert anon_client.get("/api/v1/alerts").status_code == 401
     assert anon_client.get("/api/v1/alerts/summary").status_code == 401
+    assert anon_client.get("/api/v1/alerts/notifications/status").status_code == 401
+    assert anon_client.get("/api/v1/alerts/notifications/in-app").status_code == 401
     assert anon_client.post("/api/v1/alerts/generate-from-prediction", json={"horizon_hours": 24}).status_code == 401
 
     # Existing Alert CRUD (POST -> GET -> PUT -> DELETE) still works seamlessly
@@ -493,6 +496,32 @@ def test_authentication_required_and_existing_alert_patrol_regression(
     assert create_resp.status_code == 201
     created = create_resp.json()
     assert created["lifecycle_status"] == "New"
+
+    # Unauthenticated lifecycle & notification mutations on an existing alert must also return 401
+    alert_id = created["id"]
+    assert anon_client.get(f"/api/v1/alerts/{alert_id}/detail").status_code == 401
+    assert anon_client.post(f"/api/v1/alerts/{alert_id}/acknowledge").status_code == 401
+    assert (
+        anon_client.post(
+            f"/api/v1/alerts/{alert_id}/assign",
+            json={"officer_id": str(uuid.uuid4())},
+        ).status_code
+        == 401
+    )
+    assert (
+        anon_client.post(
+            f"/api/v1/alerts/{alert_id}/transition",
+            json={"target_status": "Acknowledged"},
+        ).status_code
+        == 401
+    )
+    assert (
+        anon_client.post(
+            f"/api/v1/alerts/{alert_id}/notify",
+            json={"channels": ["in_app"]},
+        ).status_code
+        == 401
+    )
 
     # Audit log created on POST
     logs = list(

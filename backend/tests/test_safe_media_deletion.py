@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
+import os
 from pathlib import Path
 import uuid
 
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,7 +29,15 @@ from app.models import (
     VideoDetectionJob,
 )
 from app.services.media_cleanup import StorageCleanupFailureStore
-from app.services.storage import LocalFilesystemStorageBackend, get_storage_backend
+from app.services.storage import (
+    FilesystemObjectStorage,
+    LocalFilesystemStorageBackend,
+    ObjectStorageBackend,
+    ObjectStorageError,
+    S3ObjectStorage,
+    build_storage_backend,
+    get_storage_backend,
+)
 from tests.conftest import make_test_settings, make_test_token
 
 
@@ -1740,7 +1752,7 @@ def test_vercel_frontend_origin_cors_preflight_delete_409_and_429_headers(
     db_session: Session, tmp_path: Path
 ):
     vercel_origin = "https://wildlife-intelligence-conflict-pred.vercel.app"
-    storage = FilesystemStorageBackend(tmp_path / "storage")
+    storage = LocalFilesystemStorageBackend(tmp_path / "storage")
     settings = make_test_settings(
         local_storage_dir=str(tmp_path / "storage"),
         cors_origins=vercel_origin,
@@ -1807,6 +1819,230 @@ def test_vercel_frontend_origin_cors_preflight_delete_409_and_429_headers(
         rate_limited = client.get("/api/v1/animal-intelligence/animals", headers=admin_headers)
         assert rate_limited.status_code == 429
         assert rate_limited.headers.get("access-control-allow-origin") == vercel_origin
+
+
+def test_storage_backend_public_class_alias_and_crud_operations(tmp_path: Path):
+    """Both LocalFilesystemStorageBackend and FilesystemObjectStorage remain supported without duplication."""
+    assert LocalFilesystemStorageBackend is FilesystemObjectStorage
+    assert issubclass(LocalFilesystemStorageBackend, ObjectStorageBackend)
+
+    root_dir = tmp_path / "storage_root"
+    settings = make_test_settings(local_storage_dir=str(root_dir), storage_backend="filesystem")
+    built = build_storage_backend(settings)
+    assert isinstance(built, FilesystemObjectStorage)
+    assert isinstance(built, LocalFilesystemStorageBackend)
+    assert built.root_dir == root_dir.resolve()
+
+    storage = LocalFilesystemStorageBackend(root_dir)
+
+    # Create via both put_bytes and save_bytes
+    key_a = storage.put_bytes("detections/tiger_a.jpg", b"tiger-a-bytes", "image/jpeg")
+    key_b = storage.save_bytes(
+        "detections/leopard_b.jpg", b"leopard-b-bytes", content_type="image/jpeg"
+    )
+    assert key_a == "detections/tiger_a.jpg"
+    assert key_b == "detections/leopard_b.jpg"
+
+    # Read, size, byte-range, put_file, and download_to_file
+    assert storage.exists(key_a) is True
+    assert storage.get_bytes(key_a) == b"tiger-a-bytes"
+    assert storage.get_size(key_a) == len(b"tiger-a-bytes")
+    assert storage.get_byte_range(key_a, 0, 4) == b"tiger"
+
+    src_file = tmp_path / "upload_source.bin"
+    src_file.write_bytes(b"uploaded-from-file")
+    key_c = storage.put_file("videos/clip.mp4", src_file, content_type="video/mp4")
+    downloaded = storage.download_to_file(key_c, tmp_path / "downloaded.bin")
+    assert downloaded.read_bytes() == b"uploaded-from-file"
+
+    # Deleting one object must not affect unrelated files
+    storage.delete(key_a)
+    assert storage.exists(key_a) is False
+    assert storage.exists(key_b) is True
+    assert storage.get_bytes(key_b) == b"leopard-b-bytes"
+    assert storage.get_bytes(key_c) == b"uploaded-from-file"
+
+    # Deleting a nonexistent key is idempotent
+    storage.delete("detections/does_not_exist.jpg")
+    storage.delete(key_a)
+
+    # Deleting a directory key must raise rather than silently reporting success
+    with pytest.raises(ValueError, match="directory"):
+        storage.delete("detections")
+    assert (root_dir / "detections").is_dir()
+    assert storage.exists(key_b) is True
+
+
+@pytest.mark.parametrize(
+    "unsafe_key",
+    [
+        "../outside.txt",
+        "detections/../../outside.txt",
+        "/etc/passwd",
+        "/outside.txt",
+        "\\etc\\passwd",
+        "detections\\..\\outside.txt",
+        "%2e%2e/outside.txt",
+        ".",
+        "detections/./file.jpg",
+        "detections//file.jpg",
+        "detections/",
+        "",
+        "   ",
+        "detections/bad\x00key.jpg",
+        "detections/bad\nkey.jpg",
+    ],
+)
+def test_local_filesystem_storage_rejects_path_traversal_and_unsafe_keys(
+    tmp_path: Path, unsafe_key: str
+):
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_bytes(b"sensitive-outside-content")
+
+    storage = LocalFilesystemStorageBackend(tmp_path / "storage_root")
+    src_file = tmp_path / "src.bin"
+    src_file.write_bytes(b"payload")
+
+    with pytest.raises(ValueError):
+        storage.put_bytes(unsafe_key, b"overwrite")
+    with pytest.raises(ValueError):
+        storage.save_bytes(unsafe_key, b"overwrite")
+    with pytest.raises(ValueError):
+        storage.put_file(unsafe_key, src_file)
+    with pytest.raises(ValueError):
+        storage.get_bytes(unsafe_key)
+    with pytest.raises(ValueError):
+        storage.delete(unsafe_key)
+    with pytest.raises(ValueError):
+        storage.download_to_file(unsafe_key, tmp_path / "out.bin")
+    assert storage.exists(unsafe_key) is False
+    assert outside_file.read_bytes() == b"sensitive-outside-content"
+
+
+def test_local_filesystem_storage_blocks_symlink_escape_and_internal_redirection(
+    tmp_path: Path,
+):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_bytes(b"do-not-touch")
+
+    root_dir = tmp_path / "storage_root"
+    storage = LocalFilesystemStorageBackend(root_dir)
+    sibling_key = storage.put_bytes("detections/keep.jpg", b"keep-original", "image/jpeg")
+
+    escape_file_link = root_dir / "escape_file.txt"
+    escape_dir_link = root_dir / "escape_dir"
+    internal_link = root_dir / "detections" / "alias_keep.jpg"
+    tmp_symlink = root_dir / "detections" / "target.jpg.tmp"
+
+    try:
+        os.symlink(outside_file, escape_file_link)
+        os.symlink(outside_dir, escape_dir_link, target_is_directory=True)
+        os.symlink(root_dir / sibling_key, internal_link)
+        os.symlink(outside_file, tmp_symlink)
+    except OSError as exc:
+        pytest.skip(f"OS does not permit creating symlinks in test environment: {exc}")
+
+    # Direct symlink escaping storage root
+    for op in (
+        lambda: storage.delete("escape_file.txt"),
+        lambda: storage.get_bytes("escape_file.txt"),
+        lambda: storage.put_bytes("escape_file.txt", b"hacked"),
+    ):
+        with pytest.raises(ValueError, match="Symlink"):
+            op()
+    assert storage.exists("escape_file.txt") is False
+    assert outside_file.read_bytes() == b"do-not-touch"
+
+    # Symlinked directory pointing outside storage root
+    for op in (
+        lambda: storage.delete("escape_dir/secret.txt"),
+        lambda: storage.get_bytes("escape_dir/secret.txt"),
+        lambda: storage.put_bytes("escape_dir/new.txt", b"hacked"),
+    ):
+        with pytest.raises(ValueError, match="Symlink"):
+            op()
+    assert storage.exists("escape_dir/secret.txt") is False
+    assert outside_file.read_bytes() == b"do-not-touch"
+
+    # Internal symlink redirecting to an unrelated sibling file inside storage root
+    with pytest.raises(ValueError, match="Symlink"):
+        storage.delete("detections/alias_keep.jpg")
+    with pytest.raises(ValueError, match="Symlink"):
+        storage.put_bytes("detections/alias_keep.jpg", b"overwritten")
+    assert storage.exists("detections/alias_keep.jpg") is False
+    assert storage.get_bytes(sibling_key) == b"keep-original"
+
+    # Pre-existing symlink at .tmp staging path must be rejected on write
+    with pytest.raises(ValueError, match="Symlink"):
+        storage.put_bytes("detections/target.jpg", b"overwrite-via-tmp")
+    assert outside_file.read_bytes() == b"do-not-touch"
+
+
+def test_s3_storage_backend_compatibility_and_failed_deletion_handling(monkeypatch):
+    """S3/Tigris storage abstraction preserves save_bytes/put_bytes/delete and surfaces deletion errors."""
+    stored: dict[tuple[str, str], bytes] = {}
+    fail_next_delete = False
+
+    class FakeS3Client:
+        def put_object(self, Bucket, Key, Body, ContentType):
+            stored[(Bucket, Key)] = Body
+
+        def get_object(self, Bucket, Key):
+            if (Bucket, Key) not in stored:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchKey", "Message": "Not found"}},
+                    "GetObject",
+                )
+            return {"Body": io.BytesIO(stored[(Bucket, Key)])}
+
+        def head_object(self, Bucket, Key):
+            if (Bucket, Key) not in stored:
+                raise ClientError(
+                    {"Error": {"Code": "404", "Message": "Not found"}},
+                    "HeadObject",
+                )
+            return {"ContentLength": len(stored[(Bucket, Key)])}
+
+        def delete_object(self, Bucket, Key):
+            if fail_next_delete:
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Delete denied"}},
+                    "DeleteObject",
+                )
+            stored.pop((Bucket, Key), None)
+
+    monkeypatch.setattr("app.services.storage.boto3.client", lambda *a, **kw: FakeS3Client())
+    s3 = S3ObjectStorage(
+        bucket="wicps-prod-media",
+        endpoint_url="https://fly.storage.tigris.dev",
+        access_key_id="tid_test_key",
+        secret_access_key="tsec_test_secret",
+    )
+
+    key = s3.save_bytes("detections/s3_item.jpg", b"s3-image-bytes", content_type="image/jpeg")
+    assert key == "detections/s3_item.jpg"
+    assert s3.exists(key) is True
+    assert s3.get_bytes(key) == b"s3-image-bytes"
+
+    # Invalid keys are rejected before any S3 call
+    with pytest.raises(ValueError):
+        s3.delete("../escape.jpg")
+    with pytest.raises(ValueError):
+        s3.delete("/etc/passwd")
+
+    # Failed S3 deletion raises ObjectStorageError rather than silently succeeding
+    fail_next_delete = True
+    with pytest.raises(ObjectStorageError, match="AccessDenied"):
+        s3.delete(key)
+    assert s3.exists(key) is True
+
+    # Normal S3 deletion succeeds cleanly
+    fail_next_delete = False
+    s3.delete(key)
+    assert s3.exists(key) is False
+
 
 
 

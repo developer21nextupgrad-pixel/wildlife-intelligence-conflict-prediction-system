@@ -134,6 +134,50 @@ def test_alembic_resolves_same_database_url_as_fastapi(monkeypatch: pytest.Monke
     alembic_command.upgrade(cfg, "0006_security_reid_idemp:head", sql=True)
 
 
+def test_alembic_offline_sql_generation_from_base_to_head_and_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: migrations 0010..0013 must generate offline PostgreSQL SQL cleanly
+    without calling sa.inspect(MockConnection) or executing live queries on MockConnection.
+    """
+    import io
+
+    from alembic import command as alembic_command
+    from alembic.config import Config as AlembicConfig
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+psycopg://wicps_user:pw%40123@localhost:5433/wicps",
+    )
+
+    backend_dir = Path(__file__).resolve().parents[1]
+
+    up_buf = io.StringIO()
+    up_cfg = AlembicConfig(str(backend_dir / "alembic.ini"), output_buffer=up_buf)
+    up_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    alembic_command.upgrade(up_cfg, "base:head", sql=True)
+    up_sql = up_buf.getvalue()
+
+    assert "merged_into_identity_id" in up_sql
+    assert "patrol_recommendation_actions" in up_sql
+    assert "ix_animal_embeddings_point_gist" in up_sql
+    assert "alert_audit_logs" in up_sql
+    assert "data_import_batches" in up_sql
+    assert "data_verification_audit_logs" in up_sql
+    assert "verification_status" in up_sql
+
+    down_buf = io.StringIO()
+    down_cfg = AlembicConfig(str(backend_dir / "alembic.ini"), output_buffer=down_buf)
+    down_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    alembic_command.downgrade(down_cfg, "head:0009_live_cctv_monitoring", sql=True)
+    down_sql = down_buf.getvalue()
+
+    assert "DROP TABLE data_import_batches" in down_sql
+    assert "DROP TABLE alert_audit_logs" in down_sql
+    assert "DROP TABLE patrol_recommendation_actions" in down_sql
+
+
 def test_check_database_health_handles_postgres_without_postgis() -> None:
     class _NestedCtx:
         def __enter__(self):

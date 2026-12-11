@@ -579,13 +579,37 @@ def test_manual_incident_and_sighting_creation_preserve_pending_governance(
     )
     assert bypass_sgt.status_code == 403
 
-    # Updating sighting coordinates to (0, 0) recomputes gps_valid=False
+    # Updating sighting coordinates to (0, 0) recomputes gps_valid=False and persists GPS errors
     bad_gps_sgt = operator_client.put(
         f"/api/v1/sightings/{sgt['id']}",
         json={"latitude": 0.0, "longitude": 0.0},
     )
     assert bad_gps_sgt.status_code == 200
-    assert bad_gps_sgt.json()["gps_valid"] is False
+    bad_gps_sgt_body = bad_gps_sgt.json()
+    assert bad_gps_sgt_body["gps_valid"] is False
+    assert bad_gps_sgt_body["validation_issues_json"]
+
+    # Manual incident creation with Null Island (0, 0) preserves GPS error details instead of discarding them
+    bad_create_inc = operator_client.post(
+        "/api/v1/incidents",
+        json={
+            "species": "Bengal Tiger",
+            "date_time": datetime.now(timezone.utc).isoformat(),
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "village": "Null Island Check",
+            "district": "Dudhwa Division",
+            "forest_range": "Dudhwa Range",
+            "incident_type": "Village Incursion",
+            "severity": "Low",
+            "description": "Coordinate validation persistence regression test.",
+            "reported_by": "Beat Officer",
+        },
+    )
+    assert bad_create_inc.status_code == 201
+    bad_inc_body = bad_create_inc.json()
+    assert bad_inc_body["gps_valid"] is False
+    assert bad_inc_body["validation_issues_json"]
 
 
 def test_xlsx_xxe_doctype_rejected_and_commit_failure_rolls_back_cleanly(

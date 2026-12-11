@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 from app.models.base import GUID
@@ -31,23 +31,64 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _has_table(inspector: sa.Inspector, table_name: str) -> bool:
+def _is_offline_mode() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except (NameError, AttributeError):
+        return False
+
+
+def _get_inspector(bind) -> sa.Inspector | None:
+    if _is_offline_mode():
+        return None
+    return sa.inspect(bind)
+
+
+def _has_table(
+    inspector: sa.Inspector | None, table_name: str, *, offline_default: bool = True
+) -> bool:
+    if inspector is None:
+        return offline_default
     return table_name in set(inspector.get_table_names())
 
 
-def _has_column(inspector: sa.Inspector, table_name: str, column_name: str) -> bool:
+def _has_column(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    column_name: str,
+    *,
+    offline_default: bool = False,
+) -> bool:
+    if inspector is None:
+        return offline_default
     if not _has_table(inspector, table_name):
         return False
     return any(col["name"] == column_name for col in inspector.get_columns(table_name))
 
 
-def _has_index(inspector: sa.Inspector, table_name: str, index_name: str) -> bool:
+def _has_index(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    index_name: str,
+    *,
+    offline_default: bool = False,
+) -> bool:
+    if inspector is None:
+        return offline_default
     if not _has_table(inspector, table_name):
         return False
     return any(idx["name"] == index_name for idx in inspector.get_indexes(table_name))
 
 
-def _has_check_constraint(inspector: sa.Inspector, table_name: str, constraint_name: str) -> bool:
+def _has_check_constraint(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    constraint_name: str,
+    *,
+    offline_default: bool = False,
+) -> bool:
+    if inspector is None:
+        return offline_default
     if not _has_table(inspector, table_name):
         return False
     return any(
@@ -58,10 +99,10 @@ def _has_check_constraint(inspector: sa.Inspector, table_name: str, constraint_n
 
 def upgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
+    inspector = _get_inspector(bind)
 
     # 1. Create `data_import_batches`
-    if not _has_table(inspector, "data_import_batches"):
+    if not _has_table(inspector, "data_import_batches", offline_default=False):
         op.create_table(
             "data_import_batches",
             sa.Column("id", GUID(), primary_key=True, nullable=False),
@@ -138,8 +179,8 @@ def upgrade() -> None:
         )
 
     # 2. Create `data_import_rows`
-    inspector = sa.inspect(bind)
-    if not _has_table(inspector, "data_import_rows"):
+    inspector = _get_inspector(bind)
+    if not _has_table(inspector, "data_import_rows", offline_default=False):
         op.create_table(
             "data_import_rows",
             sa.Column("id", GUID(), primary_key=True, nullable=False),
@@ -181,8 +222,8 @@ def upgrade() -> None:
         op.create_index("ix_data_import_rows_created_record_id", "data_import_rows", ["created_record_id"])
 
     # 3. Create `data_verification_audit_logs`
-    inspector = sa.inspect(bind)
-    if not _has_table(inspector, "data_verification_audit_logs"):
+    inspector = _get_inspector(bind)
+    if not _has_table(inspector, "data_verification_audit_logs", offline_default=False):
         op.create_table(
             "data_verification_audit_logs",
             sa.Column("id", GUID(), primary_key=True, nullable=False),
@@ -230,8 +271,8 @@ def upgrade() -> None:
         )
 
     # 4. Extend `incidents` additively
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "incidents"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "incidents", offline_default=True):
         incident_cols: list[tuple[str, sa.Column]] = [
             (
                 "verification_status",
@@ -295,7 +336,7 @@ def upgrade() -> None:
             if not _has_column(inspector, "incidents", col_name):
                 op.add_column("incidents", col_def)
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         for idx_name, cols in (
             ("ix_incidents_verification_status", ["verification_status"]),
             ("ix_incidents_import_batch_id", ["import_batch_id"]),
@@ -348,8 +389,8 @@ def upgrade() -> None:
         )
 
     # 5. Extend `sightings` additively
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "sightings"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "sightings", offline_default=True):
         sighting_cols: list[tuple[str, sa.Column]] = [
             (
                 "verification_status",
@@ -422,7 +463,7 @@ def upgrade() -> None:
             if not _has_column(inspector, "sightings", col_name):
                 op.add_column("sightings", col_def)
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         for idx_name, cols in (
             ("ix_sightings_verification_status", ["verification_status"]),
             ("ix_sightings_import_batch_id", ["import_batch_id"]),
@@ -475,11 +516,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
+    inspector = _get_inspector(bind)
 
-    if _has_table(inspector, "sightings"):
+    if _has_table(inspector, "sightings", offline_default=True):
         if bind.dialect.name != "sqlite" and _has_check_constraint(
-            inspector, "sightings", "ck_sightings_verification_status"
+            inspector, "sightings", "ck_sightings_verification_status", offline_default=True
         ):
             op.drop_constraint("ck_sightings_verification_status", "sightings", type_="check")
         for idx_name in (
@@ -487,7 +528,7 @@ def downgrade() -> None:
             "ix_sightings_import_batch_id",
             "ix_sightings_verification_status",
         ):
-            if _has_index(inspector, "sightings", idx_name):
+            if _has_index(inspector, "sightings", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="sightings")
         for col_name in (
             "content_fingerprint",
@@ -506,13 +547,13 @@ def downgrade() -> None:
             "verified_by",
             "verification_status",
         ):
-            if _has_column(inspector, "sightings", col_name):
+            if _has_column(inspector, "sightings", col_name, offline_default=True):
                 op.drop_column("sightings", col_name)
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "incidents"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "incidents", offline_default=True):
         if bind.dialect.name != "sqlite" and _has_check_constraint(
-            inspector, "incidents", "ck_incidents_verification_status"
+            inspector, "incidents", "ck_incidents_verification_status", offline_default=True
         ):
             op.drop_constraint("ck_incidents_verification_status", "incidents", type_="check")
         for idx_name in (
@@ -520,7 +561,7 @@ def downgrade() -> None:
             "ix_incidents_import_batch_id",
             "ix_incidents_verification_status",
         ):
-            if _has_index(inspector, "incidents", idx_name):
+            if _has_index(inspector, "incidents", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="incidents")
         for col_name in (
             "content_fingerprint",
@@ -538,22 +579,22 @@ def downgrade() -> None:
             "verified_by",
             "verification_status",
         ):
-            if _has_column(inspector, "incidents", col_name):
+            if _has_column(inspector, "incidents", col_name, offline_default=True):
                 op.drop_column("incidents", col_name)
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "data_verification_audit_logs"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "data_verification_audit_logs", offline_default=True):
         for idx_name in (
             "ix_data_verif_audit_actor",
             "ix_data_verif_audit_created",
             "ix_data_verif_audit_record",
         ):
-            if _has_index(inspector, "data_verification_audit_logs", idx_name):
+            if _has_index(inspector, "data_verification_audit_logs", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="data_verification_audit_logs")
         op.drop_table("data_verification_audit_logs")
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "data_import_rows"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "data_import_rows", offline_default=True):
         for idx_name in (
             "ix_data_import_rows_created_record_id",
             "ix_data_import_rows_fingerprint",
@@ -561,12 +602,12 @@ def downgrade() -> None:
             "ix_data_import_rows_batch_row",
             "ix_data_import_rows_batch_id",
         ):
-            if _has_index(inspector, "data_import_rows", idx_name):
+            if _has_index(inspector, "data_import_rows", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="data_import_rows")
         op.drop_table("data_import_rows")
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "data_import_batches"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "data_import_batches", offline_default=True):
         for idx_name in (
             "ix_data_import_batches_submitted_by_user_id",
             "ix_data_import_batches_is_demo",
@@ -575,6 +616,6 @@ def downgrade() -> None:
             "ix_data_import_batches_dataset_status",
             "ix_data_import_batches_batch_code",
         ):
-            if _has_index(inspector, "data_import_batches", idx_name):
+            if _has_index(inspector, "data_import_batches", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="data_import_batches")
         op.drop_table("data_import_batches")

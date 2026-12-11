@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 from app.models.base import GUID
@@ -21,17 +21,50 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _has_table(inspector: sa.Inspector, table_name: str) -> bool:
+def _is_offline_mode() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except (NameError, AttributeError):
+        return False
+
+
+def _get_inspector(bind) -> sa.Inspector | None:
+    if _is_offline_mode():
+        return None
+    return sa.inspect(bind)
+
+
+def _has_table(
+    inspector: sa.Inspector | None, table_name: str, *, offline_default: bool = True
+) -> bool:
+    if inspector is None:
+        return offline_default
     return table_name in set(inspector.get_table_names())
 
 
-def _has_column(inspector: sa.Inspector, table_name: str, column_name: str) -> bool:
+def _has_column(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    column_name: str,
+    *,
+    offline_default: bool = False,
+) -> bool:
+    if inspector is None:
+        return offline_default
     if not _has_table(inspector, table_name):
         return False
     return any(col["name"] == column_name for col in inspector.get_columns(table_name))
 
 
-def _has_index(inspector: sa.Inspector, table_name: str, index_name: str) -> bool:
+def _has_index(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    index_name: str,
+    *,
+    offline_default: bool = False,
+) -> bool:
+    if inspector is None:
+        return offline_default
     if not _has_table(inspector, table_name):
         return False
     return any(idx["name"] == index_name for idx in inspector.get_indexes(table_name))
@@ -39,7 +72,7 @@ def _has_index(inspector: sa.Inspector, table_name: str, index_name: str) -> boo
 
 def upgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
+    inspector = _get_inspector(bind)
 
     # 1. Extend existing `alerts` table additively (preserve all existing rows & columns)
     if _has_table(inspector, "alerts"):
@@ -124,7 +157,7 @@ def upgrade() -> None:
             if not _has_column(inspector, "alerts", col_name):
                 op.add_column("alerts", col_def)
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         alert_indexes = [
             ("ix_alerts_forest_range", ["forest_range"]),
             ("ix_alerts_lifecycle_status", ["lifecycle_status"]),
@@ -168,7 +201,7 @@ def upgrade() -> None:
         )
 
     # 2. Extend existing `alert_delivery_attempts` table additively
-    inspector = sa.inspect(bind)
+    inspector = _get_inspector(bind)
     if _has_table(inspector, "alert_delivery_attempts"):
         delivery_columns: list[tuple[str, sa.Column]] = [
             (
@@ -189,7 +222,7 @@ def upgrade() -> None:
             if not _has_column(inspector, "alert_delivery_attempts", col_name):
                 op.add_column("alert_delivery_attempts", col_def)
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "alert_delivery_attempts", "ix_alert_delivery_attempts_dedup_key"):
             op.create_index(
                 "ix_alert_delivery_attempts_dedup_key",
@@ -208,8 +241,8 @@ def upgrade() -> None:
             )
 
     # 3. Create `alert_audit_logs` table for full alert lifecycle accountability
-    inspector = sa.inspect(bind)
-    if not _has_table(inspector, "alert_audit_logs"):
+    inspector = _get_inspector(bind)
+    if not _has_table(inspector, "alert_audit_logs", offline_default=False):
         op.create_table(
             "alert_audit_logs",
             sa.Column("id", GUID(), primary_key=True, nullable=False),
@@ -250,32 +283,32 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
+    inspector = _get_inspector(bind)
 
-    if _has_table(inspector, "alert_audit_logs"):
+    if _has_table(inspector, "alert_audit_logs", offline_default=True):
         for idx_name in (
             "ix_alert_audit_logs_actor",
             "ix_alert_audit_logs_alert_created",
             "ix_alert_audit_logs_alert_id",
         ):
-            if _has_index(inspector, "alert_audit_logs", idx_name):
+            if _has_index(inspector, "alert_audit_logs", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="alert_audit_logs")
         op.drop_table("alert_audit_logs")
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "alert_delivery_attempts"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "alert_delivery_attempts", offline_default=True):
         for idx_name in (
             "ix_alert_delivery_attempts_recipient_user_id",
             "ix_alert_delivery_attempts_dedup_key",
         ):
-            if _has_index(inspector, "alert_delivery_attempts", idx_name):
+            if _has_index(inspector, "alert_delivery_attempts", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="alert_delivery_attempts")
         for col_name in ("read_at", "error_code", "dedup_key", "provider_name", "recipient_user_id"):
-            if _has_column(inspector, "alert_delivery_attempts", col_name):
+            if _has_column(inspector, "alert_delivery_attempts", col_name, offline_default=True):
                 op.drop_column("alert_delivery_attempts", col_name)
 
-    inspector = sa.inspect(bind)
-    if _has_table(inspector, "alerts"):
+    inspector = _get_inspector(bind)
+    if _has_table(inspector, "alerts", offline_default=True):
         for idx_name in (
             "ix_alerts_assigned_officer_id",
             "ix_alerts_dedup_lifecycle",
@@ -286,7 +319,7 @@ def downgrade() -> None:
             "ix_alerts_lifecycle_status",
             "ix_alerts_forest_range",
         ):
-            if _has_index(inspector, "alerts", idx_name):
+            if _has_index(inspector, "alerts", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="alerts")
         for col_name in (
             "updated_by",
@@ -310,5 +343,5 @@ def downgrade() -> None:
             "lifecycle_status",
             "forest_range",
         ):
-            if _has_column(inspector, "alerts", col_name):
+            if _has_column(inspector, "alerts", col_name, offline_default=True):
                 op.drop_column("alerts", col_name)

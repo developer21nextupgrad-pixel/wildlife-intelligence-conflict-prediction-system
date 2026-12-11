@@ -20,8 +20,22 @@ _SAFE_KEY_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
 
 
 def validate_object_key(key: str) -> str:
-    cleaned = key.strip().lstrip("/")
-    if not cleaned or ".." in cleaned.split("/") or not _SAFE_KEY_RE.match(cleaned):
+    if not isinstance(key, str):
+        raise ValueError(f"Invalid object storage key: {key!r}")
+    if "\x00" in key or "\n" in key or "\r" in key:
+        raise ValueError(f"Invalid object storage key: {key!r}")
+    cleaned = key.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or "\\" in cleaned
+    ):
+        raise ValueError(f"Invalid object storage key: {key!r}")
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"Invalid object storage key: {key!r}")
+    if not _SAFE_KEY_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid object storage key: {key!r}")
     return cleaned
 
@@ -160,6 +174,12 @@ class ObjectStorageBackend(ABC):
     def delete(self, key: str) -> None:
         raise NotImplementedError
 
+    def save_bytes(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> str:
+        """Backward-compatible alias for :meth:`put_bytes`."""
+        return self.put_bytes(key, data, content_type=content_type)
+
     def put_file(
         self, key: str, local_path: str | Path, content_type: str = "application/octet-stream"
     ) -> str:
@@ -191,16 +211,31 @@ class FilesystemObjectStorage(ObjectStorageBackend):
 
     def _resolve_path(self, key: str) -> Path:
         safe_key = validate_object_key(key)
-        target = (self.root_dir / safe_key).resolve()
-        if self.root_dir != target and self.root_dir not in target.parents:
+        # Inspect every path component below root_dir before resolving so a
+        # symlink cannot escape the storage root or redirect reads/writes/deletes
+        # to an unrelated sibling file inside the storage root.
+        current = self.root_dir
+        for part in safe_key.split("/"):
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(
+                    f"Symlink path component is not permitted in object storage: {key!r}"
+                )
+
+        target = current.resolve(strict=False)
+        if target == self.root_dir or self.root_dir not in target.parents:
             raise ValueError("Object key escapes storage root directory.")
         return target
 
     def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
         safe_key = validate_object_key(key)
         target = self._resolve_path(safe_key)
+        if target.is_dir():
+            raise ValueError(f"Cannot overwrite directory path as object key: {key!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target.with_suffix(target.suffix + ".tmp")
+        if tmp_path.is_symlink():
+            raise ValueError(f"Symlink temporary path is not permitted: {key!r}")
         tmp_path.write_bytes(data)
         tmp_path.replace(target)
         return safe_key
@@ -219,16 +254,24 @@ class FilesystemObjectStorage(ObjectStorageBackend):
 
     def delete(self, key: str) -> None:
         target = self._resolve_path(key)
-        if target.is_file():
+        if target.is_dir():
+            raise ValueError(f"Cannot delete directory path as object key: {key!r}")
+        try:
             target.unlink()
+        except FileNotFoundError:
+            return
 
     def put_file(
         self, key: str, local_path: str | Path, content_type: str = "application/octet-stream"
     ) -> str:
         safe_key = validate_object_key(key)
         target = self._resolve_path(safe_key)
+        if target.is_dir():
+            raise ValueError(f"Cannot overwrite directory path as object key: {key!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target.with_suffix(target.suffix + ".tmp")
+        if tmp_path.is_symlink():
+            raise ValueError(f"Symlink temporary path is not permitted: {key!r}")
         with Path(local_path).open("rb") as src, tmp_path.open("wb") as dst:
             shutil.copyfileobj(src, dst, length=1024 * 1024)
         tmp_path.replace(target)
@@ -265,6 +308,11 @@ class FilesystemObjectStorage(ObjectStorageBackend):
             "reachable": self.root_dir.is_dir(),
             "root_dir": str(self.root_dir),
         }
+
+
+# Backward-compatible public alias preserving the legacy local filesystem
+# storage backend class name without duplicating FilesystemObjectStorage.
+LocalFilesystemStorageBackend = FilesystemObjectStorage
 
 
 class S3ObjectStorage(ObjectStorageBackend):

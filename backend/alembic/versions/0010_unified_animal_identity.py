@@ -7,7 +7,7 @@ Create Date: 2026-04-12 00:00:00.000000
 
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 from app.models.base import GUID
@@ -17,19 +17,51 @@ down_revision: Union[str, None] = "0009_live_cctv_monitoring"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
+_OFFLINE_EXISTING_TABLES: frozenset[str] = frozenset(
+    {
+        "animal_identities",
+        "animal_embeddings",
+        "reid_matches",
+        "identity_review_logs",
+        "video_detection_events",
+        "cctv_detection_events",
+    }
+)
 
-def _has_column(inspector: sa.Inspector, table: str, column: str) -> bool:
+
+def _is_offline_mode() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except (NameError, AttributeError):
+        return False
+
+
+def _get_inspector(bind) -> sa.Inspector | None:
+    if _is_offline_mode():
+        return None
+    return sa.inspect(bind)
+
+
+def _has_column(inspector: sa.Inspector | None, table: str, column: str) -> bool:
+    if inspector is None:
+        return False
     return any(col["name"] == column for col in inspector.get_columns(table))
 
 
-def _has_index(inspector: sa.Inspector, table: str, index_name: str) -> bool:
+def _has_index(inspector: sa.Inspector | None, table: str, index_name: str) -> bool:
+    if inspector is None:
+        return False
     return any(idx["name"] == index_name for idx in inspector.get_indexes(table))
 
 
 def upgrade() -> None:
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
-    existing_tables = set(inspector.get_table_names())
+    inspector = _get_inspector(bind)
+    existing_tables = (
+        set(_OFFLINE_EXISTING_TABLES)
+        if inspector is None
+        else set(inspector.get_table_names())
+    )
 
     # 1. animal_identities: add merged_into_identity_id for auditable duplicate merges
     if "animal_identities" in existing_tables:
@@ -45,7 +77,7 @@ def upgrade() -> None:
                     ["id"],
                     ondelete="SET NULL",
                 )
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "animal_identities", "ix_animal_identities_merged_into"):
             op.create_index(
                 "ix_animal_identities_merged_into",
@@ -125,7 +157,7 @@ def upgrade() -> None:
                     sa.Column("source_dedup_key", sa.String(length=160), nullable=True)
                 )
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "animal_embeddings", "ix_animal_embeddings_source_dedup_key"):
             op.create_index(
                 "ix_animal_embeddings_source_dedup_key",
@@ -226,7 +258,7 @@ def upgrade() -> None:
                     sa.Column("source_dedup_key", sa.String(length=160), nullable=True)
                 )
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "reid_matches", "ix_reid_matches_source_dedup_key"):
             op.create_index(
                 "ix_reid_matches_source_dedup_key",
@@ -305,7 +337,7 @@ def upgrade() -> None:
                     sa.Column("reid_similarity_score", sa.Float(), nullable=True)
                 )
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "video_detection_events", "ix_video_det_events_identity"):
             op.create_index(
                 "ix_video_det_events_identity",
@@ -362,7 +394,7 @@ def upgrade() -> None:
                     sa.Column("reid_similarity_score", sa.Float(), nullable=True)
                 )
 
-        inspector = sa.inspect(bind)
+        inspector = _get_inspector(bind)
         if not _has_index(inspector, "cctv_detection_events", "ix_cctv_events_identity"):
             op.create_index(
                 "ix_cctv_events_identity",
