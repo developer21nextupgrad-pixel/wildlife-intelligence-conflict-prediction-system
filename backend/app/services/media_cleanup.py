@@ -33,6 +33,7 @@ logger = logging.getLogger("wicps.media_cleanup")
 
 ACTIVE_VIDEO_JOB_STATUSES = frozenset({"queued", "processing"})
 CONFIRMED_VERIFICATION_STATUSES = frozenset({"confirmed", "verified"})
+PROVISIONAL_VERIFICATION_STATUSES = frozenset({"provisional"})
 _RETRY_QUEUE_FILENAME = "_cleanup_retry_queue.jsonl"
 _retry_queue_lock = threading.Lock()
 
@@ -604,17 +605,25 @@ def is_identity_removable_empty_provisional(
     db: Session,
     identity: AnimalIdentity,
 ) -> bool:
-    """Returns True ONLY if an AnimalIdentity is an unconfirmed provisional/empty record with zero remaining references.
+    """Returns True ONLY if an AnimalIdentity is an unconfirmed provisional record with zero remaining references.
 
     Always preserves:
-    - Confirmed/verified identities (`verification_status` in {'confirmed', 'verified'})
+    - Confirmed/verified or non-provisional identities (e.g. 'confirmed', 'verified', 'auto_matched')
     - Merged identities or canonical identities referenced by merged child profiles
-    - Identities with any remaining embedding, Re-ID match, sighting, alert, CCTV event,
-      video detection event, IoT event, compliance review log, or primary crop reference.
+    - Provisional identities with any remaining embedding, Re-ID match, sighting, alert, CCTV event,
+      video detection event, IoT event, or primary crop reference.
+
+    Note: Historical IdentityReviewLog audit rows are preserved independently with detached
+    foreign keys (`animal_identity_id=None`, `previous_animal_id=None`) when an empty
+    provisional identity is cleaned up, consistent with `delete_animal_identity_permanently`.
     """
     if (identity.status or "").strip().lower() == "merged":
         return False
-    if (identity.verification_status or "").strip().lower() in CONFIRMED_VERIFICATION_STATUSES:
+    norm_verification = (identity.verification_status or "").strip().lower()
+    if (
+        norm_verification in CONFIRMED_VERIFICATION_STATUSES
+        or norm_verification not in PROVISIONAL_VERIFICATION_STATUSES
+    ):
         return False
     if identity.primary_crop_object_key:
         return False
@@ -635,14 +644,6 @@ def is_identity_removable_empty_provisional(
         select(1).where(CctvDetectionEvent.animal_identity_id == identity_id).limit(1),
         select(1).where(VideoDetectionEvent.animal_identity_id == identity_id).limit(1),
         select(1).where(IotEventRecord.animal_identity_id == identity_id).limit(1),
-        select(1)
-        .where(
-            or_(
-                IdentityReviewLog.animal_identity_id == identity_id,
-                IdentityReviewLog.previous_animal_id == identity_id,
-            )
-        )
-        .limit(1),
         select(1).where(AnimalIdentity.merged_into_identity_id == identity_id).limit(1),
     )
     for query in reference_checks:
@@ -662,6 +663,18 @@ def cleanup_empty_provisional_identity_if_unreferenced(
         return False
     if not is_identity_removable_empty_provisional(db, identity):
         return False
+    # Preserve compliance audit logs by detaching identity foreign keys before deletion.
+    db.execute(
+        update(IdentityReviewLog)
+        .where(IdentityReviewLog.animal_identity_id == identity_id)
+        .values(animal_identity_id=None)
+    )
+    db.execute(
+        update(IdentityReviewLog)
+        .where(IdentityReviewLog.previous_animal_id == identity_id)
+        .values(previous_animal_id=None)
+    )
+    db.flush()
     db.delete(identity)
     db.flush()
     return True
@@ -821,10 +834,16 @@ def delete_image_detection_permanently(
                 .values(reid_match_id=None)
             )
 
+        # Flush leaf-to-parent so DB ON DELETE CASCADE never removes child rows
+        # ahead of pending ORM DELETE statements.
         for match in matches:
             db.delete(match)
+        if matches:
+            db.flush()
         for emb in embeddings:
             db.delete(emb)
+        if embeddings:
+            db.flush()
         reid_deleted_count = len(matches) + len(embeddings)
 
         db.delete(record)
@@ -1010,10 +1029,16 @@ def delete_video_detection_job_permanently(
 
         for match in matches:
             db.delete(match)
+        if matches:
+            db.flush()
         for emb in embeddings:
             db.delete(emb)
+        if embeddings:
+            db.flush()
         for ev in events:
             db.delete(ev)
+        if events:
+            db.flush()
         db.delete(job)
         db.flush()
 
@@ -1266,6 +1291,8 @@ def delete_animal_history_items(
 
         for match in matches:
             db.delete(match)
+        if matches:
+            db.flush()
         for emb in eligible:
             db.delete(emb)
         db.flush()
@@ -1565,10 +1592,11 @@ def delete_reid_match_permanently(
 
         db.delete(match)
         reid_deleted_count += 1
+        db.flush()
         if emb is not None and can_delete_emb:
             db.delete(emb)
             reid_deleted_count += 1
-        db.flush()
+            db.flush()
 
         for identity_id in sorted(affected_identity_ids, key=str):
             recalculate_animal_identity_metrics(db, identity_id)
@@ -1923,6 +1951,8 @@ def delete_animal_identity_permanently(
 
         for match in matches:
             db.delete(match)
+        if matches:
+            db.flush()
         for emb in embeddings:
             db.delete(emb)
         reid_records_deleted = len(matches) + len(embeddings)

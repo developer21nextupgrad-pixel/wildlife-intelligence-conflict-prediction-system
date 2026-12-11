@@ -1000,10 +1000,11 @@ def test_reid_match_delete_image_removes_source_crop_provisional_identity_is_ide
     assert db_session.get(AnimalEmbedding, emb.id) is None
     assert db_session.get(AnimalDetection, det.id) is None
     assert db_session.get(AnimalIdentity, identity.id) is None
-    # Compliance review log must survive with detached match_id
+    # Compliance review log must survive with detached match_id and animal_identity_id
     preserved_log = db_session.get(IdentityReviewLog, review_log.id)
     assert preserved_log is not None
     assert preserved_log.match_id is None
+    assert preserved_log.animal_identity_id is None
     # Exclusive original image + crop deleted from storage
     assert storage.exists(img_key) is False
     assert storage.exists(crop_key) is False
@@ -2063,6 +2064,123 @@ def test_s3_storage_backend_compatibility_and_failed_deletion_handling(monkeypat
     fail_next_delete = False
     s3.delete(key)
     assert s3.exists(key) is False
+
+
+def test_reid_match_delete_preserves_verified_identity_referenced_provisional_and_shared_crop(
+    db_session: Session, tmp_path: Path
+):
+    """Deleting the last match on a verified identity or shared crop never removes verified/referenced profiles or shared files."""
+    client, storage, settings = _build_client(db_session, tmp_path)
+    owner = make_test_user(db_session, role="operator", username="owner_verified_shared_guard")
+    owner_headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(owner.id), email=owner.email, user_id=owner.id)}"
+    }
+
+    shared_crop = "reid_crops/shared_verified_provisional_crop.jpg"
+    verified_img = "detections/verified_only.jpg"
+    prov_img_1 = "detections/prov_multi_1.jpg"
+    prov_img_2 = "detections/prov_multi_2.jpg"
+
+    verified_identity = _make_identity(
+        db_session,
+        animal_code="TIG-950",
+        species="Bengal Tiger",
+        verification_status="verified",
+        primary_crop_key=shared_crop,
+    )
+    provisional_with_two = _make_identity(
+        db_session,
+        animal_code="ELE-951",
+        species="Asian Elephant",
+        verification_status="provisional",
+        primary_crop_key=shared_crop,
+        total_sightings=2,
+        reference_image_count=2,
+    )
+
+    det_verified = _make_image_detection(
+        db_session, storage, image_key=verified_img, uploader_id=owner.id
+    )
+    _, match_verified, verified_log = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=verified_identity,
+        crop_key=shared_crop,
+        source_type="image",
+        detection_id=det_verified.id,
+        with_review_log=True,
+    )
+
+    det_prov_1 = _make_image_detection(
+        db_session, storage, image_key=prov_img_1, uploader_id=owner.id
+    )
+    _, match_prov_1, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=provisional_with_two,
+        crop_key=shared_crop,
+        source_type="image",
+        detection_id=det_prov_1.id,
+    )
+    det_prov_2 = _make_image_detection(
+        db_session, storage, image_key=prov_img_2, uploader_id=owner.id
+    )
+    _, match_prov_2, _ = _make_embedding_and_match(
+        db_session,
+        storage,
+        identity=provisional_with_two,
+        crop_key=shared_crop,
+        source_type="image",
+        detection_id=det_prov_2.id,
+    )
+    db_session.commit()
+
+    # 1. Deleting sole match on verified identity preserves verified identity, audit log, and shared crop
+    resp_ver = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match_verified.id}", headers=owner_headers
+    )
+    assert resp_ver.status_code == 200, resp_ver.text
+    ver_body = resp_ver.json()
+    assert ver_body["status"] == "deleted"
+    assert ver_body["identity_removed"] is False
+    assert ver_body["preserved_identity"] is True
+    assert ver_body["storage_objects_cleaned"] == 1
+    assert ver_body["storage_objects_preserved"] == 1
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, verified_identity.id) is not None
+    assert db_session.get(IdentityReviewLog, verified_log.id) is not None
+    assert storage.exists(verified_img) is False
+    assert storage.exists(shared_crop) is True
+
+    # 2. Deleting 1 of 2 matches on provisional identity preserves identity and shared crop
+    resp_prov_1 = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match_prov_1.id}", headers=owner_headers
+    )
+    assert resp_prov_1.status_code == 200, resp_prov_1.text
+    prov1_body = resp_prov_1.json()
+    assert prov1_body["identity_removed"] is False
+    assert prov1_body["preserved_identity"] is True
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, provisional_with_two.id) is not None
+    assert db_session.get(ReidMatch, match_prov_2.id) is not None
+    assert storage.exists(shared_crop) is True
+
+    # 3. Deleting the final match removes the now-empty provisional identity and cleans the last crop
+    resp_prov_2 = client.delete(
+        f"/api/v1/animal-intelligence/matches/{match_prov_2.id}", headers=owner_headers
+    )
+    assert resp_prov_2.status_code == 200, resp_prov_2.text
+    prov2_body = resp_prov_2.json()
+    assert prov2_body["identity_removed"] is True
+    assert str(provisional_with_two.id) in prov2_body["removed_identity_ids"]
+
+    db_session.expire_all()
+    assert db_session.get(AnimalIdentity, provisional_with_two.id) is None
+    assert db_session.get(AnimalIdentity, verified_identity.id) is not None
+    assert storage.exists(shared_crop) is False
+
 
 
 
