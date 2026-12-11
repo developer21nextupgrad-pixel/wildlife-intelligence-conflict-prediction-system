@@ -226,6 +226,7 @@ def video_test_env(tmp_path: Path):
         video_detection_max_sampled_frames=20,
         video_detection_batch_size=3,
         video_detection_max_workers=1,
+        megadescriptor_enabled=False,
     )
     app = create_application(settings)
 

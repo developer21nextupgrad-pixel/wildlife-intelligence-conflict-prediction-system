@@ -26,9 +26,46 @@ def make_test_settings(**overrides) -> Settings:
         "rate_limit_window_seconds": 60,
         "auth_enabled": True,
         "auth_jwt_secret": TEST_JWT_SECRET,
+        "speciesnet_preload_on_startup": False,
+        "megadescriptor_preload_on_startup": False,
     }
     params.update(overrides)
     return Settings(**params)
+
+
+@pytest.fixture(autouse=True)
+def _block_real_ml_model_downloads(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent ordinary unit/API tests from downloading SpeciesNet or MegaDescriptor weights.
+
+    Tests explicitly marked ``@pytest.mark.ml_integration`` opt out of this guard.
+    """
+    if request.node.get_closest_marker("ml_integration") is not None:
+        return
+
+    # Never inherit Render/production startup preloading flags inside tests
+    monkeypatch.setenv("SPECIESNET_PRELOAD_ON_STARTUP", "false")
+    monkeypatch.setenv("MEGADESCRIPTOR_PRELOAD_ON_STARTUP", "false")
+
+    from app.services.animal_detection import AnimalDetectionPipeline
+    from app.services.megadescriptor import MegaDescriptorExtractor
+
+    def _blocked_speciesnet_load(self) -> None:
+        raise RuntimeError(
+            "Real SpeciesNet/KaggleHub model loading is blocked in unit tests. "
+            "Inject FakeAnimalDetectionPipeline or run with `-m ml_integration`."
+        )
+
+    def _blocked_megadescriptor_load(self) -> None:
+        raise RuntimeError(
+            "Real MegaDescriptor/Hugging Face model loading is blocked in unit tests. "
+            "Inject FakeMegaDescriptorExtractor or run with `-m ml_integration`."
+        )
+
+    monkeypatch.setattr(AnimalDetectionPipeline, "ensure_loaded", _blocked_speciesnet_load)
+    monkeypatch.setattr(MegaDescriptorExtractor, "ensure_loaded", _blocked_megadescriptor_load)
 
 
 def make_test_token(

@@ -15,13 +15,14 @@ from app.services.animal_detection import (
 )
 from app.services.megadescriptor import MegaDescriptorExtractor
 from app.services.storage import FilesystemObjectStorage, get_storage_backend
+from tests.ml_test_doubles import FakeAnimalDetectionPipeline, FakeMegaDescriptorExtractor
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "animal_detection"
 
 
 @pytest.fixture(scope="module")
 def shared_pipeline() -> AnimalDetectionPipeline:
-    pipeline = AnimalDetectionPipeline(
+    pipeline = FakeAnimalDetectionPipeline(
         model_name="kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
         geofence_enabled=True,
         min_detection_confidence=0.20,
@@ -34,7 +35,7 @@ def shared_pipeline() -> AnimalDetectionPipeline:
 
 @pytest.fixture(scope="module")
 def shared_extractor() -> MegaDescriptorExtractor:
-    extractor = MegaDescriptorExtractor()
+    extractor = FakeMegaDescriptorExtractor()
     extractor.ensure_loaded()
     return extractor
 
@@ -209,23 +210,19 @@ def test_animal_detection_no_animal_graceful_handling(detection_client):
 
 
 def test_animal_detection_low_confidence_marks_unknown_needs_review(
-    db_session, tmp_path: Path, shared_pipeline: AnimalDetectionPipeline
+    db_session,
+    tmp_path: Path,
+    shared_pipeline: AnimalDetectionPipeline,
+    shared_extractor: MegaDescriptorExtractor,
 ):
-    # Share loaded model weights but use a strict threshold (0.9999) to verify Unknown / Needs Review behavior
-    strict_pipeline = AnimalDetectionPipeline(
+    # Use a strict threshold (0.9999) on the offline pipeline double to verify Unknown / Needs Review behavior
+    strict_pipeline = FakeAnimalDetectionPipeline(
         model_name=shared_pipeline.model_name,
         geofence_enabled=True,
         min_detection_confidence=0.20,
         min_species_confidence=0.9999,
         max_detections_per_image=25,
     )
-    strict_pipeline._detector = shared_pipeline._detector
-    strict_pipeline._classifier = shared_pipeline._classifier
-    strict_pipeline._ensemble = shared_pipeline._ensemble
-    strict_pipeline._detector_model_name = shared_pipeline._detector_model_name
-    strict_pipeline._classifier_model_name = shared_pipeline._classifier_model_name
-    strict_pipeline._speciesnet_version = shared_pipeline._speciesnet_version
-    strict_pipeline._loaded = True
 
     from conftest import auth_headers, make_test_settings
 
@@ -238,9 +235,10 @@ def test_animal_detection_low_confidence_marks_unknown_needs_review(
     app = create_application(settings)
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_storage_backend] = lambda: storage
-    from app.api.routes.detections import _get_pipeline_dep
+    from app.api.routes.detections import _get_extractor_dep, _get_pipeline_dep
 
     app.dependency_overrides[_get_pipeline_dep] = lambda: strict_pipeline
+    app.dependency_overrides[_get_extractor_dep] = lambda: shared_extractor
 
     try:
         with TestClient(app) as strict_client:
@@ -350,3 +348,35 @@ def test_animal_detection_persists_across_fresh_queries(
         assert img_res.status_code == 200
         assert len(img_res.content) == len(tiger_bytes)
     app2.dependency_overrides.clear()
+
+
+def test_unit_tests_block_real_ml_model_downloads_and_run_offline(
+    shared_pipeline: AnimalDetectionPipeline,
+    shared_extractor: MegaDescriptorExtractor,
+):
+    # Ordinary unit tests must fail fast if real KaggleHub / Hugging Face loading is attempted
+    with pytest.raises(RuntimeError, match="SpeciesNet/KaggleHub model loading is blocked"):
+        AnimalDetectionPipeline("kaggle:google/speciesnet/pyTorch/v4.0.3a/1").ensure_loaded()
+
+    with pytest.raises(RuntimeError, match="MegaDescriptor/Hugging Face model loading is blocked"):
+        MegaDescriptorExtractor().ensure_loaded()
+
+    # Meanwhile the injected test doubles execute completely offline with valid contracts
+    with Image.open(FIXTURES_DIR / "elephant.jpg") as img:
+        analysis = shared_pipeline.analyze_image(img, image_key="elephant.jpg", country_code="IND")
+        embedding = shared_extractor.extract_embedding(img.convert("RGB"))
+    assert analysis["processing_status"] == "completed"
+    assert analysis["animal_count"] == 1
+    assert len(embedding) == 768
+
+
+def test_make_test_settings_disables_startup_model_preloading_even_when_env_true(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from conftest import make_test_settings
+
+    monkeypatch.setenv("SPECIESNET_PRELOAD_ON_STARTUP", "true")
+    monkeypatch.setenv("MEGADESCRIPTOR_PRELOAD_ON_STARTUP", "true")
+    cfg = make_test_settings()
+    assert cfg.speciesnet_preload_on_startup is False
+    assert cfg.megadescriptor_preload_on_startup is False

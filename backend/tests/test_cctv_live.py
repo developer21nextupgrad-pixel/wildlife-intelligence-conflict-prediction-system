@@ -176,6 +176,7 @@ def cctv_test_env(tmp_path: Path):
         cctv_default_frame_interval_seconds=0.25,
         cctv_default_detection_cooldown_seconds=30,
         cctv_default_reconnect_interval_seconds=2,
+        megadescriptor_enabled=False,
     )
 
     manager = CctvWorkerManager(

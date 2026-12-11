@@ -332,6 +332,8 @@ def test_oidc_rs256_jwks_verification_and_role_claims(db_session, monkeypatch):
         auth_oidc_audience="wicps-api",
         auth_oidc_jwks_url="https://idp.forest.example.org/.well-known/jwks.json",
         auth_role_claim="realm_access.roles",
+        speciesnet_preload_on_startup=False,
+        megadescriptor_preload_on_startup=False,
     )
     app = create_application(settings)
     app.dependency_overrides[get_db] = lambda: db_session

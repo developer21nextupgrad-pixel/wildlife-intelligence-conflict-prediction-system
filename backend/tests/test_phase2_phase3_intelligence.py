@@ -35,6 +35,7 @@ from app.services.megadescriptor import MegaDescriptorExtractor, assess_crop_qua
 from app.services.reid_service import allocate_animal_code, run_reid_for_detection
 from app.services.seed import seed_demo_data
 from app.services.storage import FilesystemObjectStorage, get_storage_backend
+from tests.ml_test_doubles import FakeAnimalDetectionPipeline, FakeMegaDescriptorExtractor
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "animal_detection"
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -42,7 +43,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(scope="module")
 def intel_pipeline() -> AnimalDetectionPipeline:
-    pipeline = AnimalDetectionPipeline(
+    pipeline = FakeAnimalDetectionPipeline(
         model_name="kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
         geofence_enabled=True,
         min_detection_confidence=0.20,
@@ -55,7 +56,7 @@ def intel_pipeline() -> AnimalDetectionPipeline:
 
 @pytest.fixture(scope="module")
 def intel_extractor() -> MegaDescriptorExtractor:
-    extractor = MegaDescriptorExtractor()
+    extractor = FakeMegaDescriptorExtractor()
     extractor.ensure_loaded()
     return extractor
 
@@ -226,6 +227,8 @@ def test_6_7_8_ambiguous_band_low_quality_and_low_species_conf_require_review(
         auto_seed_demo_data=False,
         storage_backend="filesystem",
         local_storage_dir=str(tmp_path / "band_store"),
+        speciesnet_preload_on_startup=False,
+        megadescriptor_preload_on_startup=False,
         reid_match_threshold=0.75,
         reid_ambiguous_threshold=0.55,
         reid_margin_threshold=0.04,
