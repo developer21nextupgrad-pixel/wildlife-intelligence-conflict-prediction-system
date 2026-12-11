@@ -198,7 +198,7 @@ def update_sighting(
         record.bearing_degrees = resolve_bearing(record.movement_direction, None)
 
     if "latitude" in updates or "longitude" in updates:
-        gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
+        _lat, _lng, gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
             record.latitude, record.longitude
         )
         record.gps_valid = gps_valid
@@ -211,10 +211,10 @@ def update_sighting(
         record.content_fingerprint = compute_record_fingerprint(
             dataset_type="sightings",
             species=record.species,
-            timestamp=record.timestamp,
+            event_time=record.timestamp,
             latitude=record.latitude,
             longitude=record.longitude,
-            location_name=record.location_name,
+            location_key=record.location_name,
         )
 
     db.commit()

@@ -207,7 +207,7 @@ def update_incident(
         record.village_id = resolve_village_id(db, None, record.village)
 
     if "latitude" in updates or "longitude" in updates:
-        gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
+        _lat, _lng, gps_valid, gps_errs, gps_warns, gps_flags = validate_gps_coordinates(
             record.latitude, record.longitude
         )
         record.gps_valid = gps_valid
@@ -220,10 +220,10 @@ def update_incident(
         record.content_fingerprint = compute_record_fingerprint(
             dataset_type="incidents",
             species=record.species,
-            timestamp=record.date_time,
+            event_time=record.date_time,
             latitude=record.latitude,
             longitude=record.longitude,
-            location_name=record.village,
+            location_key=record.village,
         )
 
     db.commit()

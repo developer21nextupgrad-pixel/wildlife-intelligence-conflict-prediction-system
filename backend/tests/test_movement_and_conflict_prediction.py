@@ -11,6 +11,7 @@ import uuid
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.core.database import is_postgres_backend
 from app.models import (
     AnimalEmbedding,
     AnimalIdentity,
@@ -21,6 +22,7 @@ from app.models import (
     Sighting,
     Village,
 )
+from app.services.spatial import make_point_geom
 
 
 def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.UUID, uuid.UUID]:
@@ -41,7 +43,9 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
     db.add(ident)
     db.flush()
 
-    # 2 confirmed embeddings across image & cctv + 1 duplicate + 1 invalid coordinate
+    # 2 confirmed embeddings across image & cctv + 1 cross-source duplicate sighting + 1 invalid coordinate
+    is_pg = is_postgres_backend(db)
+    dummy_vec = [0.01] * 768
     emb1 = AnimalEmbedding(
         source_type="image",
         animal_identity_id=ident.id,
@@ -52,19 +56,33 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         source_dedup_key=f"dedup-1-{ident.id}",
         crop_object_key="crops/test1.jpg",
         species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=dummy_vec,
         is_reference=True,
     )
-    emb1_dup = AnimalEmbedding(
-        source_type="image",
-        animal_identity_id=ident.id,
-        observed_at=now - timedelta(hours=30),
-        location_name="Dudhwa North Trail",
+    sighting_dup = Sighting(
+        sighting_code=f"SGT-DUP-{uuid.uuid4().hex[:5].upper()}",
+        species="Bengal Tiger",
+        timestamp=now - timedelta(hours=30),
         latitude=28.485,
         longitude=80.580,
-        source_dedup_key=f"dedup-1-{ident.id}",
-        crop_object_key="crops/test1_dup.jpg",
-        species="Bengal Tiger",
-        is_reference=False,
+        geom=make_point_geom(28.485, 80.580, is_pg),
+        location_name="Dudhwa North Trail",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        observation_details="Duplicate field entry of same camera-trap event.",
+        observer_name="Beat Guard",
+        observer_role="Forest Guard",
+        verified_by_forest_guard=True,
+        animal_identity_id=ident.id,
+        external_ref_key=f"dedup-1-{ident.id}",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO Reviewer",
+        verified_at=now,
+        original_source="Field Patrol Log",
+        gps_valid=True,
     )
     emb2 = AnimalEmbedding(
         source_type="cctv",
@@ -76,6 +94,9 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         source_dedup_key=f"dedup-2-{ident.id}",
         crop_object_key="crops/test2.jpg",
         species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=dummy_vec,
         is_reference=True,
     )
     emb_invalid = AnimalEmbedding(
@@ -87,6 +108,9 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         longitude=0.0,
         crop_object_key="crops/test_invalid.jpg",
         species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=dummy_vec,
         is_reference=False,
     )
     emb_provisional = AnimalEmbedding(
@@ -98,6 +122,9 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         longitude=80.618,
         crop_object_key="crops/test_prov.jpg",
         species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=dummy_vec,
         is_reference=False,
     )
     emb_rejected = AnimalEmbedding(
@@ -109,9 +136,12 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         longitude=80.900,
         crop_object_key="crops/test_rej.jpg",
         species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=dummy_vec,
         is_reference=False,
     )
-    db.add_all([emb1, emb1_dup, emb2, emb_invalid, emb_provisional, emb_rejected])
+    db.add_all([emb1, sighting_dup, emb2, emb_invalid, emb_provisional, emb_rejected])
     db.flush()
 
     m1 = ReidMatch(
@@ -123,6 +153,7 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         decision="auto_matched",
         review_status="confirmed",
         observed_at=emb1.observed_at,
+        model_version="v1-test",
     )
     m2 = ReidMatch(
         embedding_id=emb2.id,
@@ -133,6 +164,7 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         decision="auto_matched",
         review_status="confirmed",
         observed_at=emb2.observed_at,
+        model_version="v1-test",
     )
     m_prov = ReidMatch(
         embedding_id=emb_provisional.id,
@@ -143,6 +175,7 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         decision="needs_review",
         review_status="pending",
         observed_at=emb_provisional.observed_at,
+        model_version="v1-test",
     )
     m_rej = ReidMatch(
         embedding_id=emb_rejected.id,
@@ -153,6 +186,7 @@ def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.
         decision="needs_review",
         review_status="rejected",
         observed_at=emb_rejected.observed_at,
+        model_version="v1-test",
     )
     db.add_all([m1, m2, m_prov, m_rej])
     db.commit()
@@ -193,15 +227,15 @@ def test_movement_intelligence_separates_confirmed_provisional_and_rejected(
 
 
 def test_movement_observations_endpoint_requires_auth_and_paginates(
-    client: TestClient,
+    anon_client: TestClient,
     db_session: Session,
     auth_headers: dict[str, str],
 ) -> None:
-    unauth = client.get("/api/v1/animal-intelligence/movement/observations")
-    assert unauth.status_code in (401, 403)
+    unauth = anon_client.get("/api/v1/animal-intelligence/movement/observations")
+    assert unauth.status_code == 401
 
     _create_animal_with_observations(db_session)
-    res = client.get(
+    res = anon_client.get(
         "/api/v1/animal-intelligence/movement/observations?page=1&page_size=10",
         headers=auth_headers,
     )
@@ -212,16 +246,16 @@ def test_movement_observations_endpoint_requires_auth_and_paginates(
 
 
 def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audit(
-    client: TestClient,
+    anon_client: TestClient,
     db_session: Session,
     auth_headers: dict[str, str],
 ) -> None:
     # Auth protection check
-    unauth = client.get("/api/v1/conflict-prediction/forecast?horizon_hours=24")
-    assert unauth.status_code in (401, 403)
+    unauth = anon_client.get("/api/v1/conflict-prediction/forecast?horizon_hours=24")
+    assert unauth.status_code == 401
 
     # Empty state for unmatched species must NOT fabricate risk zones
-    empty_res = client.get(
+    empty_res = anon_client.get(
         "/api/v1/conflict-prediction/forecast?horizon_hours=24&species=UnmatchedSpeciesXYZ",
         headers=auth_headers,
     )
@@ -232,8 +266,9 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     assert empty_body["is_heuristic_score"] is True
     assert empty_body["empty_state_reason"] is not None
 
-    # Seed real village, historical incidents, and confirmed sighting
+    # Seed real verified village, historical incidents, and confirmed sighting satisfying Phase 4 governance
     now = datetime.now(timezone.utc)
+    is_pg = is_postgres_backend(db_session)
     v = Village(
         name="Dudhwa Fringe Settlement",
         district="Lakhimpur Kheri",
@@ -243,12 +278,13 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
         forest_distance_km=1.1,
         latitude=28.486,
         longitude=80.583,
-        geom="POINT(80.583 28.486)",
+        geom=make_point_geom(28.486, 80.583, is_pg),
         risk_level="High",
         risk_score=74,
         active_solar_fence=True,
         fence_status="Maintenance Required",
         assigned_rrt="Dudhwa RRT Alpha",
+        emergency_contact="+91-0000000000",
     )
     db_session.add(v)
     db_session.flush()
@@ -259,15 +295,24 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
         date_time=now - timedelta(days=2),
         latitude=28.485,
         longitude=80.582,
-        geom="POINT(80.582 28.485)",
+        geom=make_point_geom(28.485, 80.582, is_pg),
         village_id=v.id,
         village=v.name,
         district="Lakhimpur Kheri",
         forest_range="Dudhwa Buffer",
-        incident_type="Crop Raiding",
+        incident_type="Crop Depredation",
         severity="High",
         status="Verified",
         description="Herd entered paddy edge.",
+        reported_by="Range Forest Officer",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO Reviewer",
+        verified_at=now,
+        original_source="Dudhwa Historical Register",
+        gps_valid=True,
+        submitted_by="Field Desk",
+        submitted_at=now,
     )
     s1 = Sighting(
         sighting_code=f"SGT-CP-{uuid.uuid4().hex[:5].upper()}",
@@ -275,15 +320,27 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
         timestamp=now - timedelta(hours=6),
         latitude=28.487,
         longitude=80.584,
-        geom="POINT(80.584 28.487)",
+        geom=make_point_geom(28.487, 80.584, is_pg),
         location_name="Dudhwa Fringe Canal",
         district="Lakhimpur Kheri",
         forest_range="Dudhwa Buffer",
         herd_size=4,
         movement_direction="East",
         behavior="Foraging",
+        observation_details="Herd observed crossing fringe canal toward paddy boundary.",
+        observer_name="Beat Guard",
+        observer_role="Forest Guard",
         verified_by_forest_guard=True,
         village_id=v.id,
+        observation_source="field_patrol",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO Reviewer",
+        verified_at=now,
+        original_source="Patrol GPS Log",
+        gps_valid=True,
+        submitted_by="Field Desk",
+        submitted_at=now,
     )
     db_session.add_all([inc1, s1])
     db_session.commit()
@@ -292,7 +349,7 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     scores_by_horizon: dict[int, float] = {}
     zone_id = None
     for h in (24, 48, 72):
-        f_res = client.get(
+        f_res = anon_client.get(
             f"/api/v1/conflict-prediction/forecast?horizon_hours={h}&species=Asian%20Elephant",
             headers=auth_headers,
         )
@@ -309,7 +366,7 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     assert zone_id is not None
 
     # Risk zone detail endpoint with 24h/48h/72h comparison
-    detail_res = client.get(
+    detail_res = anon_client.get(
         f"/api/v1/conflict-prediction/risk-zones/{zone_id}?horizon_hours=24&species=Asian%20Elephant",
         headers=auth_headers,
     )
@@ -320,7 +377,7 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     patrols_before = db_session.query(Patrol).count()
     incidents_before = db_session.query(Incident).count()
 
-    rec_res = client.get(
+    rec_res = anon_client.get(
         "/api/v1/conflict-prediction/patrol-recommendations?horizon_hours=24&species=Asian%20Elephant",
         headers=auth_headers,
     )
@@ -330,7 +387,7 @@ def test_conflict_prediction_horizons_empty_state_and_patrol_recommendation_audi
     first_rec = rec_items[0]
     assert first_rec["status"] == "pending"
 
-    act_res = client.post(
+    act_res = anon_client.post(
         f"/api/v1/conflict-prediction/patrol-recommendations/{first_rec['recommendation_key']}/action",
         json={
             "action": "acknowledge",
@@ -651,7 +708,7 @@ def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
     db_session.add(village)
     db_session.flush()
 
-    # Two nearby incidents (~0.4 km apart -> cluster) and one distant outlier (~95 km away -> noise -1)
+    # Two nearby verified incidents (~0.4 km apart -> cluster) and one distant outlier (~95 km away -> noise -1)
     inc_a = Incident(
         incident_code=f"INC-DBSCAN-A-{uuid.uuid4().hex[:5].upper()}",
         species="Bengal Tiger",
@@ -663,11 +720,19 @@ def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
         village=village.name,
         district="Bahraich",
         forest_range="Katarniaghat Buffer",
-        incident_type="Livestock Depredation",
+        incident_type="Livestock Predation",
         severity="High",
         status="Verified",
         description="Nearby cluster point A.",
         reported_by="Range Forest Officer",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO Reviewer",
+        verified_at=now,
+        original_source="Katarniaghat Historical Register",
+        gps_valid=True,
+        submitted_by="Field Desk",
+        submitted_at=now,
     )
     inc_b = Incident(
         incident_code=f"INC-DBSCAN-B-{uuid.uuid4().hex[:5].upper()}",
@@ -680,11 +745,19 @@ def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
         village=village.name,
         district="Bahraich",
         forest_range="Katarniaghat Buffer",
-        incident_type="Livestock Depredation",
+        incident_type="Livestock Predation",
         severity="Critical",
         status="Verified",
         description="Nearby cluster point B.",
         reported_by="Range Forest Officer",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO Reviewer",
+        verified_at=now,
+        original_source="Katarniaghat Historical Register",
+        gps_valid=True,
+        submitted_by="Field Desk",
+        submitted_at=now,
     )
     inc_far = Incident(
         incident_code=f"INC-DBSCAN-C-{uuid.uuid4().hex[:5].upper()}",
@@ -697,11 +770,17 @@ def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
         village="Distant Outlier Sector",
         district="Sitapur",
         forest_range="Distant Range",
-        incident_type="Sighting Report",
+        incident_type="Village Incursion",
         severity="Low",
         status="Reported",
         description="Isolated outlier far outside 3.5 km DBSCAN eps.",
         reported_by="Beat Guard",
+        is_demo=False,
+        verification_status="PENDING",
+        original_source="manual_entry",
+        gps_valid=True,
+        submitted_by="Field Desk",
+        submitted_at=now,
     )
     db_session.add_all([inc_a, inc_b, inc_far])
     db_session.commit()

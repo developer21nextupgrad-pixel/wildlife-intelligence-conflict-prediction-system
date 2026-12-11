@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.database import is_postgres_backend
 from app.models import (
     Alert,
     AlertAuditLog,
@@ -23,12 +24,13 @@ from app.models import (
     Village,
 )
 from app.services.alert_decision_engine import dispatch_alert_notifications
-from app.services.spatial import make_point_geom
+from app.services.spatial import make_point_geom, make_polygon_geom
 from tests.conftest import make_test_settings
 
 
 def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOfficer]:
     now = datetime.now(timezone.utc)
+    is_pg = is_postgres_backend(db)
     village = Village(
         name="Dudhwa Buffer Village",
         district="Dudhwa Division",
@@ -38,7 +40,7 @@ def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOffic
         forest_distance_km=0.6,
         latitude=28.501,
         longitude=80.651,
-        geom=make_point_geom(28.501, 80.651, False),
+        geom=make_point_geom(28.501, 80.651, is_pg),
         risk_level="Critical",
         risk_score=88,
         active_solar_fence=True,
@@ -50,6 +52,7 @@ def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOffic
     db.add(village)
     db.flush()
 
+    zone_poly = [[28.49, 80.64], [28.51, 80.64], [28.51, 80.66], [28.49, 80.66]]
     zone = RiskZone(
         name="Gauriphanta Corridor Sector 2",
         district="Dudhwa Division",
@@ -60,20 +63,25 @@ def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOffic
         dominant_species="Bengal Tiger",
         center_lat=28.502,
         center_lng=80.652,
-        polygon_coordinates=[[28.49, 80.64], [28.51, 80.64], [28.51, 80.66], [28.49, 80.66]],
+        polygon_coordinates=zone_poly,
+        geom=make_polygon_geom(zone_poly, is_pg),
         active_alert_count=0,
         primary_risk_factor="Repeated nocturnal boundary crossings near settlement",
     )
     db.add(zone)
 
+    # 4 recent High/Critical verified incidents concentrated inside the registered RiskZone
     for idx in range(4):
+        inc_lat = 28.502 + idx * 0.001
+        inc_lng = 80.652 + idx * 0.001
         db.add(
             Incident(
                 incident_code=f"INC-P3-{idx + 1}",
                 species="Bengal Tiger",
                 date_time=now - timedelta(hours=6 + idx * 12),
-                latitude=28.502 + idx * 0.001,
-                longitude=80.652 + idx * 0.001,
+                latitude=inc_lat,
+                longitude=inc_lng,
+                geom=make_point_geom(inc_lat, inc_lng, is_pg),
                 village_id=village.id,
                 village=village.name,
                 district="Dudhwa Division",
@@ -87,17 +95,67 @@ def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOffic
                 description="Verified corridor conflict event.",
                 status="Verified",
                 reported_by="Beat Guard",
+                is_demo=False,
+                verification_status="VERIFIED",
+                verified_by="DFO Reviewer",
+                verified_at=now,
+                original_source="Dudhwa Historical Register",
+                gps_valid=True,
+                submitted_by="Field Desk",
+                submitted_at=now,
             )
         )
 
+    # 6 additional verified older low-severity historical baseline incidents spread across
+    # Pilibhit Division so production data-readiness gates (>=10 verified incidents, >=2 divisions,
+    # >=3 species, >=2 verified sources) are genuinely met without creating competing High zones.
+    baseline_species = ["Asian Elephant", "Indian Leopard", "Wild Boar"]
+    for idx in range(6):
+        b_lat = 28.72 + idx * 0.08
+        b_lng = 80.10 + idx * 0.08
+        db.add(
+            Incident(
+                incident_code=f"INC-P3-BASE-{idx + 1}",
+                species=baseline_species[idx % len(baseline_species)],
+                date_time=now - timedelta(days=20 + idx * 5),
+                latitude=b_lat,
+                longitude=b_lng,
+                geom=make_point_geom(b_lat, b_lng, is_pg),
+                village=f"Pilibhit Fringe {idx + 1}",
+                district="Pilibhit Division",
+                forest_range="Mala Range",
+                incident_type="Village Incursion",
+                severity="Low",
+                human_injury="None",
+                human_injuries_count=0,
+                livestock_loss_count=0,
+                crop_damage_estimated_acres=0.2,
+                description="Verified historical baseline incident.",
+                status="Verified",
+                reported_by="Range Forest Officer",
+                is_demo=False,
+                verification_status="VERIFIED",
+                verified_by="DFO Reviewer",
+                verified_at=now,
+                original_source="Pilibhit Historical Register",
+                gps_valid=True,
+                submitted_by="Field Desk",
+                submitted_at=now,
+            )
+        )
+
+    # 3 recent verified sightings inside the registered RiskZone
     for idx in range(3):
+        s_lat = 28.5025
+        s_lng = 80.6525
         db.add(
             Sighting(
                 sighting_code=f"SGT-P3-{idx + 1}",
                 species="Bengal Tiger",
                 timestamp=now - timedelta(hours=2 + idx * 4),
-                latitude=28.5025,
-                longitude=80.6525,
+                latitude=s_lat,
+                longitude=s_lng,
+                geom=make_point_geom(s_lat, s_lng, is_pg),
                 location_name="Gauriphanta Edge Track",
                 district="Dudhwa Division",
                 forest_range="Gauriphanta Range",
@@ -110,6 +168,51 @@ def _seed_high_risk_prediction_world(db: Session) -> tuple[RiskZone, ForestOffic
                 observer_name="Guard Ramesh",
                 observer_role="Beat Guard",
                 verified_by_forest_guard=True,
+                observation_source="camera_trap",
+                is_demo=False,
+                verification_status="VERIFIED",
+                verified_by="DFO Reviewer",
+                verified_at=now,
+                original_source="Camera Trap Log",
+                gps_valid=True,
+                submitted_by="Field Desk",
+                submitted_at=now,
+            )
+        )
+
+    # 12 additional verified older sightings spread across Pilibhit Division to satisfy >=15 verified sightings
+    for idx in range(12):
+        bs_lat = 28.74 + idx * 0.06
+        bs_lng = 79.95 + idx * 0.06
+        db.add(
+            Sighting(
+                sighting_code=f"SGT-P3-BASE-{idx + 1}",
+                species=baseline_species[idx % len(baseline_species)],
+                timestamp=now - timedelta(days=14 + idx),
+                latitude=bs_lat,
+                longitude=bs_lng,
+                geom=make_point_geom(bs_lat, bs_lng, is_pg),
+                location_name=f"Pilibhit Patrol Point {idx + 1}",
+                district="Pilibhit Division",
+                forest_range="Mala Range",
+                herd_size=1,
+                movement_direction="Stationary",
+                bearing_degrees=0,
+                behavior="Foraging",
+                juveniles_present=False,
+                observation_details="Verified historical patrol sighting.",
+                observer_name="Beat Officer",
+                observer_role="Forest Guard",
+                verified_by_forest_guard=True,
+                observation_source="field_patrol",
+                is_demo=False,
+                verification_status="VERIFIED",
+                verified_by="DFO Reviewer",
+                verified_at=now,
+                original_source="Patrol GPS Log",
+                gps_valid=True,
+                submitted_by="Field Desk",
+                submitted_at=now,
             )
         )
 
@@ -308,7 +411,7 @@ def test_notification_deduplication_unconfigured_and_failure_recording(
         forest_range="Gauriphanta Range",
         latitude=28.502,
         longitude=80.652,
-        geom=make_point_geom(28.502, 80.652, False),
+        geom=make_point_geom(28.502, 80.652, is_postgres_backend(db_session)),
         alert_time="2026-12-09 10:00 UTC",
         triggered_at=datetime.now(timezone.utc),
         acknowledged=False,

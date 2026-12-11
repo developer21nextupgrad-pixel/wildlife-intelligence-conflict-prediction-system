@@ -133,47 +133,53 @@ def test_settings() -> Settings:
     return make_test_settings()
 
 
-@pytest.fixture()
-def anon_client(db_session: Session, test_settings: Settings) -> Generator[TestClient, None, None]:
+@pytest.fixture(name="auth_headers")
+def _auth_headers_fixture(test_settings: Settings) -> dict[str, str]:
+    """Provide authenticated admin Bearer headers as a pytest fixture without shadowing the helper."""
+    return auth_headers(test_settings, role="admin")
+
+
+def _build_isolated_test_client(
+    db_session: Session,
+    test_settings: Settings,
+    *,
+    role: str | None = None,
+) -> Generator[TestClient, None, None]:
     app = create_application(test_settings)
 
     def _override_get_db() -> Generator[Session, None, None]:
         yield db_session
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as raw_client:
-        yield raw_client
+    with TestClient(app) as tc:
+        if role is not None:
+            tc.headers.update(auth_headers(test_settings, role=role))
+        yield tc
     app.dependency_overrides.clear()
 
 
 @pytest.fixture()
-def client(anon_client: TestClient, test_settings: Settings) -> Generator[TestClient, None, None]:
-    anon_client.headers.update(auth_headers(test_settings, role="admin"))
-    yield anon_client
+def anon_client(db_session: Session, test_settings: Settings) -> Generator[TestClient, None, None]:
+    yield from _build_isolated_test_client(db_session, test_settings, role=None)
+
+
+@pytest.fixture()
+def client(db_session: Session, test_settings: Settings) -> Generator[TestClient, None, None]:
+    yield from _build_isolated_test_client(db_session, test_settings, role="admin")
 
 
 @pytest.fixture()
 def operator_client(
     db_session: Session, test_settings: Settings
 ) -> Generator[TestClient, None, None]:
-    app = create_application(test_settings)
-    app.dependency_overrides[get_db] = lambda: db_session
-    with TestClient(app) as tc:
-        tc.headers.update(auth_headers(test_settings, role="operator"))
-        yield tc
-    app.dependency_overrides.clear()
+    yield from _build_isolated_test_client(db_session, test_settings, role="operator")
 
 
 @pytest.fixture()
 def reviewer_client(
     db_session: Session, test_settings: Settings
 ) -> Generator[TestClient, None, None]:
-    app = create_application(test_settings)
-    app.dependency_overrides[get_db] = lambda: db_session
-    with TestClient(app) as tc:
-        tc.headers.update(auth_headers(test_settings, role="reviewer"))
-        yield tc
-    app.dependency_overrides.clear()
+    yield from _build_isolated_test_client(db_session, test_settings, role="reviewer")
 
 
 @pytest.fixture()

@@ -1,13 +1,21 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import inspect
 import logging
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import sessionmaker
 
 from app.api.routes import api_router
 from app.core.config import Settings, get_settings
-from app.core.database import SessionLocal, inspect_live_database_identity
+from app.core.database import (
+    SessionLocal,
+    create_db_engine,
+    engine as default_engine,
+    get_db,
+    inspect_live_database_identity,
+    normalize_database_url,
+)
 from app.core.exceptions import register_exception_handlers
 from app.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from app.core.security import bootstrap_admin_from_env
@@ -19,14 +27,54 @@ from app.services.seed import seed_demo_data
 logger = logging.getLogger("wicps.app")
 
 
+@contextmanager
+def _open_startup_db_session(app_instance: FastAPI, settings: Settings):
+    """Yield a DB session bound to this FastAPI app instance's configured database.
+
+    Resolution order:
+    1. An explicit `get_db` dependency override (e.g., isolated pytest database).
+    2. Global `SessionLocal` when `settings.database_url` matches the default engine.
+    3. A dedicated engine/session for `settings.database_url` when custom settings
+       point to a different database URL than the module-global engine.
+    """
+    db_override = app_instance.dependency_overrides.get(get_db)
+    if db_override is not None:
+        resolved = db_override()
+        if inspect.isgenerator(resolved):
+            try:
+                yield next(resolved)
+            finally:
+                resolved.close()
+        else:
+            yield resolved
+        return
+
+    configured_url = normalize_database_url(settings.database_url)
+    default_url = normalize_database_url(default_engine.url.render_as_string(hide_password=False))
+    if configured_url == default_url:
+        with SessionLocal() as db:
+            yield db
+        return
+
+    scoped_engine = create_db_engine(settings.database_url)
+    scoped_session_factory = sessionmaker(
+        bind=scoped_engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    try:
+        with scoped_session_factory() as db:
+            yield db
+    finally:
+        scoped_engine.dispose()
+
+
 def create_application(custom_settings: Settings | None = None) -> FastAPI:
     settings = custom_settings or get_settings()
     settings.validate_production_requirements()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(app_instance: FastAPI):
         try:
-            with SessionLocal() as db:
+            with _open_startup_db_session(app_instance, settings) as db:
                 db_ident = inspect_live_database_identity(db)
                 if db_ident.get("dialect") == "postgresql":
                     logger.info(

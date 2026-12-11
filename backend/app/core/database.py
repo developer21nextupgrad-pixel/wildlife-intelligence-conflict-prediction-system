@@ -59,11 +59,14 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def is_postgres_backend(db: Session | Engine | None = None) -> bool:
-    if isinstance(db, Session):
-        bind = db.get_bind()
-        return bind.dialect.name == "postgresql"
-    if isinstance(db, Engine):
-        return db.dialect.name == "postgresql"
+    if db is not None:
+        if isinstance(db, Session) or callable(getattr(db, "get_bind", None)):
+            bind = db.get_bind()
+            dialect = getattr(bind, "dialect", None)
+            return getattr(dialect, "name", None) == "postgresql"
+        if isinstance(db, Engine) or hasattr(db, "dialect"):
+            dialect = getattr(db, "dialect", None)
+            return getattr(dialect, "name", None) == "postgresql"
     return engine.dialect.name == "postgresql"
 
 

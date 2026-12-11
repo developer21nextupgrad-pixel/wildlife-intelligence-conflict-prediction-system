@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.database import is_postgres_backend
 from app.models.incident import Incident
 from app.models.sighting import Sighting
 from app.services.seed import seed_demo_data
@@ -407,6 +408,7 @@ def test_readiness_transitions_to_ready_for_analysis_when_thresholds_met(
     db_session: Session,
 ) -> None:
     now = datetime.now(timezone.utc)
+    is_pg = is_postgres_backend(db_session)
     divisions = ["Dudhwa Division", "Pilibhit Division"]
     species_list = ["Asian Elephant", "Bengal Tiger", "Indian Leopard"]
 
@@ -422,7 +424,7 @@ def test_readiness_transitions_to_ready_for_analysis_when_thresholds_met(
                 date_time=now - timedelta(days=i % 15, hours=i % 12),
                 latitude=lat,
                 longitude=lng,
-                geom=make_point_geom(lat, lng, False),
+                geom=make_point_geom(lat, lng, is_pg),
                 village=f"Village {i}",
                 district=divisions[i % len(divisions)],
                 forest_range="Belrayan Range",
@@ -455,7 +457,7 @@ def test_readiness_transitions_to_ready_for_analysis_when_thresholds_met(
                 timestamp=now - timedelta(hours=(j % 48) + 1),
                 latitude=lat,
                 longitude=lng,
-                geom=make_point_geom(lat, lng, False),
+                geom=make_point_geom(lat, lng, is_pg),
                 location_name=f"Corridor Point {j}",
                 district=divisions[j % len(divisions)],
                 forest_range="Dudhwa Range",
@@ -576,6 +578,14 @@ def test_manual_incident_and_sighting_creation_preserve_pending_governance(
         json={"verified_by_forest_guard": True},
     )
     assert bypass_sgt.status_code == 403
+
+    # Updating sighting coordinates to (0, 0) recomputes gps_valid=False
+    bad_gps_sgt = operator_client.put(
+        f"/api/v1/sightings/{sgt['id']}",
+        json={"latitude": 0.0, "longitude": 0.0},
+    )
+    assert bad_gps_sgt.status_code == 200
+    assert bad_gps_sgt.json()["gps_valid"] is False
 
 
 def test_xlsx_xxe_doctype_rejected_and_commit_failure_rolls_back_cleanly(
