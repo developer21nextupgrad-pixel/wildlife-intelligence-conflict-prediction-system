@@ -12,6 +12,7 @@ from app.core.config import Settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token
 from app.main import create_application
+from app.models.user import UserAccount
 from app.services.seed import seed_demo_data
 
 TEST_JWT_SECRET = "test-only-hs256-jwt-signing-secret-32bytes-minimum"
@@ -66,6 +67,35 @@ def auth_headers(
         display_name=display_name,
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+def make_test_user(
+    db_session: Session,
+    *,
+    role: str = "operator",
+    user_id: uuid.UUID | None = None,
+    email: str | None = None,
+    username: str | None = None,
+    display_name: str | None = None,
+    is_active: bool = True,
+) -> UserAccount:
+    """Create, persist, and flush a valid UserAccount row for FK-enforced tests."""
+    uid = user_id or uuid.uuid4()
+    norm_role = role.strip().lower()
+    suffix = uid.hex[:12]
+    uname = username or f"{norm_role}_{suffix}"
+    user = UserAccount(
+        id=uid,
+        email=email or f"{uname}@wicps.test",
+        username=uname,
+        display_name=display_name or f"Test {norm_role.title()} {suffix[:6]}",
+        role=norm_role,
+        password_hash="!test-only-disabled-password-hash",
+        is_active=is_active,
+    )
+    db_session.add(user)
+    db_session.flush()
+    return user
 
 
 @pytest.fixture(scope="session")

@@ -9,7 +9,7 @@ import uuid
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -38,7 +38,7 @@ from app.services.storage import (
     build_storage_backend,
     get_storage_backend,
 )
-from tests.conftest import make_test_settings, make_test_token
+from tests.conftest import make_test_settings, make_test_token, make_test_user
 
 
 def _build_client(
@@ -261,13 +261,17 @@ def test_permanent_image_delete_removes_db_records_and_unused_files_while_preser
     db_session: Session, tmp_path: Path
 ):
     client, storage, settings = _build_client(db_session, tmp_path)
-    owner_id = uuid.uuid4()
-    headers = {"Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=owner_id)}"}
+    owner = make_test_user(db_session, role="operator", username="owner_perm_image_delete")
+    owner_id = owner.id
+    headers = {
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(owner.id), email=owner.email, user_id=owner.id)}"
+    }
 
     img_key = "detections/unreferenced_tiger.jpg"
     crop_key = "reid_crops/unreferenced_tiger_crop.jpg"
     identity = _make_identity(db_session, animal_code="TIG-201", primary_crop_key=crop_key)
     det = _make_image_detection(db_session, storage, image_key=img_key, uploader_id=owner_id)
+    assert det.uploaded_by_user_id == owner.id
     emb, match, review_log = _make_embedding_and_match(
         db_session,
         storage,
@@ -672,10 +676,16 @@ def test_rbac_blocks_unauthorized_operator_from_deleting_others_records(
     db_session: Session, tmp_path: Path
 ):
     client, storage, settings = _build_client(db_session, tmp_path)
-    owner_id = uuid.uuid4()
-    other_operator_id = uuid.uuid4()
+    if db_session.bind is not None and db_session.bind.dialect.name == "sqlite":
+        assert db_session.execute(text("PRAGMA foreign_keys")).scalar() == 1
+
+    owner = make_test_user(db_session, role="operator", username="owner_rbac_delete")
+    other_operator = make_test_user(db_session, role="operator", username="other_op_rbac_delete")
+    assert owner.id != other_operator.id
+    owner_id = owner.id
+    other_operator_id = other_operator.id
     other_headers = {
-        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=other_operator_id)}"
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(other_operator.id), email=other_operator.email, user_id=other_operator_id)}"
     }
 
     identity = _make_identity(db_session, animal_code="TIG-501")
@@ -696,6 +706,8 @@ def test_rbac_blocks_unauthorized_operator_from_deleting_others_records(
         uploader_id=owner_id,
         source_key="videos/raw/owned.mp4",
     )
+    assert det.uploaded_by_user_id == owner.id
+    assert job.uploaded_by_user_id == owner.id
     db_session.commit()
 
     assert (
@@ -927,9 +939,10 @@ def test_reid_match_delete_image_removes_source_crop_provisional_identity_is_ide
     db_session: Session, tmp_path: Path
 ):
     client, storage, settings = _build_client(db_session, tmp_path)
-    owner_id = uuid.uuid4()
+    owner = make_test_user(db_session, role="operator", username="owner_reid_match_img")
+    owner_id = owner.id
     owner_headers = {
-        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=owner_id)}"
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(owner.id), email=owner.email, user_id=owner_id)}"
     }
 
     img_key = "detections/review_ele_01.jpg"
@@ -1235,10 +1248,14 @@ def test_reid_match_delete_rbac_and_storage_failure_retry(
     storage = LocalFilesystemStorageBackend(str(storage_dir))
     client, _, settings = _build_client(db_session, tmp_path, storage_override=storage)
 
-    owner_id = uuid.uuid4()
-    other_operator_id = uuid.uuid4()
+    owner = make_test_user(db_session, role="operator", username="owner_reid_match_rbac")
+    other_operator = make_test_user(
+        db_session, role="operator", username="other_op_reid_match_rbac"
+    )
+    owner_id = owner.id
+    other_operator_id = other_operator.id
     other_headers = {
-        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=other_operator_id)}"
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(other_operator.id), email=other_operator.email, user_id=other_operator_id)}"
     }
     reviewer_headers = {
         "Authorization": f"Bearer {make_test_token(settings, role='reviewer')}"
@@ -1365,13 +1382,17 @@ def test_registry_identity_permanent_delete_removes_provisional_exclusive_record
     db_session: Session, tmp_path: Path
 ):
     client, storage, settings = _build_client(db_session, tmp_path)
-    owner_id = uuid.uuid4()
-    other_operator_id = uuid.uuid4()
+    owner = make_test_user(db_session, role="operator", username="owner_registry_delete")
+    other_operator = make_test_user(
+        db_session, role="operator", username="other_op_registry_delete"
+    )
+    owner_id = owner.id
+    other_operator_id = other_operator.id
     owner_headers = {
-        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=owner_id)}"
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(owner.id), email=owner.email, user_id=owner_id)}"
     }
     other_headers = {
-        "Authorization": f"Bearer {make_test_token(settings, role='operator', user_id=other_operator_id)}"
+        "Authorization": f"Bearer {make_test_token(settings, role='operator', subject=str(other_operator.id), email=other_operator.email, user_id=other_operator_id)}"
     }
     admin_headers = {"Authorization": f"Bearer {make_test_token(settings, role='admin')}"}
 
