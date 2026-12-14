@@ -7,6 +7,7 @@ Create Date: 2026-12-09 23:35:00
 
 from __future__ import annotations
 
+import inspect
 from typing import Sequence, Union
 
 from alembic import context, op
@@ -70,8 +71,102 @@ def _has_index(
     return any(idx["name"] == index_name for idx in inspector.get_indexes(table_name))
 
 
+def _supports_inline_references() -> bool:
+    try:
+        return "inline_references" in inspect.signature(op.add_column).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _add_columns_compat(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    columns: Sequence[tuple[str, sa.Column]],
+    *,
+    is_sqlite: bool,
+) -> None:
+    """Add columns preserving native PostgreSQL DDL while supporting SQLite FK constraints.
+
+    - PostgreSQL: uses standard ``op.add_column`` directly (unchanged production behavior).
+    - SQLite: non-FK columns use ``op.add_column`` directly; FK-bearing columns use
+      ``inline_references=True`` when supported by Alembic (>=1.15), falling back to a
+      scoped SQLite-only ``batch_alter_table`` block on Alembic 1.13-1.14.
+    """
+    missing = [
+        (col_name, col_def)
+        for col_name, col_def in columns
+        if not _has_column(inspector, table_name, col_name)
+    ]
+    if not missing:
+        return
+
+    if not is_sqlite:
+        for _col_name, col_def in missing:
+            op.add_column(table_name, col_def)
+        return
+
+    inline_refs_supported = _supports_inline_references()
+    deferred_fk_columns: list[sa.Column] = []
+
+    for _col_name, col_def in missing:
+        if not col_def.foreign_keys:
+            op.add_column(table_name, col_def)
+        elif inline_refs_supported:
+            op.add_column(table_name, col_def, inline_references=True)
+        else:
+            deferred_fk_columns.append(col_def)
+
+    if deferred_fk_columns:
+        with op.batch_alter_table(table_name) as batch_op:
+            for col_def in deferred_fk_columns:
+                plain_col = sa.Column(
+                    col_def.name,
+                    col_def.type,
+                    nullable=col_def.nullable,
+                    server_default=col_def.server_default,
+                )
+                batch_op.add_column(plain_col)
+                for fk in col_def.foreign_keys:
+                    ref_table, ref_col = fk.target_fullname.rsplit(".", 1)
+                    fk_name = fk.name or f"fk_{table_name}_{col_def.name}"
+                    batch_op.create_foreign_key(
+                        fk_name,
+                        ref_table,
+                        [col_def.name],
+                        [ref_col],
+                        ondelete=fk.ondelete,
+                    )
+
+
+def _drop_columns_compat(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    column_names: Sequence[str],
+    *,
+    is_sqlite: bool,
+) -> None:
+    """Drop columns using direct ALTER TABLE on PostgreSQL and batch mode only on SQLite."""
+    existing = [
+        col_name
+        for col_name in column_names
+        if _has_column(inspector, table_name, col_name, offline_default=True)
+    ]
+    if not existing:
+        return
+
+    if not is_sqlite:
+        for col_name in existing:
+            op.drop_column(table_name, col_name)
+        return
+
+    with op.batch_alter_table(table_name) as batch_op:
+        for col_name in existing:
+            batch_op.drop_column(col_name)
+
+
 def upgrade() -> None:
     bind = op.get_bind()
+    is_sqlite = bind.dialect.name == "sqlite"
     inspector = _get_inspector(bind)
 
     # 1. Extend existing `alerts` table additively (preserve all existing rows & columns)
@@ -153,9 +248,7 @@ def upgrade() -> None:
             ("resolution_notes", sa.Column("resolution_notes", sa.Text(), nullable=True)),
             ("updated_by", sa.Column("updated_by", sa.String(length=160), nullable=True)),
         ]
-        for col_name, col_def in alert_columns:
-            if not _has_column(inspector, "alerts", col_name):
-                op.add_column("alerts", col_def)
+        _add_columns_compat(inspector, "alerts", alert_columns, is_sqlite=is_sqlite)
 
         inspector = _get_inspector(bind)
         alert_indexes = [
@@ -218,9 +311,9 @@ def upgrade() -> None:
             ("error_code", sa.Column("error_code", sa.String(length=64), nullable=True)),
             ("read_at", sa.Column("read_at", sa.DateTime(timezone=True), nullable=True)),
         ]
-        for col_name, col_def in delivery_columns:
-            if not _has_column(inspector, "alert_delivery_attempts", col_name):
-                op.add_column("alert_delivery_attempts", col_def)
+        _add_columns_compat(
+            inspector, "alert_delivery_attempts", delivery_columns, is_sqlite=is_sqlite
+        )
 
         inspector = _get_inspector(bind)
         if not _has_index(inspector, "alert_delivery_attempts", "ix_alert_delivery_attempts_dedup_key"):
@@ -283,6 +376,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    is_sqlite = bind.dialect.name == "sqlite"
     inspector = _get_inspector(bind)
 
     if _has_table(inspector, "alert_audit_logs", offline_default=True):
@@ -303,9 +397,12 @@ def downgrade() -> None:
         ):
             if _has_index(inspector, "alert_delivery_attempts", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="alert_delivery_attempts")
-        for col_name in ("read_at", "error_code", "dedup_key", "provider_name", "recipient_user_id"):
-            if _has_column(inspector, "alert_delivery_attempts", col_name, offline_default=True):
-                op.drop_column("alert_delivery_attempts", col_name)
+        _drop_columns_compat(
+            inspector,
+            "alert_delivery_attempts",
+            ("read_at", "error_code", "dedup_key", "provider_name", "recipient_user_id"),
+            is_sqlite=is_sqlite,
+        )
 
     inspector = _get_inspector(bind)
     if _has_table(inspector, "alerts", offline_default=True):
@@ -321,27 +418,30 @@ def downgrade() -> None:
         ):
             if _has_index(inspector, "alerts", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="alerts")
-        for col_name in (
-            "updated_by",
-            "resolution_notes",
-            "resolved_by",
-            "resolved_at",
-            "assigned_by",
-            "assigned_at",
-            "assigned_officer_id",
-            "dedup_key",
-            "recommended_actions_json",
-            "supporting_evidence_json",
-            "scoring_version",
-            "prediction_timestamp",
-            "forecast_horizon_hours",
-            "is_heuristic_score",
-            "risk_score",
-            "prediction_zone_ref",
-            "risk_zone_id",
-            "source_type",
-            "lifecycle_status",
-            "forest_range",
-        ):
-            if _has_column(inspector, "alerts", col_name, offline_default=True):
-                op.drop_column("alerts", col_name)
+        _drop_columns_compat(
+            inspector,
+            "alerts",
+            (
+                "updated_by",
+                "resolution_notes",
+                "resolved_by",
+                "resolved_at",
+                "assigned_by",
+                "assigned_at",
+                "assigned_officer_id",
+                "dedup_key",
+                "recommended_actions_json",
+                "supporting_evidence_json",
+                "scoring_version",
+                "prediction_timestamp",
+                "forecast_horizon_hours",
+                "is_heuristic_score",
+                "risk_score",
+                "prediction_zone_ref",
+                "risk_zone_id",
+                "source_type",
+                "lifecycle_status",
+                "forest_range",
+            ),
+            is_sqlite=is_sqlite,
+        )

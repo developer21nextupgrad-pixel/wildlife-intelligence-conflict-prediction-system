@@ -17,6 +17,7 @@ All UUID / foreign-key columns use `GUID()` to match PostgreSQL native `UUID` on
 
 from __future__ import annotations
 
+import inspect
 from typing import Sequence, Union
 
 from alembic import context, op
@@ -97,8 +98,96 @@ def _has_check_constraint(
     )
 
 
+def _supports_inline_references() -> bool:
+    try:
+        return "inline_references" in inspect.signature(op.add_column).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _add_columns_compat(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    columns: Sequence[tuple[str, sa.Column]],
+    *,
+    is_sqlite: bool,
+) -> None:
+    """Add columns preserving native PostgreSQL DDL while supporting SQLite FK constraints."""
+    missing = [
+        (col_name, col_def)
+        for col_name, col_def in columns
+        if not _has_column(inspector, table_name, col_name)
+    ]
+    if not missing:
+        return
+
+    if not is_sqlite:
+        for _col_name, col_def in missing:
+            op.add_column(table_name, col_def)
+        return
+
+    inline_refs_supported = _supports_inline_references()
+    deferred_fk_columns: list[sa.Column] = []
+
+    for _col_name, col_def in missing:
+        if not col_def.foreign_keys:
+            op.add_column(table_name, col_def)
+        elif inline_refs_supported:
+            op.add_column(table_name, col_def, inline_references=True)
+        else:
+            deferred_fk_columns.append(col_def)
+
+    if deferred_fk_columns:
+        with op.batch_alter_table(table_name) as batch_op:
+            for col_def in deferred_fk_columns:
+                plain_col = sa.Column(
+                    col_def.name,
+                    col_def.type,
+                    nullable=col_def.nullable,
+                    server_default=col_def.server_default,
+                )
+                batch_op.add_column(plain_col)
+                for fk in col_def.foreign_keys:
+                    ref_table, ref_col = fk.target_fullname.rsplit(".", 1)
+                    fk_name = fk.name or f"fk_{table_name}_{col_def.name}"
+                    batch_op.create_foreign_key(
+                        fk_name,
+                        ref_table,
+                        [col_def.name],
+                        [ref_col],
+                        ondelete=fk.ondelete,
+                    )
+
+
+def _drop_columns_compat(
+    inspector: sa.Inspector | None,
+    table_name: str,
+    column_names: Sequence[str],
+    *,
+    is_sqlite: bool,
+) -> None:
+    """Drop columns using direct ALTER TABLE on PostgreSQL and batch mode only on SQLite."""
+    existing = [
+        col_name
+        for col_name in column_names
+        if _has_column(inspector, table_name, col_name, offline_default=True)
+    ]
+    if not existing:
+        return
+
+    if not is_sqlite:
+        for col_name in existing:
+            op.drop_column(table_name, col_name)
+        return
+
+    with op.batch_alter_table(table_name) as batch_op:
+        for col_name in existing:
+            batch_op.drop_column(col_name)
+
+
 def upgrade() -> None:
     bind = op.get_bind()
+    is_sqlite = bind.dialect.name == "sqlite"
     inspector = _get_inspector(bind)
 
     # 1. Create `data_import_batches`
@@ -332,9 +421,7 @@ def upgrade() -> None:
             ("raw_record_json", sa.Column("raw_record_json", sa.JSON(), nullable=True)),
             ("content_fingerprint", sa.Column("content_fingerprint", sa.String(length=64), nullable=True)),
         ]
-        for col_name, col_def in incident_cols:
-            if not _has_column(inspector, "incidents", col_name):
-                op.add_column("incidents", col_def)
+        _add_columns_compat(inspector, "incidents", incident_cols, is_sqlite=is_sqlite)
 
         inspector = _get_inspector(bind)
         for idx_name, cols in (
@@ -459,9 +546,7 @@ def upgrade() -> None:
             ("raw_record_json", sa.Column("raw_record_json", sa.JSON(), nullable=True)),
             ("content_fingerprint", sa.Column("content_fingerprint", sa.String(length=64), nullable=True)),
         ]
-        for col_name, col_def in sighting_cols:
-            if not _has_column(inspector, "sightings", col_name):
-                op.add_column("sightings", col_def)
+        _add_columns_compat(inspector, "sightings", sighting_cols, is_sqlite=is_sqlite)
 
         inspector = _get_inspector(bind)
         for idx_name, cols in (
@@ -516,6 +601,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    is_sqlite = bind.dialect.name == "sqlite"
     inspector = _get_inspector(bind)
 
     if _has_table(inspector, "sightings", offline_default=True):
@@ -530,25 +616,28 @@ def downgrade() -> None:
         ):
             if _has_index(inspector, "sightings", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="sightings")
-        for col_name in (
-            "content_fingerprint",
-            "raw_record_json",
-            "validation_issues_json",
-            "gps_valid",
-            "submitted_by_user_id",
-            "submitted_by",
-            "submitted_at",
-            "import_batch_id",
-            "observation_source",
-            "original_source",
-            "rejection_reason",
-            "verified_at",
-            "verified_by_user_id",
-            "verified_by",
-            "verification_status",
-        ):
-            if _has_column(inspector, "sightings", col_name, offline_default=True):
-                op.drop_column("sightings", col_name)
+        _drop_columns_compat(
+            inspector,
+            "sightings",
+            (
+                "content_fingerprint",
+                "raw_record_json",
+                "validation_issues_json",
+                "gps_valid",
+                "submitted_by_user_id",
+                "submitted_by",
+                "submitted_at",
+                "import_batch_id",
+                "observation_source",
+                "original_source",
+                "rejection_reason",
+                "verified_at",
+                "verified_by_user_id",
+                "verified_by",
+                "verification_status",
+            ),
+            is_sqlite=is_sqlite,
+        )
 
     inspector = _get_inspector(bind)
     if _has_table(inspector, "incidents", offline_default=True):
@@ -563,24 +652,27 @@ def downgrade() -> None:
         ):
             if _has_index(inspector, "incidents", idx_name, offline_default=True):
                 op.drop_index(idx_name, table_name="incidents")
-        for col_name in (
-            "content_fingerprint",
-            "raw_record_json",
-            "validation_issues_json",
-            "gps_valid",
-            "submitted_by_user_id",
-            "submitted_by",
-            "submitted_at",
-            "import_batch_id",
-            "original_source",
-            "rejection_reason",
-            "verified_at",
-            "verified_by_user_id",
-            "verified_by",
-            "verification_status",
-        ):
-            if _has_column(inspector, "incidents", col_name, offline_default=True):
-                op.drop_column("incidents", col_name)
+        _drop_columns_compat(
+            inspector,
+            "incidents",
+            (
+                "content_fingerprint",
+                "raw_record_json",
+                "validation_issues_json",
+                "gps_valid",
+                "submitted_by_user_id",
+                "submitted_by",
+                "submitted_at",
+                "import_batch_id",
+                "original_source",
+                "rejection_reason",
+                "verified_at",
+                "verified_by_user_id",
+                "verified_by",
+                "verification_status",
+            ),
+            is_sqlite=is_sqlite,
+        )
 
     inspector = _get_inspector(bind)
     if _has_table(inspector, "data_verification_audit_logs", offline_default=True):

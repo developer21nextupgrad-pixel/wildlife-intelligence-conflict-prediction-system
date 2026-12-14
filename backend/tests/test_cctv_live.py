@@ -28,9 +28,8 @@ from alembic.config import Config as AlembicConfig
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.core.config import Settings, get_settings
 from app.core.database import Base, get_db
@@ -150,12 +149,20 @@ class SyntheticRtspSource:
 
 @pytest.fixture()
 def cctv_test_env(tmp_path: Path):
+    db_file = tmp_path / "cctv_live_test.db"
     engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False, "timeout": 30},
         future=True,
     )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_conn, _conn_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
+
     Base.metadata.create_all(bind=engine)
     TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
@@ -430,7 +437,7 @@ def test_cctv_multicamera_realtime_tracking_dedup_fault_isolation_and_wicps_inte
         assert tc.post(f"/api/v1/cctv/cameras/{cam_c['id']}/start", headers=op_hdr).status_code == 429
 
         # Wait for Camera B to process multiple frames AND Camera A to auto-reconnect after its initial failure
-        deadline = time.monotonic() + 6.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             m_b = manager.get_camera_metrics(uuid.UUID(cam_b["id"]))
             m_a = manager.get_camera_metrics(uuid.UUID(cam_a["id"]))

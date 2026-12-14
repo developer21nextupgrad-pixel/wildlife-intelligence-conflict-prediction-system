@@ -22,7 +22,9 @@ class PortableGeometry(TypeDecorator):
         self.srid = srid
 
     def load_dialect_impl(self, dialect):
-        if dialect is not None and dialect.name == "postgresql":
+        if dialect is None:
+            return Text()
+        if dialect.name == "postgresql":
             return dialect.type_descriptor(
                 Geometry(
                     geometry_type=self.geometry_type,
@@ -45,7 +47,9 @@ class PortableVector(TypeDecorator):
         self.dim = dim
 
     def load_dialect_impl(self, dialect):
-        if dialect is not None and dialect.name == "postgresql":
+        if dialect is None:
+            return JSON()
+        if dialect.name == "postgresql":
             return dialect.type_descriptor(PGVector(self.dim))
         return dialect.type_descriptor(JSON())
 
@@ -70,6 +74,8 @@ class GUID(TypeDecorator):
     cache_ok = True
 
     def load_dialect_impl(self, dialect):
+        if dialect is None:
+            return CHAR(36)
         if dialect.name == "postgresql":
             return dialect.type_descriptor(PG_UUID(as_uuid=True))
         return dialect.type_descriptor(CHAR(36))
@@ -77,7 +83,7 @@ class GUID(TypeDecorator):
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
-        if dialect.name == "postgresql":
+        if dialect is not None and dialect.name == "postgresql":
             return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
         return str(value)
 

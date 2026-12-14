@@ -166,6 +166,8 @@ def test_alembic_offline_sql_generation_from_base_to_head_and_downgrade(
     assert "data_import_batches" in up_sql
     assert "data_verification_audit_logs" in up_sql
     assert "verification_status" in up_sql
+    assert "hotspot_analysis_runs" in up_sql
+    assert "hotspot_zones" in up_sql
 
     down_buf = io.StringIO()
     down_cfg = AlembicConfig(str(backend_dir / "alembic.ini"), output_buffer=down_buf)
@@ -173,6 +175,8 @@ def test_alembic_offline_sql_generation_from_base_to_head_and_downgrade(
     alembic_command.downgrade(down_cfg, "head:0009_live_cctv_monitoring", sql=True)
     down_sql = down_buf.getvalue()
 
+    assert "DROP TABLE hotspot_zones" in down_sql
+    assert "DROP TABLE hotspot_analysis_runs" in down_sql
     assert "DROP TABLE data_import_batches" in down_sql
     assert "DROP TABLE alert_audit_logs" in down_sql
     assert "DROP TABLE patrol_recommendation_actions" in down_sql

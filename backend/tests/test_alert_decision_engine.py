@@ -539,3 +539,107 @@ def test_authentication_required_and_existing_alert_patrol_regression(
 
     del_resp = client.delete(f"/api/v1/alerts/{created['id']}")
     assert del_resp.status_code == 200
+
+
+def test_alembic_migration_0012_and_0013_upgrade_downgrade_on_sqlite(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Verify migrations 0012, 0013, and 0014 upgrade & downgrade cleanly on SQLite while preserving data."""
+    from pathlib import Path
+
+    from alembic import command as alembic_command
+    from alembic.config import Config as AlembicConfig
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.core.config import get_settings
+
+    db_path = tmp_path / "alembic_0012_0013_test.db"
+    db_url = f"sqlite:///{db_path}"
+    backend_dir = Path(__file__).resolve().parents[1]
+
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    get_settings.cache_clear()
+
+    cfg = AlembicConfig(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    alert_id = str(uuid.uuid4())
+    try:
+        alembic_command.upgrade(cfg, "0011_movement_conflict")
+
+        # Seed a pre-0012 alert row to prove non-destructive upgrade, backfill, and downgrade
+        eng_pre = create_engine(db_url, future=True)
+        with eng_pre.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO alerts (
+                        id, title, message, severity, species, affected_village,
+                        district, latitude, longitude, geom, alert_time, triggered_at,
+                        acknowledged, response_status, created_at, updated_at, is_demo
+                    ) VALUES (
+                        :id, 'Pre-0012 Elephant Alert', 'Legacy alert row', 'High',
+                        'Asian Elephant', 'Mangala', 'Bandipur Division',
+                        11.664, 76.629, 'POINT(76.629 11.664)', '2026-12-09 10:00 UTC',
+                        '2026-12-09 10:00:00', 1, 'Pending Dispatch',
+                        '2026-12-09 10:00:00', '2026-12-09 10:00:00', 0
+                    )
+                    """
+                ),
+                {"id": alert_id},
+            )
+        eng_pre.dispose()
+
+        # Upgrade through 0012 -> 0013 -> 0014 (head)
+        alembic_command.upgrade(cfg, "head")
+
+        eng_up = create_engine(db_url, future=True)
+        insp_up = inspect(eng_up)
+        alert_cols = {c["name"] for c in insp_up.get_columns("alerts")}
+        assert {"risk_zone_id", "assigned_officer_id", "lifecycle_status", "dedup_key"}.issubset(
+            alert_cols
+        )
+        delivery_cols = {c["name"] for c in insp_up.get_columns("alert_delivery_attempts")}
+        assert {"recipient_user_id", "provider_name", "dedup_key"}.issubset(delivery_cols)
+        incident_cols = {c["name"] for c in insp_up.get_columns("incidents")}
+        assert {"verified_by_user_id", "import_batch_id", "submitted_by_user_id"}.issubset(
+            incident_cols
+        )
+        sighting_cols = {c["name"] for c in insp_up.get_columns("sightings")}
+        assert {"verified_by_user_id", "import_batch_id", "submitted_by_user_id"}.issubset(
+            sighting_cols
+        )
+        assert "alert_audit_logs" in set(insp_up.get_table_names())
+        assert "hotspot_zones" in set(insp_up.get_table_names())
+
+        with eng_up.connect() as conn:
+            lifecycle = conn.execute(
+                text("SELECT lifecycle_status FROM alerts WHERE id = :id"),
+                {"id": alert_id},
+            ).scalar_one()
+            assert lifecycle == "Acknowledged"
+        eng_up.dispose()
+
+        # Downgrade safely back to 0011 while preserving the pre-existing alert row
+        alembic_command.downgrade(cfg, "0011_movement_conflict")
+
+        eng_down = create_engine(db_url, future=True)
+        insp_down = inspect(eng_down)
+        assert "alert_audit_logs" not in set(insp_down.get_table_names())
+        assert "data_import_batches" not in set(insp_down.get_table_names())
+        assert "hotspot_zones" not in set(insp_down.get_table_names())
+        alert_cols_down = {c["name"] for c in insp_down.get_columns("alerts")}
+        assert "risk_zone_id" not in alert_cols_down
+        assert "assigned_officer_id" not in alert_cols_down
+        with eng_down.connect() as conn:
+            preserved_title = conn.execute(
+                text("SELECT title FROM alerts WHERE id = :id"),
+                {"id": alert_id},
+            ).scalar_one()
+            assert preserved_title == "Pre-0012 Elephant Alert"
+        eng_down.dispose()
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        get_settings.cache_clear()

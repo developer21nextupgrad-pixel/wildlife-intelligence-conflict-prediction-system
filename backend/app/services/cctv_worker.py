@@ -206,6 +206,7 @@ class CctvCameraWorker:
         # track_id -> last event monotonic time; species_family -> last event monotonic time
         self._emitted_track_times: dict[int, float] = {}
         self._emitted_species_times: dict[str, float] = {}
+        self._track_identity_cache: dict[int, dict[str, Any]] = {}
 
         self._reader_thread: threading.Thread | None = None
         self._inference_thread: threading.Thread | None = None
@@ -389,14 +390,14 @@ class CctvCameraWorker:
                     except Exception:
                         pass
 
-    def _should_emit_event(
+    def _is_event_eligible(
         self,
         *,
         track_id: int,
         species_label: str,
         now_mono: float,
-    ) -> bool:
-        """Two-layer deduplication: track-ID cooldown + species-family cooldown."""
+    ) -> tuple[bool, str]:
+        """Pure two-layer cooldown check (track-ID + species-family) without mutating state."""
         cooldown = max(1.0, float(self.config.detection_cooldown_seconds))
 
         # Prune stale keys periodically to keep memory O(active_tracks)
@@ -405,25 +406,54 @@ class CctvCameraWorker:
             self._emitted_track_times = {
                 tid: ts for tid, ts in self._emitted_track_times.items() if ts >= cutoff
             }
-            if hasattr(self, "_track_identity_cache"):
-                self._track_identity_cache = {
-                    tid: val
-                    for tid, val in self._track_identity_cache.items()
-                    if tid in self._emitted_track_times
-                }
+            self._track_identity_cache = {
+                tid: val
+                for tid, val in self._track_identity_cache.items()
+                if tid in self._emitted_track_times
+            }
 
         last_track_ts = self._emitted_track_times.get(track_id)
         if last_track_ts is not None and (now_mono - last_track_ts) < cooldown:
-            return False
+            return (False, "")
 
         species_family, _ = normalize_species_family(species_label)
         species_key = (species_family or species_label).strip().lower()
         last_species_ts = self._emitted_species_times.get(species_key)
         if last_species_ts is not None and (now_mono - last_species_ts) < cooldown:
-            return False
+            return (False, species_key)
 
+        return (True, species_key)
+
+    def _record_event_emitted(
+        self,
+        *,
+        track_id: int,
+        species_key: str,
+        now_mono: float,
+    ) -> None:
         self._emitted_track_times[track_id] = now_mono
         self._emitted_species_times[species_key] = now_mono
+
+    def _should_emit_event(
+        self,
+        *,
+        track_id: int,
+        species_label: str,
+        now_mono: float,
+    ) -> bool:
+        """Two-layer deduplication: track-ID cooldown + species-family cooldown."""
+        eligible, species_key = self._is_event_eligible(
+            track_id=track_id,
+            species_label=species_label,
+            now_mono=now_mono,
+        )
+        if not eligible:
+            return False
+        self._record_event_emitted(
+            track_id=track_id,
+            species_key=species_key,
+            now_mono=now_mono,
+        )
         return True
 
     def _inference_loop(self) -> None:
@@ -535,11 +565,12 @@ class CctvCameraWorker:
                     det_conf = float(item.detector_confidence or 0.0)
                     if sp_conf < self.config.confidence_threshold and det_conf < self.config.confidence_threshold:
                         continue
-                    if not self._should_emit_event(
+                    eligible, species_key = self._is_event_eligible(
                         track_id=tid,
                         species_label=sp_label,
                         now_mono=now_mono,
-                    ):
+                    )
+                    if not eligible:
                         continue
 
                     bbox_dict = item.bbox or {}
@@ -586,6 +617,12 @@ class CctvCameraWorker:
                             }
                         db.commit()
 
+                    # Commit cooldown only after durable DB persistence succeeds
+                    self._record_event_emitted(
+                        track_id=tid,
+                        species_key=species_key,
+                        now_mono=now_mono,
+                    )
                     with self._metrics_lock:
                         self._metrics.events_recorded += 1
                         self._metrics.last_detection_at = detected_at

@@ -12,7 +12,7 @@ from PIL import Image, ImageEnhance, ImageFilter
 import pytest
 from sqlalchemy import create_engine, inspect, select, text
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.main import create_application
 from app.models import (
@@ -683,63 +683,62 @@ def test_17_concurrent_safe_animal_code_allocation(db_session):
 def test_18_alembic_0005_upgrade_and_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "alembic_0005_check.db"
     db_url = f"sqlite:///{db_file}"
-    engine = create_engine(db_url, future=True)
-
-    # Create pre-0005 baseline tables matching 0004_animal_detections and stamp alembic_version
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
-        conn.execute(text("INSERT INTO alembic_version VALUES ('0004_animal_detections')"))
-        conn.execute(text("CREATE TABLE villages (id CHAR(36) PRIMARY KEY, name VARCHAR(160))"))
-        conn.execute(text("CREATE TABLE cameras (id CHAR(36) PRIMARY KEY, camera_code VARCHAR(64))"))
-        conn.execute(text("CREATE TABLE sightings (id CHAR(36) PRIMARY KEY, sighting_code VARCHAR(64))"))
-        conn.execute(text("CREATE TABLE alerts (id CHAR(36) PRIMARY KEY, title VARCHAR(240))"))
-        conn.execute(text("CREATE TABLE animal_detections (id CHAR(36) PRIMARY KEY, source_filename VARCHAR(255))"))
-        conn.execute(
-            text(
-                "CREATE TABLE thermal_frames (id CHAR(36) PRIMARY KEY, camera_id CHAR(36), capture_mode VARCHAR(32), frame_index INTEGER, captured_at TIMESTAMP)"
-            )
-        )
-    engine.dispose()
 
     monkeypatch.setenv("DATABASE_URL", db_url)
+    get_settings.cache_clear()
     cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
     cfg.set_main_option("sqlalchemy.url", db_url)
 
-    alembic_command.upgrade(cfg, "0005_reid_and_wicps_integ")
+    try:
+        # Build the genuine pre-0005 baseline schema (0001 -> 0004_animal_detections)
+        alembic_command.upgrade(cfg, "0004_animal_detections")
 
-    eng_after_up = create_engine(db_url, future=True)
-    insp = inspect(eng_after_up)
-    tables = set(insp.get_table_names())
-    expected_new_tables = {
-        "animal_code_sequences",
-        "animal_identities",
-        "animal_embeddings",
-        "reid_matches",
-        "identity_review_logs",
-        "alert_rules",
-        "forest_officers",
-        "alert_delivery_attempts",
-        "iot_event_records",
-    }
-    assert expected_new_tables.issubset(tables)
-    det_cols = {c["name"] for c in insp.get_columns("animal_detections")}
-    assert {"camera_id", "village_id", "idempotency_key", "generated_sighting_id"}.issubset(det_cols)
-    eng_after_up.dispose()
+        alembic_command.upgrade(cfg, "0005_reid_and_wicps_integ")
 
-    alembic_command.downgrade(cfg, "0004_animal_detections")
+        eng_after_up = create_engine(db_url, future=True)
+        insp = inspect(eng_after_up)
+        tables = set(insp.get_table_names())
+        expected_new_tables = {
+            "animal_code_sequences",
+            "animal_identities",
+            "animal_embeddings",
+            "reid_matches",
+            "identity_review_logs",
+            "alert_rules",
+            "forest_officers",
+            "alert_delivery_attempts",
+            "iot_event_records",
+        }
+        assert expected_new_tables.issubset(tables)
+        det_cols = {c["name"] for c in insp.get_columns("animal_detections")}
+        assert {"camera_id", "village_id", "idempotency_key", "generated_sighting_id"}.issubset(
+            det_cols
+        )
+        eng_after_up.dispose()
 
-    eng_after_down = create_engine(db_url, future=True)
-    insp_down = inspect(eng_after_down)
-    tables_down = set(insp_down.get_table_names())
-    assert expected_new_tables.isdisjoint(tables_down)
-    eng_after_down.dispose()
+        alembic_command.downgrade(cfg, "0004_animal_detections")
 
-    # Re-upgrade cleanly to head (0006_security_reid_idemp)
-    alembic_command.upgrade(cfg, "head")
-    eng_head = create_engine(db_url, future=True)
-    insp_head = inspect(eng_head)
-    assert "users" in set(insp_head.get_table_names())
-    assert "species_family" in {c["name"] for c in insp_head.get_columns("animal_identities")}
-    assert "ingest_idempotency_key" in {c["name"] for c in insp_head.get_columns("thermal_frames")}
-    eng_head.dispose()
+        eng_after_down = create_engine(db_url, future=True)
+        insp_down = inspect(eng_after_down)
+        tables_down = set(insp_down.get_table_names())
+        assert expected_new_tables.isdisjoint(tables_down)
+        eng_after_down.dispose()
+
+        # Re-upgrade cleanly all the way to head (including 0006..0014)
+        alembic_command.upgrade(cfg, "head")
+        eng_head = create_engine(db_url, future=True)
+        insp_head = inspect(eng_head)
+        head_tables = set(insp_head.get_table_names())
+        assert "users" in head_tables
+        assert "alert_audit_logs" in head_tables
+        assert "data_import_batches" in head_tables
+        assert "hotspot_zones" in head_tables
+        assert "species_family" in {c["name"] for c in insp_head.get_columns("animal_identities")}
+        assert "ingest_idempotency_key" in {
+            c["name"] for c in insp_head.get_columns("thermal_frames")
+        }
+        eng_head.dispose()
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        get_settings.cache_clear()
