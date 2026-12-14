@@ -21,6 +21,7 @@ from app.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from app.core.security import bootstrap_admin_from_env
 from app.services.animal_detection import get_animal_detection_pipeline
 from app.services.cctv_worker import get_cctv_worker_manager
+from app.services.hotspot_prediction_service import get_hotspot_worker_manager
 from app.services.megadescriptor import get_megadescriptor_extractor
 from app.services.seed import seed_demo_data
 
@@ -128,6 +129,10 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
                 logger.info("Gracefully stopped %d live CCTV worker(s) on shutdown.", stopped)
         except Exception as exc:
             logger.warning("Error during CCTV worker shutdown cleanup: %s", exc)
+        try:
+            get_hotspot_worker_manager().shutdown(wait=False)
+        except Exception as exc:
+            logger.warning("Error during hotspot worker shutdown cleanup: %s", exc)
 
     application = FastAPI(
         title=settings.app_name,

@@ -10,6 +10,10 @@ from app.core.security import require_roles
 from app.models import Alert, Incident, RiskZone, Sighting, Village
 from app.schemas.common import GeoJSONFeature, GeoJSONFeatureCollection
 from app.services.filters import apply_date_window, apply_division_filter
+from app.services.hotspot_prediction_service import (
+    hotspot_zone_to_geojson,
+    query_hotspot_zones,
+)
 from app.services.spatial import (
     alert_to_geojson,
     haversine_km,
@@ -30,7 +34,7 @@ router = APIRouter(prefix="/gis", tags=["GIS Spatial"])
 def get_gis_features(
     layer: str | None = Query(
         default=None,
-        description="Optional layer: incidents, sightings, villages, risk_zones, alerts. Note: telemetry coordinates are intentionally excluded.",
+        description="Optional layer: incidents, sightings, villages, risk_zones, alerts, hotspots. Note: telemetry coordinates are intentionally excluded.",
     ),
     division: str | None = Query(default=None),
     district: str | None = Query(default=None),
@@ -126,6 +130,20 @@ def get_gis_features(
         )
         for a in db.execute(a_stmt).scalars().all():
             features.append(alert_to_geojson(a))
+
+    if "hotspots" in selected_layers:
+        _run, hotspot_items, _t, _p, _ps, _tp = query_hotspot_zones(
+            db,
+            district=active_division,
+            species=species,
+            risk_category=severity.upper() if severity and severity != "All" else None,
+            date_from=date_from,
+            date_to=date_to,
+            page=1,
+            page_size=200,
+        )
+        for hz in hotspot_items:
+            features.append(hotspot_zone_to_geojson(hz))
 
     return GeoJSONFeatureCollection(count=len(features), features=features)
 

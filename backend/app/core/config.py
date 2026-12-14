@@ -197,6 +197,22 @@ class Settings(BaseSettings):
     max_data_import_rows: int = 5000
     max_xlsx_uncompressed_mb: int = 25
 
+    # Phase 2: Wildlife Hotspot Prediction Engine (initial uncalibrated assumption weights)
+    hotspot_default_grid_type: str = "hex"  # "hex" | "square"
+    hotspot_default_cell_size_km: float = 3.0
+    hotspot_default_lookback_days: int = 365
+    hotspot_default_recent_window_days: int = 30
+    hotspot_default_forecast_horizon_days: int = 14
+    hotspot_default_cluster_eps_km: float = 3.5
+    hotspot_default_cluster_min_samples: int = 2
+    hotspot_max_workers: int = 1
+    hotspot_weight_historical_frequency: float = 0.26
+    hotspot_weight_recent_activity: float = 0.22
+    hotspot_weight_sighting_density: float = 0.16
+    hotspot_weight_spatial_proximity: float = 0.14
+    hotspot_weight_temporal_recurrence: float = 0.12
+    hotspot_weight_settlement_proximity: float = 0.10
+
     @model_validator(mode="before")
     @classmethod
     def drop_blank_env_placeholders(cls, data: Any) -> Any:

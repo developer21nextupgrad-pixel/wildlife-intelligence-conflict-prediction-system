@@ -20,6 +20,7 @@ from app.models.data_readiness import (
     DataImportRow,
     DataVerificationAuditLog,
 )
+from app.models.hotspot import HotspotAnalysisRun, HotspotZone
 from app.models.incident import Incident
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
@@ -40,6 +41,8 @@ __all__ = [
     "AlertAuditLog",
     "Patrol",
     "PatrolRecommendationAction",
+    "HotspotAnalysisRun",
+    "HotspotZone",
     "DataImportBatch",
     "DataImportRow",
     "DataVerificationAuditLog",

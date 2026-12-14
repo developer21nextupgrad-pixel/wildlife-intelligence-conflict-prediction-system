@@ -12,6 +12,7 @@ from app.api.routes import (
     detections,
     gis,
     health,
+    hotspots,
     incidents,
     ingest,
     iot,
@@ -38,5 +39,6 @@ api_router.include_router(video_detections.router)
 api_router.include_router(detections.router)
 api_router.include_router(animal_intelligence.router)
 api_router.include_router(conflict_prediction.router)
+api_router.include_router(hotspots.router)
 api_router.include_router(data_readiness.router)
 api_router.include_router(iot.router)
