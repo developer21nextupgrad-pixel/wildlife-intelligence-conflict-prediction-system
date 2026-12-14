@@ -21,12 +21,13 @@ class PortableGeometry(TypeDecorator):
         geometry_type: str,
         srid: int = 4326,
         spatial_index: bool = False,
+        management: bool = False,
     ) -> None:
         super().__init__()
         self.geometry_type = geometry_type
         self.srid = srid
         self.spatial_index = spatial_index
-        self.management = False
+        self.management = management
 
     def _pg_geometry(self) -> Geometry:
         return Geometry(
