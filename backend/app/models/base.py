@@ -21,26 +21,23 @@ class PortableGeometry(TypeDecorator):
         geometry_type: str,
         srid: int = 4326,
         spatial_index: bool = False,
-        management: bool = False,
     ) -> None:
         super().__init__()
         self.geometry_type = geometry_type
         self.srid = srid
         self.spatial_index = spatial_index
-        self.management = management
 
     def _pg_geometry(self) -> Geometry:
         return Geometry(
             geometry_type=self.geometry_type,
             srid=self.srid,
             spatial_index=self.spatial_index,
-            management=self.management,
         )
 
     def load_dialect_impl(self, dialect):
         if dialect is None:
             # Offline Alembic SQL generation / GeoAlchemy2 DDL hooks expect a Geometry
-            # type exposing attributes such as `spatial_index` and `management`.
+            # type exposing attributes such as `spatial_index`.
             return self._pg_geometry()
         if dialect.name == "postgresql":
             return dialect.type_descriptor(self._pg_geometry())

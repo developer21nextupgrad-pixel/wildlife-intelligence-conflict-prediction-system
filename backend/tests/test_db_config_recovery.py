@@ -196,19 +196,16 @@ def test_portable_geometry_dialect_resolution_for_postgres_sqlite_and_offline() 
 
     col_type = PortableGeometry(geometry_type="POLYGON", srid=4326)
     assert col_type.spatial_index is False
-    assert col_type.management is False
 
     offline_impl = col_type.load_dialect_impl(None)
     assert isinstance(offline_impl, Geometry)
     assert offline_impl.spatial_index is False
-    assert offline_impl.management is False
     assert offline_impl.geometry_type == "POLYGON"
     assert offline_impl.srid == 4326
 
     pg_impl = col_type.load_dialect_impl(postgresql.dialect())
     assert isinstance(pg_impl, Geometry)
     assert pg_impl.spatial_index is False
-    assert pg_impl.management is False
     assert pg_impl.geometry_type == "POLYGON"
     assert pg_impl.srid == 4326
 
@@ -219,21 +216,18 @@ def test_portable_geometry_dialect_resolution_for_postgres_sqlite_and_offline() 
         geometry_type="POINT",
         srid=3857,
         spatial_index=True,
-        management=True,
     )
     custom_offline = custom_col_type.load_dialect_impl(None)
     assert isinstance(custom_offline, Geometry)
     assert custom_offline.geometry_type == "POINT"
     assert custom_offline.srid == 3857
     assert custom_offline.spatial_index is True
-    assert custom_offline.management is True
 
     custom_pg = custom_col_type.load_dialect_impl(postgresql.dialect())
     assert isinstance(custom_pg, Geometry)
     assert custom_pg.geometry_type == "POINT"
     assert custom_pg.srid == 3857
     assert custom_pg.spatial_index is True
-    assert custom_pg.management is True
 
     assert isinstance(custom_col_type.load_dialect_impl(sqlite.dialect()), Text)
 
