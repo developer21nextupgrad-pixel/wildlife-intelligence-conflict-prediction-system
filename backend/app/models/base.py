@@ -11,27 +11,38 @@ from sqlalchemy.types import CHAR, TypeDecorator
 
 
 class PortableGeometry(TypeDecorator):
-    """Native PostGIS Geometry on PostgreSQL; WKT Text on SQLite test engines."""
+    """Native PostGIS Geometry on PostgreSQL (and offline DDL); WKT Text on SQLite engines."""
 
     impl = Text
     cache_ok = True
 
-    def __init__(self, geometry_type: str, srid: int = 4326) -> None:
+    def __init__(
+        self,
+        geometry_type: str,
+        srid: int = 4326,
+        spatial_index: bool = False,
+    ) -> None:
         super().__init__()
         self.geometry_type = geometry_type
         self.srid = srid
+        self.spatial_index = spatial_index
+        self.management = False
+
+    def _pg_geometry(self) -> Geometry:
+        return Geometry(
+            geometry_type=self.geometry_type,
+            srid=self.srid,
+            spatial_index=self.spatial_index,
+            management=self.management,
+        )
 
     def load_dialect_impl(self, dialect):
         if dialect is None:
-            return Text()
+            # Offline Alembic SQL generation / GeoAlchemy2 DDL hooks expect a Geometry
+            # type exposing attributes such as `spatial_index` and `management`.
+            return self._pg_geometry()
         if dialect.name == "postgresql":
-            return dialect.type_descriptor(
-                Geometry(
-                    geometry_type=self.geometry_type,
-                    srid=self.srid,
-                    spatial_index=False,
-                )
-            )
+            return dialect.type_descriptor(self._pg_geometry())
         return dialect.type_descriptor(Text())
 
 

@@ -168,6 +168,8 @@ def test_alembic_offline_sql_generation_from_base_to_head_and_downgrade(
     assert "verification_status" in up_sql
     assert "hotspot_analysis_runs" in up_sql
     assert "hotspot_zones" in up_sql
+    assert "geometry(POLYGON,4326)" in up_sql
+    assert "ix_hotspot_zones_geom" in up_sql
 
     down_buf = io.StringIO()
     down_cfg = AlembicConfig(str(backend_dir / "alembic.ini"), output_buffer=down_buf)
@@ -180,6 +182,37 @@ def test_alembic_offline_sql_generation_from_base_to_head_and_downgrade(
     assert "DROP TABLE data_import_batches" in down_sql
     assert "DROP TABLE alert_audit_logs" in down_sql
     assert "DROP TABLE patrol_recommendation_actions" in down_sql
+
+
+def test_portable_geometry_dialect_resolution_for_postgres_sqlite_and_offline() -> None:
+    """Regression test: PortableGeometry must expose GeoAlchemy2 attributes in offline/None
+    dialect mode while preserving PostGIS Geometry on PostgreSQL and Text on SQLite.
+    """
+    from geoalchemy2 import Geometry
+    from sqlalchemy import Text
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from app.models.base import PortableGeometry
+
+    col_type = PortableGeometry(geometry_type="POLYGON", srid=4326)
+    assert col_type.spatial_index is False
+    assert col_type.management is False
+
+    offline_impl = col_type.load_dialect_impl(None)
+    assert isinstance(offline_impl, Geometry)
+    assert offline_impl.spatial_index is False
+    assert offline_impl.management is False
+    assert offline_impl.geometry_type == "POLYGON"
+    assert offline_impl.srid == 4326
+
+    pg_impl = col_type.load_dialect_impl(postgresql.dialect())
+    assert isinstance(pg_impl, Geometry)
+    assert pg_impl.spatial_index is False
+    assert pg_impl.geometry_type == "POLYGON"
+    assert pg_impl.srid == 4326
+
+    sqlite_impl = col_type.load_dialect_impl(sqlite.dialect())
+    assert isinstance(sqlite_impl, Text)
 
 
 def test_check_database_health_handles_postgres_without_postgis() -> None:
