@@ -51,6 +51,8 @@ from app.services.spatial_algorithms import (
     grid_cell_polygon,
     haversine_km,
     is_valid_coordinate,
+    normalize_and_filter_signal_timestamp,
+    resolve_forecast_time_bounds,
     score_conflict_risk_zone,
 )
 from app.services.data_readiness_service import compute_data_readiness_summary
@@ -109,15 +111,19 @@ def _load_conflict_inputs(
     - `data_mode == "demo"`: Isolated sandbox using ONLY `is_demo=True` synthetic records so demo
       data is never mixed with production intelligence.
     """
-    now = ensure_utc(reference_time) or datetime.now(timezone.utc)
+    now, effective_upper = resolve_forecast_time_bounds(
+        reference_time=reference_time,
+        date_to=date_to,
+    )
     df_utc = ensure_utc(date_from)
-    dt_utc = ensure_utc(date_to)
     normalized_mode = "demo" if str(data_mode or "").strip().lower() == "demo" else "production"
     is_demo_mode = normalized_mode == "demo"
 
     # Count excluded records transparently
     excluded_unverified_count = 0
     excluded_synthetic_count = 0
+    excluded_missing_timestamp_count = 0
+    excluded_future_timestamp_count = 0
     if not is_demo_mode:
         excluded_unverified_count = int(
             (
@@ -159,60 +165,129 @@ def _load_conflict_inputs(
         )
 
     # 1. Historical incidents (default bounded window: last 365 days unless explicitly filtered)
-    inc_stmt = select(Incident).where(Incident.is_demo.is_(is_demo_mode))
+    inc_base_stmt = select(Incident).where(Incident.is_demo.is_(is_demo_mode))
     if not is_demo_mode:
-        inc_stmt = inc_stmt.where(
+        inc_base_stmt = inc_base_stmt.where(
             Incident.verification_status == "VERIFIED",
             Incident.gps_valid.is_(True),
         )
-    inc_stmt = apply_division_filter(
-        inc_stmt, division, [Incident.district, Incident.forest_range, Incident.village]
+    inc_base_stmt = apply_division_filter(
+        inc_base_stmt, division, [Incident.district, Incident.forest_range, Incident.village]
     )
     if species and species != "All":
-        inc_stmt = inc_stmt.where(Incident.species.ilike(f"%{species.strip()}%"))
+        inc_base_stmt = inc_base_stmt.where(Incident.species.ilike(f"%{species.strip()}%"))
+
+    excluded_missing_timestamp_count += int(
+        db.execute(
+            select(func.count()).select_from(
+                inc_base_stmt.where(Incident.date_time.is_(None)).subquery()
+            )
+        ).scalar_one()
+        or 0
+    )
+    excluded_future_timestamp_count += int(
+        db.execute(
+            select(func.count()).select_from(
+                inc_base_stmt.where(
+                    Incident.date_time.is_not(None),
+                    Incident.date_time > now,
+                ).subquery()
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    inc_stmt = inc_base_stmt.where(
+        Incident.date_time.is_not(None),
+        Incident.date_time <= effective_upper,
+    )
     if df_utc is not None:
         inc_stmt = inc_stmt.where(Incident.date_time >= df_utc)
     else:
         inc_stmt = inc_stmt.where(Incident.date_time >= now - timedelta(days=365))
-    if dt_utc is not None:
-        inc_stmt = inc_stmt.where(Incident.date_time <= dt_utc)
     incidents = list(db.execute(inc_stmt.order_by(Incident.date_time.desc()).limit(1000)).scalars().all())
 
     # 2. Field sightings (default bounded window: last 90 days unless explicitly filtered)
-    s_stmt = select(Sighting).where(Sighting.is_demo.is_(is_demo_mode))
+    s_base_stmt = select(Sighting).where(Sighting.is_demo.is_(is_demo_mode))
     if not is_demo_mode:
-        s_stmt = s_stmt.where(
+        s_base_stmt = s_base_stmt.where(
             Sighting.verification_status == "VERIFIED",
             Sighting.gps_valid.is_(True),
         )
-    s_stmt = apply_division_filter(
-        s_stmt, division, [Sighting.district, Sighting.forest_range, Sighting.location_name]
+    s_base_stmt = apply_division_filter(
+        s_base_stmt, division, [Sighting.district, Sighting.forest_range, Sighting.location_name]
     )
     if species and species != "All":
-        s_stmt = s_stmt.where(Sighting.species.ilike(f"%{species.strip()}%"))
+        s_base_stmt = s_base_stmt.where(Sighting.species.ilike(f"%{species.strip()}%"))
+
+    excluded_missing_timestamp_count += int(
+        db.execute(
+            select(func.count()).select_from(
+                s_base_stmt.where(Sighting.timestamp.is_(None)).subquery()
+            )
+        ).scalar_one()
+        or 0
+    )
+    excluded_future_timestamp_count += int(
+        db.execute(
+            select(func.count()).select_from(
+                s_base_stmt.where(
+                    Sighting.timestamp.is_not(None),
+                    Sighting.timestamp > now,
+                ).subquery()
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    s_stmt = s_base_stmt.where(
+        Sighting.timestamp.is_not(None),
+        Sighting.timestamp <= effective_upper,
+    )
     if df_utc is not None:
         s_stmt = s_stmt.where(Sighting.timestamp >= df_utc)
     else:
         s_stmt = s_stmt.where(Sighting.timestamp >= now - timedelta(days=90))
-    if dt_utc is not None:
-        s_stmt = s_stmt.where(Sighting.timestamp <= dt_utc)
     sightings = list(db.execute(s_stmt.order_by(Sighting.timestamp.desc()).limit(1000)).scalars().all())
 
     # 3. Unified animal embeddings (confirmed observations only in production mode)
     embeddings: list[AnimalEmbedding] = []
     if not is_demo_mode:
-        emb_stmt = select(AnimalEmbedding).where(
+        emb_base_stmt = select(AnimalEmbedding).where(
             AnimalEmbedding.latitude.is_not(None),
             AnimalEmbedding.longitude.is_not(None),
         )
         if species and species != "All":
-            emb_stmt = emb_stmt.where(AnimalEmbedding.species.ilike(f"%{species.strip()}%"))
+            emb_base_stmt = emb_base_stmt.where(AnimalEmbedding.species.ilike(f"%{species.strip()}%"))
+
+        excluded_missing_timestamp_count += int(
+            db.execute(
+                select(func.count()).select_from(
+                    emb_base_stmt.where(AnimalEmbedding.observed_at.is_(None)).subquery()
+                )
+            ).scalar_one()
+            or 0
+        )
+        excluded_future_timestamp_count += int(
+            db.execute(
+                select(func.count()).select_from(
+                    emb_base_stmt.where(
+                        AnimalEmbedding.observed_at.is_not(None),
+                        AnimalEmbedding.observed_at > now,
+                    ).subquery()
+                )
+            ).scalar_one()
+            or 0
+        )
+
+        emb_stmt = emb_base_stmt.where(
+            AnimalEmbedding.observed_at.is_not(None),
+            AnimalEmbedding.observed_at <= effective_upper,
+        )
         if df_utc is not None:
             emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= df_utc)
         else:
             emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at >= now - timedelta(days=60))
-        if dt_utc is not None:
-            emb_stmt = emb_stmt.where(AnimalEmbedding.observed_at <= dt_utc)
         embeddings = list(db.execute(emb_stmt.order_by(AnimalEmbedding.observed_at.desc()).limit(600)).scalars().all())
 
     # Batch-load identities and ReidMatches for embeddings
@@ -247,16 +322,30 @@ def _load_conflict_inputs(
 
     # Build normalized, deduplicated signals
     raw_signals: list[dict[str, Any]] = []
+    eligible_incidents: list[Incident] = []
+    eligible_sightings_count = 0
 
     for inc in incidents:
         if not is_valid_coordinate(inc.latitude, inc.longitude):
             continue
-        inc_dt = ensure_utc(inc.date_time) or now
+        inc_dt, ts_err = normalize_and_filter_signal_timestamp(
+            inc.date_time, upper_bound=effective_upper
+        )
+        if inc_dt is None:
+            if ts_err == "missing_timestamp":
+                excluded_missing_timestamp_count += 1
+            elif ts_err == "future_timestamp":
+                raw_inc_utc = ensure_utc(inc.date_time)
+                if raw_inc_utc is not None and raw_inc_utc > now:
+                    excluded_future_timestamp_count += 1
+            continue
+        eligible_incidents.append(inc)
         raw_signals.append(
             {
                 "id": str(inc.id),
                 "code": inc.incident_code,
                 "signal_type": "incident",
+                "incident_type": inc.incident_type,
                 "species": inc.species,
                 "latitude": float(inc.latitude),
                 "longitude": float(inc.longitude),
@@ -265,14 +354,26 @@ def _load_conflict_inputs(
                 "district": inc.district,
                 "forest_range": inc.forest_range,
                 "location_name": inc.village,
-                "dedup_key": f"inc:{inc.incident_code}",
+                "content_fingerprint": inc.content_fingerprint,
+                "dedup_key": None,
             }
         )
 
     for s in sightings:
         if not is_valid_coordinate(s.latitude, s.longitude):
             continue
-        s_dt = ensure_utc(s.timestamp) or now
+        s_dt, ts_err = normalize_and_filter_signal_timestamp(
+            s.timestamp, upper_bound=effective_upper
+        )
+        if s_dt is None:
+            if ts_err == "missing_timestamp":
+                excluded_missing_timestamp_count += 1
+            elif ts_err == "future_timestamp":
+                raw_s_utc = ensure_utc(s.timestamp)
+                if raw_s_utc is not None and raw_s_utc > now:
+                    excluded_future_timestamp_count += 1
+            continue
+        eligible_sightings_count += 1
         ident = ident_map.get(s.animal_identity_id) if s.animal_identity_id else None
         is_confirmed = (
             (not is_demo_mode and s.verification_status == "VERIFIED")
@@ -281,6 +382,11 @@ def _load_conflict_inputs(
                 ident is not None
                 and (ident.verification_status or "").strip().lower() in CONFIRMED_IDENTITY_STATUSES
             )
+        )
+        sighting_dedup_key = s.external_ref_key or (
+            f"fp:sgt:{s.content_fingerprint.strip()}"
+            if getattr(s, "content_fingerprint", None) and str(s.content_fingerprint).strip()
+            else None
         )
         raw_signals.append(
             {
@@ -296,7 +402,7 @@ def _load_conflict_inputs(
                 "district": s.district,
                 "forest_range": s.forest_range,
                 "location_name": s.location_name,
-                "dedup_key": s.external_ref_key or None,
+                "dedup_key": sighting_dedup_key,
             }
         )
 
@@ -324,7 +430,17 @@ def _load_conflict_inputs(
         # In production mode, only include confirmed animal embeddings
         if not is_demo_mode and not is_confirmed:
             continue
-        obs_dt = ensure_utc(emb.observed_at or emb.created_at) or now
+        obs_dt, ts_err = normalize_and_filter_signal_timestamp(
+            emb.observed_at, upper_bound=effective_upper
+        )
+        if obs_dt is None:
+            if ts_err == "missing_timestamp":
+                excluded_missing_timestamp_count += 1
+            elif ts_err == "future_timestamp":
+                raw_obs_utc = ensure_utc(emb.observed_at)
+                if raw_obs_utc is not None and raw_obs_utc > now:
+                    excluded_future_timestamp_count += 1
+            continue
         raw_signals.append(
             {
                 "id": f"emb:{emb.id}",
@@ -344,20 +460,23 @@ def _load_conflict_inputs(
         )
 
     deduped_signals, dedup_dropped = deduplicate_conflict_signals(raw_signals)
-    incident_clusters = cluster_incident_hotspots(db, incidents, eps_km=3.5, min_samples=2)
+    incident_clusters = cluster_incident_hotspots(db, eligible_incidents, eps_km=3.5, min_samples=2)
 
     return {
         "now": now,
+        "effective_upper": effective_upper,
         "data_mode": normalized_mode,
         "signals": deduped_signals,
         "dedup_dropped": dedup_dropped,
         "villages": villages,
         "registered_zones": registered_zones,
         "incident_clusters": incident_clusters,
-        "verified_incidents_used": len(incidents) if not is_demo_mode else 0,
-        "verified_sightings_used": len(sightings) if not is_demo_mode else 0,
+        "verified_incidents_used": len(eligible_incidents) if not is_demo_mode else 0,
+        "verified_sightings_used": eligible_sightings_count if not is_demo_mode else 0,
         "excluded_unverified_count": excluded_unverified_count,
         "excluded_synthetic_count": excluded_synthetic_count,
+        "excluded_missing_timestamp_count": excluded_missing_timestamp_count,
+        "excluded_future_timestamp_count": excluded_future_timestamp_count,
     }
 
 
@@ -377,14 +496,17 @@ def _evaluate_candidate_zone(
     reference_time: datetime,
     signals: list[dict[str, Any]],
     villages: list[Village],
-) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], set[str]]:
     """Scores one candidate zone for a specific forecast horizon (24h/48h/72h)."""
     profile = HORIZON_PROFILES[horizon_hours]
     radius_km = profile["radius_km"]
+    ref_utc = ensure_utc(reference_time)
+    assert ref_utc is not None
 
     zone_incidents: list[dict[str, Any]] = []
     zone_confirmed: list[dict[str, Any]] = []
     zone_provisional: list[dict[str, Any]] = []
+    covered_signal_ids: set[str] = set()
 
     incident_decay_sum = 0.0
     severe_inc_count = 0
@@ -398,9 +520,17 @@ def _evaluate_candidate_zone(
         dist_km = haversine_km(center_lat, center_lng, sig["latitude"], sig["longitude"])
         if dist_km > radius_km:
             continue
-        age_hours = max(0.0, (reference_time - sig["timestamp"]).total_seconds() / 3600.0)
+        sig_ts, _ts_err = normalize_and_filter_signal_timestamp(
+            sig.get("timestamp"), upper_bound=ref_utc
+        )
+        if sig_ts is None:
+            # Never turn missing or future (> reference_time) records into recent evidence
+            continue
+        age_hours = (ref_utc - sig_ts).total_seconds() / 3600.0
         sp = sig["species"] or "Unknown"
-        all_timestamps.append(sig["timestamp"])
+        all_timestamps.append(sig_ts)
+        if sig.get("id") is not None:
+            covered_signal_ids.add(str(sig["id"]))
 
         if sig["signal_type"] == "incident":
             w_t = exponential_time_decay(age_hours, profile["incident_half_life_hours"])
@@ -411,20 +541,20 @@ def _evaluate_candidate_zone(
                 severe_inc_count += 1
             species_counts[sp] = species_counts.get(sp, 0) + 2
             kde_weighted_points.append((sig["latitude"], sig["longitude"], w_t * 1.2))
-            zone_incidents.append({**sig, "distance_km": round(dist_km, 2)})
+            zone_incidents.append({**sig, "timestamp": sig_ts, "distance_km": round(dist_km, 2)})
         elif sig["signal_type"] == "confirmed_sighting":
             w_t = exponential_time_decay(age_hours, profile["sighting_half_life_hours"])
             w_s = max(0.25, 1.0 - (dist_km / (radius_km * 1.35)))
             confirmed_decay_sum += w_t * w_s
             species_counts[sp] = species_counts.get(sp, 0) + 2
             kde_weighted_points.append((sig["latitude"], sig["longitude"], w_t))
-            zone_confirmed.append({**sig, "distance_km": round(dist_km, 2)})
+            zone_confirmed.append({**sig, "timestamp": sig_ts, "distance_km": round(dist_km, 2)})
         else:
             w_t = exponential_time_decay(age_hours, profile["sighting_half_life_hours"])
             w_s = max(0.20, 1.0 - (dist_km / (radius_km * 1.35)))
             provisional_decay_sum += w_t * w_s
             species_counts[sp] = species_counts.get(sp, 0) + 1
-            zone_provisional.append({**sig, "distance_km": round(dist_km, 2)})
+            zone_provisional.append({**sig, "timestamp": sig_ts, "distance_km": round(dist_km, 2)})
 
     nearest_v, nearest_dist_km = find_nearest_village_from_list(center_lat, center_lng, villages)
     nearby_villages = [
@@ -525,7 +655,7 @@ def _evaluate_candidate_zone(
         "provisional_sightings": sorted(zone_provisional, key=lambda i: i["timestamp"], reverse=True)[:15],
         "villages": nearby_villages[:10],
     }
-    return zone_payload, evidence_detail
+    return zone_payload, evidence_detail, covered_signal_ids
 
 
 def _build_candidate_zones(
@@ -551,7 +681,7 @@ def _build_candidate_zones(
             *grid_cell_indices(float(rz.center_lat), float(rz.center_lng))
         )
         zone_id = f"rz:{rz.id}"
-        z_payload, z_ev = _evaluate_candidate_zone(
+        z_payload, z_ev, zone_covered_ids = _evaluate_candidate_zone(
             zone_id=zone_id,
             zone_name=rz.name,
             zone_source="registered_risk_zone",
@@ -574,15 +704,15 @@ def _build_candidate_zones(
         )
         if total_ev == 0:
             continue
-        for item in z_ev["incidents"] + z_ev["confirmed_sightings"] + z_ev["provisional_sightings"]:
-            covered_signal_ids.add(item["id"])
+        # Track every signal covered by the registered zone independently of the 15-item display cap
+        covered_signal_ids.update(zone_covered_ids)
         evaluated_zones.append(z_payload)
         evidence_by_zone_id[zone_id] = z_ev
 
     # 2. Aggregate remaining uncovered real signals into broad ~3.3 km spatial grid cells
     uncovered_by_cell: dict[tuple[int, int], list[dict[str, Any]]] = {}
     for sig in signals:
-        if sig["id"] in covered_signal_ids:
+        if str(sig["id"]) in covered_signal_ids:
             continue
         cell = grid_cell_indices(sig["latitude"], sig["longitude"], cell_size_deg=0.03)
         uncovered_by_cell.setdefault(cell, []).append(sig)
@@ -603,7 +733,7 @@ def _build_candidate_zones(
             )
         )
         zone_id = f"grid:{lat_idx}_{lng_idx}"
-        z_payload, z_ev = _evaluate_candidate_zone(
+        z_payload, z_ev, _grid_covered_ids = _evaluate_candidate_zone(
             zone_id=zone_id,
             zone_name=zone_label,
             zone_source="spatial_grid_estimate",
@@ -748,6 +878,8 @@ def generate_conflict_forecast(
             "verified_sightings_used": inputs["verified_sightings_used"],
             "excluded_unverified_count": inputs["excluded_unverified_count"],
             "excluded_synthetic_count": inputs["excluded_synthetic_count"],
+            "excluded_missing_timestamp_count": inputs["excluded_missing_timestamp_count"],
+            "excluded_future_timestamp_count": inputs["excluded_future_timestamp_count"],
             "warning_message": warning_message,
             "blocking_reasons": list(readiness.get("blocking_reasons") or []),
             "high_critical_alerts_suppressed": alerts_suppressed,
@@ -779,6 +911,7 @@ def list_predicted_risk_zones(
     date_to: datetime | None = None,
     page: int = 1,
     page_size: int = 25,
+    reference_time: datetime | None = None,
     data_mode: str = "production",
 ) -> dict[str, Any]:
     forecast = generate_conflict_forecast(
@@ -789,6 +922,7 @@ def list_predicted_risk_zones(
         date_from=date_from,
         date_to=date_to,
         include_overlays=False,
+        reference_time=reference_time,
         data_mode=data_mode,
     )
     zones = forecast["risk_zones"]
@@ -821,6 +955,7 @@ def get_predicted_risk_zone_detail(
     species: str | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
+    reference_time: datetime | None = None,
     data_mode: str = "production",
 ) -> dict[str, Any] | None:
     horizon = _normalize_horizon(horizon_hours)
@@ -830,6 +965,7 @@ def get_predicted_risk_zone_detail(
         species=species,
         date_from=date_from,
         date_to=date_to,
+        reference_time=reference_time,
         data_mode=data_mode,
     )
     zones, evidence_map = _build_candidate_zones(inputs, horizon_hours=horizon)

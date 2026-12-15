@@ -219,6 +219,8 @@ class ForecastDataReadinessInfo(BaseModel):
     verified_sightings_used: int = 0
     excluded_unverified_count: int = 0
     excluded_synthetic_count: int = 0
+    excluded_missing_timestamp_count: int = 0
+    excluded_future_timestamp_count: int = 0
     warning_message: str | None = None
     blocking_reasons: list[str] = Field(default_factory=list)
     high_critical_alerts_suppressed: bool = False

@@ -19,10 +19,11 @@ from app.models import (
     Patrol,
     PatrolRecommendationAction,
     ReidMatch,
+    RiskZone,
     Sighting,
     Village,
 )
-from app.services.spatial import make_point_geom
+from app.services.spatial import make_point_geom, make_polygon_geom
 
 
 def _create_animal_with_observations(db: Session) -> tuple[AnimalIdentity, uuid.UUID, uuid.UUID]:
@@ -818,6 +819,612 @@ def test_conflict_prediction_endpoints_and_dbscan_clustering_end_to_end(
     )
     assert patrols_res.status_code == 200, patrols_res.text
     assert "items" in patrols_res.json()
+
+
+def test_historical_forecast_enforces_reference_time_and_blocks_future_leakage(
+    db_session: Session,
+) -> None:
+    """Finding #1 regression: future incidents, sightings, and embeddings after reference_time
+    must never leak into historical forecasts (even when date_to is omitted or > reference_time),
+    and _evaluate_candidate_zone must ignore future signals rather than clamping negative age to 0.
+    """
+    from app.services.conflict_prediction_service import (
+        _evaluate_candidate_zone,
+        generate_conflict_forecast,
+    )
+
+    is_pg = is_postgres_backend(db_session)
+    ref_time = datetime(2026, 2, 15, 12, 0, tzinfo=timezone.utc)
+    tag = uuid.uuid4().hex[:5].upper()
+    lat, lng = 28.610, 80.710
+
+    ident = AnimalIdentity(
+        animal_code=f"TIG-HIST-{tag}",
+        species="Bengal Tiger",
+        species_family="felidae",
+        species_prefix="TIG",
+        scientific_name="Panthera tigris",
+        status="active",
+        verification_status="confirmed",
+        first_seen_at=ref_time - timedelta(days=5),
+        last_seen_at=ref_time + timedelta(days=2),
+        total_sightings=2,
+        reference_image_count=2,
+    )
+    db_session.add(ident)
+    db_session.flush()
+
+    past_inc = Incident(
+        incident_code=f"INC-PAST-{tag}",
+        species="Bengal Tiger",
+        date_time=ref_time - timedelta(days=2),
+        latitude=lat,
+        longitude=lng,
+        geom=make_point_geom(lat, lng, is_pg),
+        village=f"LeakCheck Village {tag}",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        incident_type="Livestock Predation",
+        severity="Medium",
+        status="Verified",
+        description="Past verified incident before reference_time.",
+        reported_by="Forest Guard",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time - timedelta(days=1),
+        original_source="Field Register",
+        gps_valid=True,
+    )
+    past_sighting = Sighting(
+        sighting_code=f"SGT-PAST-{tag}",
+        species="Bengal Tiger",
+        timestamp=ref_time - timedelta(hours=12),
+        latitude=lat + 0.002,
+        longitude=lng + 0.002,
+        geom=make_point_geom(lat + 0.002, lng + 0.002, is_pg),
+        location_name=f"LeakCheck Trail {tag}",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        observation_details="Past verified sighting.",
+        observer_name="Guard A",
+        observer_role="Forest Guard",
+        verified_by_forest_guard=True,
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time - timedelta(hours=10),
+        original_source="Field Log",
+        gps_valid=True,
+    )
+    db_session.add_all([past_inc, past_sighting])
+    db_session.commit()
+
+    baseline = generate_conflict_forecast(
+        db_session,
+        horizon_hours=24,
+        division="Lakhimpur Kheri",
+        species="Bengal Tiger",
+        reference_time=ref_time,
+        include_overlays=True,
+    )
+    assert baseline["summary"]["total_incidents_evaluated"] == 1
+    assert baseline["summary"]["total_confirmed_sightings_evaluated"] == 1
+    assert baseline["data_readiness"]["excluded_future_timestamp_count"] == 0
+    baseline_score = baseline["risk_zones"][0]["risk_score"]
+
+    # Insert future incident, future sighting, and future confirmed embedding strictly AFTER ref_time
+    future_inc = Incident(
+        incident_code=f"INC-FUT-{tag}",
+        species="Bengal Tiger",
+        date_time=ref_time + timedelta(hours=6),
+        latitude=lat,
+        longitude=lng,
+        geom=make_point_geom(lat, lng, is_pg),
+        village=f"LeakCheck Village {tag}",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        incident_type="Human Injury / Attack",
+        severity="Critical",
+        status="Verified",
+        description="Future incident that must never leak into historical forecast.",
+        reported_by="Forest Guard",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time + timedelta(hours=7),
+        original_source="Field Register",
+        gps_valid=True,
+    )
+    future_sighting = Sighting(
+        sighting_code=f"SGT-FUT-{tag}",
+        species="Bengal Tiger",
+        timestamp=ref_time + timedelta(hours=18),
+        latitude=lat + 0.001,
+        longitude=lng + 0.001,
+        geom=make_point_geom(lat + 0.001, lng + 0.001, is_pg),
+        location_name=f"LeakCheck Trail {tag}",
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        observation_details="Future sighting that must never leak.",
+        observer_name="Guard B",
+        observer_role="Forest Guard",
+        verified_by_forest_guard=True,
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time + timedelta(hours=19),
+        original_source="Field Log",
+        gps_valid=True,
+    )
+    future_emb = AnimalEmbedding(
+        source_type="cctv",
+        animal_identity_id=ident.id,
+        observed_at=ref_time + timedelta(days=1),
+        location_name="Lakhimpur Kheri Future Cam",
+        latitude=lat,
+        longitude=lng,
+        crop_object_key=f"crops/future_{tag}.jpg",
+        species="Bengal Tiger",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=[0.01] * 768,
+        is_reference=True,
+    )
+    db_session.add_all([future_inc, future_sighting, future_emb])
+    db_session.commit()
+
+    # Run with date_to omitted AND with date_to > ref_time: both must match baseline identically
+    for dt_to in (None, ref_time + timedelta(days=5)):
+        replay = generate_conflict_forecast(
+            db_session,
+            horizon_hours=24,
+            division="Lakhimpur Kheri",
+            species="Bengal Tiger",
+            date_to=dt_to,
+            reference_time=ref_time,
+            include_overlays=True,
+        )
+        assert replay["summary"]["total_incidents_evaluated"] == 1
+        assert replay["summary"]["total_confirmed_sightings_evaluated"] == 1
+        assert replay["risk_zones"][0]["risk_score"] == baseline_score
+        assert replay["data_readiness"]["excluded_future_timestamp_count"] >= 3
+        overlay_ids = {ov["id"] for ov in replay["overlays"]}
+        assert str(future_inc.id) not in overlay_ids
+        assert str(future_sighting.id) not in overlay_ids
+        assert f"emb:{future_emb.id}" not in overlay_ids
+
+    # Defense-in-depth: _evaluate_candidate_zone ignores an injected future signal directly
+    zone_payload, _ev, covered = _evaluate_candidate_zone(
+        zone_id="test:future-check",
+        zone_name="Future Check",
+        zone_source="spatial_grid_estimate",
+        area_precision_note="test",
+        center_lat=lat,
+        center_lng=lng,
+        polygon_coordinates=[[lat, lng], [lat + 0.01, lng], [lat + 0.01, lng + 0.01], [lat, lng]],
+        district="Lakhimpur Kheri",
+        forest_range="Dudhwa Buffer",
+        fallback_species="Bengal Tiger",
+        horizon_hours=24,
+        reference_time=ref_time,
+        signals=[
+            {
+                "id": "future-injected-1",
+                "code": "INC-INJ",
+                "signal_type": "incident",
+                "species": "Bengal Tiger",
+                "latitude": lat,
+                "longitude": lng,
+                "timestamp": ref_time + timedelta(hours=3),
+                "severity": "Critical",
+            }
+        ],
+        villages=[],
+    )
+    assert zone_payload["risk_score"] == 0.0
+    assert zone_payload["supporting_evidence"]["historical_incidents_count"] == 0
+    assert len(covered) == 0
+
+
+def test_missing_naive_and_tz_aware_timestamp_handling_in_forecast(
+    db_session: Session,
+) -> None:
+    """Finding #2 regression: missing timestamps (e.g. AnimalEmbedding.observed_at=None) are
+    excluded and counted rather than fabricated as created_at/now, while naive and offset-aware
+    timestamps normalize cleanly to UTC across both SQL queries and zone scoring.
+    """
+    from app.services.conflict_prediction_service import (
+        _evaluate_candidate_zone,
+        generate_conflict_forecast,
+    )
+
+    is_pg = is_postgres_backend(db_session)
+    ref_time_utc = datetime(2026, 3, 10, 10, 0, tzinfo=timezone.utc)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    # Pass an offset-aware IST reference_time (15:30+05:30 == 10:00Z) to verify UTC normalization
+    ref_time_ist = datetime(2026, 3, 10, 15, 30, tzinfo=ist)
+    tag = uuid.uuid4().hex[:5].upper()
+    lat, lng = 28.710, 80.810
+
+    ident = AnimalIdentity(
+        animal_code=f"ELE-TS-{tag}",
+        species="Asian Elephant",
+        species_family="elephantidae",
+        species_prefix="ELE",
+        scientific_name="Elephas maximus",
+        status="active",
+        verification_status="confirmed",
+        first_seen_at=ref_time_utc - timedelta(days=3),
+        last_seen_at=ref_time_utc - timedelta(hours=2),
+        total_sightings=1,
+        reference_image_count=1,
+    )
+    db_session.add(ident)
+    db_session.flush()
+
+    # Confirmed embedding with observed_at=None (has created_at automatically set) -> MUST be excluded
+    emb_missing_ts = AnimalEmbedding(
+        source_type="image",
+        animal_identity_id=ident.id,
+        observed_at=None,
+        location_name=f"Pilibhit Sector {tag}",
+        latitude=lat,
+        longitude=lng,
+        crop_object_key=f"crops/no_ts_{tag}.jpg",
+        species="Asian Elephant",
+        model_name="megadescriptor-test",
+        model_version="v1-test",
+        embedding=[0.02] * 768,
+        is_reference=True,
+    )
+    # Naive UTC timestamp (08:00 naive -> 08:00Z <= 10:00Z) -> included
+    inc_naive = Incident(
+        incident_code=f"INC-NAIVE-{tag}",
+        species="Asian Elephant",
+        date_time=datetime(2026, 3, 10, 8, 0),
+        latitude=lat,
+        longitude=lng,
+        geom=make_point_geom(lat, lng, is_pg),
+        village=f"TS Village {tag}",
+        district=f"Pilibhit-{tag}",
+        forest_range="Mala Range",
+        incident_type="Crop Depredation",
+        severity="High",
+        status="Verified",
+        description="Naive timestamp incident.",
+        reported_by="Forest Guard",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time_utc,
+        original_source="Field Log",
+        gps_valid=True,
+    )
+    # Timezone-aware UTC timestamp (converted from 14:30+05:30 == 09:00Z <= 10:00Z) -> included
+    inc_aware_utc = Incident(
+        incident_code=f"INC-AWARE-{tag}",
+        species="Asian Elephant",
+        date_time=datetime(2026, 3, 10, 14, 30, tzinfo=ist).astimezone(timezone.utc),
+        latitude=lat + 0.005,
+        longitude=lng + 0.005,
+        geom=make_point_geom(lat + 0.005, lng + 0.005, is_pg),
+        village=f"TS Village {tag}",
+        district=f"Pilibhit-{tag}",
+        forest_range="Mala Range",
+        incident_type="Crop Depredation",
+        severity="Medium",
+        status="Verified",
+        description="Timezone-aware UTC incident.",
+        reported_by="Forest Guard",
+        is_demo=False,
+        verification_status="VERIFIED",
+        verified_by="DFO",
+        verified_at=ref_time_utc,
+        original_source="Field Log",
+        gps_valid=True,
+    )
+    db_session.add_all([emb_missing_ts, inc_naive, inc_aware_utc])
+    db_session.commit()
+
+    forecast = generate_conflict_forecast(
+        db_session,
+        horizon_hours=24,
+        division=f"Pilibhit-{tag}",
+        species="Asian Elephant",
+        reference_time=ref_time_ist,
+        include_overlays=True,
+    )
+    assert forecast["prediction_timestamp"] == ref_time_utc
+    assert forecast["summary"]["total_incidents_evaluated"] == 2
+    assert forecast["summary"]["total_confirmed_sightings_evaluated"] == 0
+    assert forecast["data_readiness"]["excluded_missing_timestamp_count"] >= 1
+    assert all(ov["id"] != f"emb:{emb_missing_ts.id}" for ov in forecast["overlays"])
+
+    # Direct scoring check with missing, naive, and non-UTC offset-aware (IST) signal timestamps
+    zone_payload, _ev, covered = _evaluate_candidate_zone(
+        zone_id="test:ts-mix",
+        zone_name="Timestamp Mix Zone",
+        zone_source="spatial_grid_estimate",
+        area_precision_note="test",
+        center_lat=lat,
+        center_lng=lng,
+        polygon_coordinates=[[lat, lng], [lat + 0.01, lng], [lat + 0.01, lng + 0.01], [lat, lng]],
+        district=f"Pilibhit-{tag}",
+        forest_range="Mala Range",
+        fallback_species="Asian Elephant",
+        horizon_hours=24,
+        reference_time=ref_time_ist,
+        signals=[
+            {
+                "id": "sig-missing",
+                "code": "INC-MISS",
+                "signal_type": "incident",
+                "species": "Asian Elephant",
+                "latitude": lat,
+                "longitude": lng,
+                "timestamp": None,
+                "severity": "Critical",
+            },
+            {
+                "id": "sig-naive",
+                "code": "INC-N",
+                "signal_type": "incident",
+                "species": "Asian Elephant",
+                "latitude": lat,
+                "longitude": lng,
+                "timestamp": datetime(2026, 3, 10, 8, 0),
+                "severity": "High",
+            },
+            {
+                "id": "sig-ist-past",
+                "code": "INC-IST-OK",
+                "signal_type": "incident",
+                "species": "Asian Elephant",
+                "latitude": lat,
+                "longitude": lng,
+                "timestamp": datetime(2026, 3, 10, 14, 30, tzinfo=ist),  # 09:00Z <= 10:00Z
+                "severity": "Medium",
+            },
+            {
+                "id": "sig-ist-future",
+                "code": "INC-IST-FUT",
+                "signal_type": "incident",
+                "species": "Asian Elephant",
+                "latitude": lat,
+                "longitude": lng,
+                "timestamp": datetime(2026, 3, 10, 16, 0, tzinfo=ist),  # 10:30Z > 10:00Z
+                "severity": "Critical",
+            },
+        ],
+        villages=[],
+    )
+    assert zone_payload["supporting_evidence"]["historical_incidents_count"] == 2
+    assert covered == {"sig-naive", "sig-ist-past"}
+
+
+def test_incident_deduplication_fingerprint_spatiotemporal_and_distinct_nearby(
+    db_session: Session,
+) -> None:
+    """Finding #3 regression: true duplicate incidents (same content_fingerprint or same
+    species + incident_type within 150 m and 15 min) are deduplicated with traceability,
+    while distinct nearby incidents remain separate.
+    """
+    from app.services.conflict_prediction_service import (
+        generate_conflict_forecast,
+        get_predicted_risk_zone_detail,
+    )
+
+    is_pg = is_postgres_backend(db_session)
+    ref_time = datetime(2026, 4, 5, 12, 0, tzinfo=timezone.utc)
+    base_ts = ref_time - timedelta(hours=6)
+    tag = uuid.uuid4().hex[:5].upper()
+    dist_name = f"DedupDistrict-{tag}"
+    lat, lng = 28.8100, 80.9100
+    shared_fp = f"fp-shared-{tag}"
+
+    def _make_inc(
+        code: str,
+        *,
+        ts: datetime,
+        ilat: float,
+        ilng: float,
+        inc_type: str = "Crop Depredation",
+        species: str = "Asian Elephant",
+        fp: str | None = None,
+    ) -> Incident:
+        return Incident(
+            incident_code=code,
+            species=species,
+            date_time=ts,
+            latitude=ilat,
+            longitude=ilng,
+            geom=make_point_geom(ilat, ilng, is_pg),
+            village=f"Dedup Village {tag}",
+            district=dist_name,
+            forest_range="Dedup Range",
+            incident_type=inc_type,
+            severity="High",
+            status="Verified",
+            description="Deduplication test incident.",
+            reported_by="Forest Guard",
+            is_demo=False,
+            verification_status="VERIFIED",
+            verified_by="DFO",
+            verified_at=ref_time,
+            original_source="Register",
+            gps_valid=True,
+            content_fingerprint=fp,
+        )
+
+    # 1 primary + 1 content_fingerprint duplicate + 1 manual spatio-temporal duplicate (40m, 5m)
+    inc_1 = _make_inc(f"INC-D1-{tag}", ts=base_ts, ilat=lat, ilng=lng, fp=shared_fp)
+    inc_2_fp = _make_inc(f"INC-D2-{tag}", ts=base_ts, ilat=lat, ilng=lng, fp=shared_fp)
+    inc_3_st = _make_inc(
+        f"INC-D3-{tag}",
+        ts=base_ts + timedelta(minutes=5),
+        ilat=lat + 0.00025,
+        ilng=lng + 0.00020,
+        fp=None,
+    )
+    # 3 distinct nearby incidents that MUST NOT be merged:
+    # (a) different incident_type at same spot & time
+    inc_4_type = _make_inc(
+        f"INC-D4-{tag}",
+        ts=base_ts,
+        ilat=lat,
+        ilng=lng,
+        inc_type="Human Injury / Attack",
+    )
+    # (b) >150m away (~600m) at same time
+    inc_5_dist = _make_inc(
+        f"INC-D5-{tag}",
+        ts=base_ts,
+        ilat=lat + 0.0055,
+        ilng=lng,
+    )
+    # (c) >15 min apart (2h earlier) at same spot
+    inc_6_time = _make_inc(
+        f"INC-D6-{tag}",
+        ts=base_ts - timedelta(hours=2),
+        ilat=lat,
+        ilng=lng,
+    )
+    db_session.add_all([inc_1, inc_2_fp, inc_3_st, inc_4_type, inc_5_dist, inc_6_time])
+    db_session.commit()
+
+    forecast = generate_conflict_forecast(
+        db_session,
+        horizon_hours=24,
+        division=dist_name,
+        species="Asian Elephant",
+        reference_time=ref_time,
+    )
+    assert forecast["summary"]["deduplicated_signals_count"] == 2
+    assert forecast["summary"]["total_incidents_evaluated"] == 4
+
+    zone_id = forecast["risk_zones"][0]["zone_id"]
+    detail = get_predicted_risk_zone_detail(
+        db_session,
+        zone_id=zone_id,
+        horizon_hours=24,
+        division=dist_name,
+        species="Asian Elephant",
+        reference_time=ref_time,
+    )
+    assert detail is not None
+    merged_records = [
+        item for item in detail["nearby_incidents"] if item.get("merged_duplicate_codes")
+    ]
+    assert len(merged_records) == 1
+    assert len(merged_records[0]["merged_duplicate_ids"]) == 2
+    assert set(merged_records[0]["merged_duplicate_codes"]) == {
+        inc_2_fp.incident_code,
+        inc_3_st.incident_code,
+    }
+
+
+def test_registered_risk_zone_over_15_signals_prevents_duplicate_grid_zone(
+    db_session: Session,
+) -> None:
+    """Finding #4 regression: a registered RiskZone covering >15 signals must mark ALL
+    covered signals as covered so no overlapping spatial_grid_estimate zone is spawned,
+    while keeping the UI detail display capped at 15 items per category.
+    """
+    from app.services.conflict_prediction_service import (
+        generate_conflict_forecast,
+        get_predicted_risk_zone_detail,
+    )
+
+    is_pg = is_postgres_backend(db_session)
+    ref_time = datetime(2026, 4, 10, 12, 0, tzinfo=timezone.utc)
+    tag = uuid.uuid4().hex[:5].upper()
+    dist_name = f"ZoneCovDist-{tag}"
+    center_lat, center_lng = 28.910, 81.010
+    poly = [
+        [center_lat - 0.02, center_lng - 0.02],
+        [center_lat + 0.02, center_lng - 0.02],
+        [center_lat + 0.02, center_lng + 0.02],
+        [center_lat - 0.02, center_lng + 0.02],
+        [center_lat - 0.02, center_lng - 0.02],
+    ]
+
+    rz = RiskZone(
+        name=f"Registered Corridor Zone {tag}",
+        district=dist_name,
+        forest_range="Corridor Range",
+        risk_level="High",
+        risk_score=72,
+        dominant_species="Bengal Tiger",
+        center_lat=center_lat,
+        center_lng=center_lng,
+        polygon_coordinates=poly,
+        geom=make_polygon_geom(poly, is_pg),
+        active_alert_count=0,
+        primary_risk_factor="Historical tiger corridor overlap",
+        is_demo=False,
+    )
+    db_session.add(rz)
+    db_session.flush()
+
+    # Create 20 distinct verified incidents inside the registered zone's 4 km 24h radius
+    incidents = [
+        Incident(
+            incident_code=f"INC-OV15-{tag}-{i:02d}",
+            species="Bengal Tiger",
+            date_time=ref_time - timedelta(hours=3 * (i + 1)),
+            latitude=center_lat + (i % 5) * 0.002,
+            longitude=center_lng + (i // 5) * 0.002,
+            geom=make_point_geom(
+                center_lat + (i % 5) * 0.002, center_lng + (i // 5) * 0.002, is_pg
+            ),
+            village=f"Corridor Fringe {tag}",
+            district=dist_name,
+            forest_range="Corridor Range",
+            incident_type="Livestock Predation",
+            severity="High",
+            status="Verified",
+            description=f"Distinct incident #{i + 1} inside registered zone.",
+            reported_by="Forest Guard",
+            is_demo=False,
+            verification_status="VERIFIED",
+            verified_by="DFO",
+            verified_at=ref_time,
+            original_source="Field Register",
+            gps_valid=True,
+        )
+        for i in range(20)
+    ]
+    db_session.add_all(incidents)
+    db_session.commit()
+
+    forecast = generate_conflict_forecast(
+        db_session,
+        horizon_hours=24,
+        division=dist_name,
+        species="Bengal Tiger",
+        reference_time=ref_time,
+    )
+    assert len(forecast["risk_zones"]) == 1
+    zone = forecast["risk_zones"][0]
+    assert zone["zone_id"] == f"rz:{rz.id}"
+    assert zone["zone_source"] == "registered_risk_zone"
+    assert zone["supporting_evidence"]["historical_incidents_count"] == 20
+    assert not any(
+        z["zone_source"] == "spatial_grid_estimate" for z in forecast["risk_zones"]
+    )
+
+    detail = get_predicted_risk_zone_detail(
+        db_session,
+        zone_id=f"rz:{rz.id}",
+        horizon_hours=24,
+        division=dist_name,
+        species="Bengal Tiger",
+        reference_time=ref_time,
+    )
+    assert detail is not None
+    assert len(detail["nearby_incidents"]) == 15
+
 
 
 

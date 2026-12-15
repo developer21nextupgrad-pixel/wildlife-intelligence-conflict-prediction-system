@@ -82,6 +82,47 @@ def ensure_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def resolve_forecast_time_bounds(
+    *,
+    reference_time: datetime | None = None,
+    date_to: datetime | None = None,
+) -> tuple[datetime, datetime]:
+    """Resolve `(reference_utc, effective_upper_utc)` with strict upper-bound clamping.
+
+    Guarantees that `effective_upper_utc <= reference_utc`:
+    - When `date_to` is omitted, defaults to `reference_utc`.
+    - When `date_to` exceeds `reference_utc`, clamps to `reference_utc` so future
+      events can never leak into a historical or anchored forecast.
+    """
+    ref_utc = ensure_utc(reference_time) or datetime.now(timezone.utc)
+    dt_utc = ensure_utc(date_to)
+    if dt_utc is None or dt_utc > ref_utc:
+        return ref_utc, ref_utc
+    return ref_utc, dt_utc
+
+
+def normalize_and_filter_signal_timestamp(
+    raw_timestamp: datetime | None,
+    *,
+    upper_bound: datetime,
+) -> tuple[datetime | None, str | None]:
+    """Normalize a signal timestamp to UTC and reject missing or future timestamps.
+
+    Returns:
+        `(utc_timestamp, None)` when eligible (`utc_timestamp <= upper_bound_utc`),
+        `(None, "missing_timestamp")` when `raw_timestamp is None`, or
+        `(None, "future_timestamp")` when `utc_timestamp > upper_bound_utc`.
+    """
+    ts_utc = ensure_utc(raw_timestamp)
+    if ts_utc is None:
+        return None, "missing_timestamp"
+    upper_utc = ensure_utc(upper_bound)
+    assert upper_utc is not None
+    if ts_utc > upper_utc:
+        return None, "future_timestamp"
+    return ts_utc, None
+
+
 def is_valid_coordinate(latitude: float | None, longitude: float | None) -> bool:
     """Rejects missing, non-finite, out-of-range, and (0, 0) placeholder coordinates."""
     if latitude is None or longitude is None:
@@ -676,38 +717,128 @@ def compute_temporal_activity_modifier(
     }
 
 
+INCIDENT_DEDUP_RADIUS_KM = 0.15
+INCIDENT_DEDUP_WINDOW_SECONDS = 900.0  # 15 minutes
+
+
+def _record_merged_traceability(canonical: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
+    """Preserve dropped duplicate source identifiers on the kept canonical signal."""
+    dup_id = duplicate.get("id")
+    if dup_id is not None and str(dup_id).strip():
+        dup_id_str = str(dup_id).strip()
+        canon_id_str = str(canonical.get("id") or "").strip()
+        if dup_id_str != canon_id_str:
+            merged_ids = canonical.setdefault("merged_duplicate_ids", [])
+            if dup_id_str not in merged_ids:
+                merged_ids.append(dup_id_str)
+
+    dup_code = duplicate.get("code")
+    if dup_code is not None and str(dup_code).strip():
+        dup_code_str = str(dup_code).strip()
+        canon_code_str = str(canonical.get("code") or "").strip()
+        if dup_code_str != canon_code_str:
+            merged_codes = canonical.setdefault("merged_duplicate_codes", [])
+            if dup_code_str not in merged_codes:
+                merged_codes.append(dup_code_str)
+
+
 def deduplicate_conflict_signals(
     signals: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
     """Deduplicates repeated sightings/incidents so duplicate triggers never inflate risk.
 
-    Signature uses explicit `dedup_key` if available, else
-    `(signal_type, species_lower, rounded_lat_3dp, rounded_lng_3dp, 30min_time_bucket)`.
+    - For `incident` signals:
+      1. Matches exact explicit `dedup_key` (if provided), persisted `content_fingerprint`,
+         or identical `code`.
+      2. Otherwise applies defensible spatio-temporal + attribute matching: identical
+         species AND identical `incident_type`, valid coordinates within 150 m
+         (`INCIDENT_DEDUP_RADIUS_KM`), and timestamps within 15 minutes
+         (`INCIDENT_DEDUP_WINDOW_SECONDS`). Distinct nearby incidents (different type,
+         different species, >150 m apart, or >15 min apart) are preserved separately.
+    - For non-incident signals (sightings/embeddings):
+      Uses explicit `dedup_key` if available, else
+      `(signal_type, species_lower, rounded_lat_3dp, rounded_lng_3dp, 30min_time_bucket)`.
+    - Preserves dropped source record traceability (`merged_duplicate_ids` and
+      `merged_duplicate_codes`) on the kept canonical signal without mutating inputs.
     """
-    seen: set[str] = set()
+    seen: dict[str, dict[str, Any]] = {}
+    incidents_by_group: dict[tuple[str, str], list[tuple[datetime, float, float, dict[str, Any]]]] = {}
     kept: list[dict[str, Any]] = []
     dropped = 0
 
-    for raw in signals:
+    for idx, raw in enumerate(signals):
         sig = dict(raw)
+        st = str(sig.get("signal_type") or "unknown").strip().lower()
+        sp = str(sig.get("species") or "unknown").strip().lower()
         explicit_key = sig.get("dedup_key")
-        if explicit_key and str(explicit_key).strip():
-            key = f"k:{str(explicit_key).strip()}"
-        else:
+        explicit_sig = f"k:{str(explicit_key).strip()}" if (explicit_key and str(explicit_key).strip()) else None
+
+        if st == "incident":
+            fp_raw = sig.get("content_fingerprint")
+            fp_sig = f"fp:inc:{str(fp_raw).strip()}" if (fp_raw and str(fp_raw).strip()) else None
+            code_raw = sig.get("code")
+            code_sig = f"code:inc:{str(code_raw).strip().lower()}" if (code_raw and str(code_raw).strip()) else None
+
+            matched_canonical: dict[str, Any] | None = None
+            for candidate_key in (explicit_sig, fp_sig, code_sig):
+                if candidate_key and candidate_key in seen:
+                    matched_canonical = seen[candidate_key]
+                    break
+
             dt = ensure_utc(sig.get("timestamp"))
-            bucket_30m = int(dt.timestamp() // 1800) if dt else 0
             lat = sig.get("latitude")
             lng = sig.get("longitude")
-            lat_s = f"{float(lat):.3f}" if is_valid_coordinate(lat, lng) else "na"
-            lng_s = f"{float(lng):.3f}" if is_valid_coordinate(lat, lng) else "na"
-            sp = str(sig.get("species") or "unknown").strip().lower()
-            st = str(sig.get("signal_type") or "unknown").strip().lower()
-            key = f"s:{st}:{sp}:{lat_s}:{lng_s}:{bucket_30m}"
+            has_valid_coords = is_valid_coordinate(lat, lng)
+            inc_type = str(sig.get("incident_type") or "").strip().lower()
+            group_key = (sp, inc_type)
+
+            if matched_canonical is None and dt is not None and has_valid_coords:
+                lat_f = float(lat)
+                lng_f = float(lng)
+                for ex_dt, ex_lat, ex_lng, ex_sig in incidents_by_group.get(group_key, ()):
+                    if abs((dt - ex_dt).total_seconds()) <= INCIDENT_DEDUP_WINDOW_SECONDS:
+                        if haversine_km(lat_f, lng_f, ex_lat, ex_lng) <= INCIDENT_DEDUP_RADIUS_KM:
+                            matched_canonical = ex_sig
+                            break
+
+            if matched_canonical is not None:
+                dropped += 1
+                _record_merged_traceability(matched_canonical, sig)
+                for candidate_key in (explicit_sig, fp_sig, code_sig):
+                    if candidate_key and candidate_key not in seen:
+                        seen[candidate_key] = matched_canonical
+                continue
+
+            for candidate_key in (explicit_sig, fp_sig, code_sig):
+                if candidate_key:
+                    seen[candidate_key] = sig
+            if dt is not None and has_valid_coords:
+                incidents_by_group.setdefault(group_key, []).append(
+                    (dt, float(lat), float(lng), sig)
+                )
+            kept.append(sig)
+            continue
+
+        if explicit_sig:
+            key = explicit_sig
+        else:
+            dt = ensure_utc(sig.get("timestamp"))
+            if dt is None:
+                # Never collapse distinct records that lack timestamps into a shared epoch bucket
+                key = f"s:{st}:{sp}:missing_ts:{sig.get('id') or idx}"
+            else:
+                bucket_30m = int(dt.timestamp() // 1800)
+                lat = sig.get("latitude")
+                lng = sig.get("longitude")
+                lat_s = f"{float(lat):.3f}" if is_valid_coordinate(lat, lng) else "na"
+                lng_s = f"{float(lng):.3f}" if is_valid_coordinate(lat, lng) else "na"
+                key = f"s:{st}:{sp}:{lat_s}:{lng_s}:{bucket_30m}"
 
         if key in seen:
             dropped += 1
+            _record_merged_traceability(seen[key], sig)
             continue
-        seen.add(key)
+        seen[key] = sig
         kept.append(sig)
 
     return kept, dropped

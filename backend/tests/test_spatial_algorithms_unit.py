@@ -16,6 +16,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.services.spatial_algorithms import (  # noqa: E402
+    INCIDENT_DEDUP_RADIUS_KM,
+    INCIDENT_DEDUP_WINDOW_SECONDS,
     INFERRED_ROUTE_LABEL,
     ObservationPoint,
     build_inferred_trajectory,
@@ -28,7 +30,9 @@ from app.services.spatial_algorithms import (  # noqa: E402
     estimate_movement_states_hmm,
     exponential_time_decay,
     is_valid_coordinate,
+    normalize_and_filter_signal_timestamp,
     normalize_dbscan_parameters,
+    resolve_forecast_time_bounds,
     score_conflict_risk_zone,
     validate_horizon_hours,
 )
@@ -336,5 +340,252 @@ class ExplainableConflictPredictionAlgorithmsTest(unittest.TestCase):
         self.assertIn("Integer", ast.unparse(call.args[2]))
 
 
+class ConflictPredictionAuditFindingsRegressionTest(unittest.TestCase):
+    """Regression coverage for Phase 1 Audit Findings #1-#4."""
+
+    def test_finding1_resolve_forecast_time_bounds_enforces_reference_upper_bound(self) -> None:
+        ref = datetime(2026, 3, 15, 12, 0, tzinfo=timezone.utc)
+
+        # Missing date_to defaults strictly to reference_time
+        now_utc, upper_utc = resolve_forecast_time_bounds(reference_time=ref, date_to=None)
+        self.assertEqual(now_utc, ref)
+        self.assertEqual(upper_utc, ref)
+
+        # date_to after reference_time is clamped to reference_time (no future leakage)
+        future_date_to = ref + timedelta(days=10)
+        now_utc2, upper_utc2 = resolve_forecast_time_bounds(reference_time=ref, date_to=future_date_to)
+        self.assertEqual(now_utc2, ref)
+        self.assertEqual(upper_utc2, ref)
+
+        # date_to earlier than reference_time is preserved as the tighter upper bound
+        earlier_date_to = ref - timedelta(days=3)
+        now_utc3, upper_utc3 = resolve_forecast_time_bounds(reference_time=ref, date_to=earlier_date_to)
+        self.assertEqual(now_utc3, ref)
+        self.assertEqual(upper_utc3, earlier_date_to)
+
+        # Timezone-aware IST (+05:30) inputs convert accurately to UTC before comparison
+        ist = timezone(timedelta(hours=5, minutes=30))
+        ref_ist = datetime(2026, 3, 15, 17, 30, tzinfo=ist)  # == 12:00 UTC
+        date_to_ist_future = datetime(2026, 3, 15, 18, 0, tzinfo=ist)  # == 12:30 UTC (> ref)
+        now_utc4, upper_utc4 = resolve_forecast_time_bounds(
+            reference_time=ref_ist, date_to=date_to_ist_future
+        )
+        self.assertEqual(now_utc4, ref)
+        self.assertEqual(upper_utc4, ref)
+
+    def test_finding1_and_2_timestamp_normalization_handles_missing_future_naive_and_tz_aware(self) -> None:
+        upper = datetime(2026, 3, 15, 10, 0, tzinfo=timezone.utc)
+        ist = timezone(timedelta(hours=5, minutes=30))
+
+        # Missing timestamp is explicitly rejected, never fabricated as now
+        ts_missing, err_missing = normalize_and_filter_signal_timestamp(None, upper_bound=upper)
+        self.assertIsNone(ts_missing)
+        self.assertEqual(err_missing, "missing_timestamp")
+
+        # Naive timestamp is treated as UTC
+        naive_past = datetime(2026, 3, 15, 9, 0)
+        ts_naive, err_naive = normalize_and_filter_signal_timestamp(naive_past, upper_bound=upper)
+        self.assertIsNone(err_naive)
+        self.assertEqual(ts_naive, datetime(2026, 3, 15, 9, 0, tzinfo=timezone.utc))
+
+        # Exact boundary timestamp == upper_bound is accepted
+        ts_exact, err_exact = normalize_and_filter_signal_timestamp(upper, upper_bound=upper)
+        self.assertIsNone(err_exact)
+        self.assertEqual(ts_exact, upper)
+
+        # IST timestamp whose local clock (15:00) > 10:00 but UTC instant (09:30Z) <= 10:00Z is accepted
+        ist_past = datetime(2026, 3, 15, 15, 0, tzinfo=ist)
+        ts_ist_past, err_ist_past = normalize_and_filter_signal_timestamp(ist_past, upper_bound=upper)
+        self.assertIsNone(err_ist_past)
+        self.assertEqual(ts_ist_past, datetime(2026, 3, 15, 9, 30, tzinfo=timezone.utc))
+
+        # IST timestamp whose UTC instant (10:30Z) > 10:00Z is rejected as future_timestamp
+        ist_future = datetime(2026, 3, 15, 16, 0, tzinfo=ist)
+        ts_ist_future, err_ist_future = normalize_and_filter_signal_timestamp(ist_future, upper_bound=upper)
+        self.assertIsNone(ts_ist_future)
+        self.assertEqual(err_ist_future, "future_timestamp")
+
+    def test_finding3_incident_dedup_merges_true_duplicates_and_preserves_traceability(self) -> None:
+        base_ts = datetime(2026, 4, 20, 4, 0, tzinfo=timezone.utc)
+        inc_primary = {
+            "id": "inc-id-1",
+            "code": "INC-2026-0001",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.48100,
+            "longitude": 80.58100,
+            "timestamp": base_ts,
+            "content_fingerprint": "fp-abc-123",
+            "dedup_key": None,
+        }
+        # Same content_fingerprint despite a distinct incident_code (e.g. re-import)
+        inc_dup_fp = {
+            "id": "inc-id-2",
+            "code": "INC-2026-0002",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.48100,
+            "longitude": 80.58100,
+            "timestamp": base_ts,
+            "content_fingerprint": "fp-abc-123",
+            "dedup_key": None,
+        }
+        # Manual entry without fingerprint, ~35m away and 5 min later, same species & incident_type
+        inc_dup_spatiotemporal = {
+            "id": "inc-id-3",
+            "code": "INC-2026-0003",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.48125,
+            "longitude": 80.58120,
+            "timestamp": base_ts + timedelta(minutes=5),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+
+        kept, dropped = deduplicate_conflict_signals([inc_primary, inc_dup_fp, inc_dup_spatiotemporal])
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(dropped, 2)
+        self.assertEqual(kept[0]["id"], "inc-id-1")
+        self.assertEqual(kept[0]["merged_duplicate_ids"], ["inc-id-2", "inc-id-3"])
+        self.assertEqual(kept[0]["merged_duplicate_codes"], ["INC-2026-0002", "INC-2026-0003"])
+        # Caller input dicts must not be mutated
+        self.assertNotIn("merged_duplicate_ids", inc_primary)
+
+    def test_finding3_incident_dedup_preserves_distinct_nearby_incidents(self) -> None:
+        base_ts = datetime(2026, 4, 20, 4, 0, tzinfo=timezone.utc)
+        self.assertEqual(INCIDENT_DEDUP_RADIUS_KM, 0.15)
+        self.assertEqual(INCIDENT_DEDUP_WINDOW_SECONDS, 900.0)
+
+        signals = [
+            {
+                "id": "inc-base",
+                "code": "INC-BASE",
+                "signal_type": "incident",
+                "incident_type": "Crop Depredation",
+                "species": "Asian Elephant",
+                "latitude": 28.4810,
+                "longitude": 80.5810,
+                "timestamp": base_ts,
+                "content_fingerprint": None,
+                "dedup_key": None,
+            },
+            # Different incident_type at identical coords & time -> MUST stay separate
+            {
+                "id": "inc-diff-type",
+                "code": "INC-DIFF-TYPE",
+                "signal_type": "incident",
+                "incident_type": "Human Injury / Attack",
+                "species": "Asian Elephant",
+                "latitude": 28.4810,
+                "longitude": 80.5810,
+                "timestamp": base_ts,
+                "content_fingerprint": None,
+                "dedup_key": None,
+            },
+            # Different species at identical coords & time -> MUST stay separate
+            {
+                "id": "inc-diff-species",
+                "code": "INC-DIFF-SP",
+                "signal_type": "incident",
+                "incident_type": "Crop Depredation",
+                "species": "Bengal Tiger",
+                "latitude": 28.4810,
+                "longitude": 80.5810,
+                "timestamp": base_ts,
+                "content_fingerprint": None,
+                "dedup_key": None,
+            },
+            # >150 m away (~550 m) at identical time -> MUST stay separate
+            {
+                "id": "inc-farther",
+                "code": "INC-FAR",
+                "signal_type": "incident",
+                "incident_type": "Crop Depredation",
+                "species": "Asian Elephant",
+                "latitude": 28.4860,
+                "longitude": 80.5810,
+                "timestamp": base_ts,
+                "content_fingerprint": None,
+                "dedup_key": None,
+            },
+            # >15 min later (2 hours) at identical coords -> MUST stay separate
+            {
+                "id": "inc-later",
+                "code": "INC-LATER",
+                "signal_type": "incident",
+                "incident_type": "Crop Depredation",
+                "species": "Asian Elephant",
+                "latitude": 28.4810,
+                "longitude": 80.5810,
+                "timestamp": base_ts + timedelta(hours=2),
+                "content_fingerprint": None,
+                "dedup_key": None,
+            },
+        ]
+        kept, dropped = deduplicate_conflict_signals(signals)
+        self.assertEqual(dropped, 0)
+        self.assertEqual(len(kept), 5)
+
+        # Sightings with missing timestamps must not collide into epoch bucket 0
+        s_missing = [
+            {"id": "s1", "signal_type": "confirmed_sighting", "species": "Bengal Tiger", "latitude": 28.48, "longitude": 80.58, "timestamp": None},
+            {"id": "s2", "signal_type": "confirmed_sighting", "species": "Bengal Tiger", "latitude": 28.48, "longitude": 80.58, "timestamp": None},
+        ]
+        kept_s, dropped_s = deduplicate_conflict_signals(s_missing)
+        self.assertEqual(dropped_s, 0)
+        self.assertEqual(len(kept_s), 2)
+
+    def test_findings_1_to_4_conflict_prediction_service_invariants(self) -> None:
+        service_path = BACKEND_DIR / "app" / "services" / "conflict_prediction_service.py"
+        src = service_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(service_path))
+
+        funcs = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.assertIn("_load_conflict_inputs", funcs)
+        self.assertIn("_evaluate_candidate_zone", funcs)
+        self.assertIn("_build_candidate_zones", funcs)
+
+        load_src = ast.unparse(funcs["_load_conflict_inputs"])
+        eval_src = ast.unparse(funcs["_evaluate_candidate_zone"])
+        build_src = ast.unparse(funcs["_build_candidate_zones"])
+
+        # Finding #1: strict SQL upper bounds on all 3 tables & no future age clamping
+        self.assertIn("resolve_forecast_time_bounds", load_src)
+        self.assertIn("Incident.date_time <= effective_upper", load_src)
+        self.assertIn("Sighting.timestamp <= effective_upper", load_src)
+        self.assertIn("AnimalEmbedding.observed_at <= effective_upper", load_src)
+        self.assertIn("normalize_and_filter_signal_timestamp", eval_src)
+        self.assertNotIn("max(0.0, (ref_utc", eval_src)
+
+        # Finding #2: no silent timestamp fabrication with `now` or `created_at`
+        self.assertNotIn("ensure_utc(inc.date_time) or now", load_src)
+        self.assertNotIn("ensure_utc(s.timestamp) or now", load_src)
+        self.assertNotIn("emb.observed_at or emb.created_at", load_src)
+        self.assertIn("Incident.date_time.is_not(None)", load_src)
+        self.assertIn("Sighting.timestamp.is_not(None)", load_src)
+        self.assertIn("AnimalEmbedding.observed_at.is_not(None)", load_src)
+
+        # Finding #3: incident dedup must not use unique incident_code as dedup_key
+        self.assertNotIn("f'inc:{inc.incident_code}'", load_src)
+        self.assertNotIn('f"inc:{inc.incident_code}"', load_src)
+        self.assertIn("content_fingerprint", load_src)
+        self.assertIn("incident_type", load_src)
+
+        # Finding #4: untruncated covered_signal_ids returned by _evaluate_candidate_zone and consumed by _build_candidate_zones
+        self.assertIn("covered_signal_ids", eval_src)
+        self.assertIn("covered_signal_ids.update(zone_covered_ids)", build_src)
+        self.assertNotIn("z_ev['incidents']", build_src)
+        self.assertNotIn('z_ev["incidents"]', build_src)
+
+
 if __name__ == "__main__":
     unittest.main()
+
