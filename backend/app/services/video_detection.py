@@ -47,6 +47,7 @@ from app.services.reid_service import ResolvedIdentityOutcome, resolve_animal_id
 from app.services.storage import ObjectStorageBackend, get_storage_backend
 from app.services.video_job_lifecycle import (
     ActiveVideoJobRegistry,
+    DEFAULT_MIN_RENDERED_VIDEO_BYTES,
     JobExecutionHandle,
     STATUS_CANCELLED,
     STATUS_CANCEL_REQUESTED,
@@ -356,6 +357,7 @@ def _transcode_to_h264_faststart(
     heartbeat_interval_seconds: float = 5.0,
     terminate_timeout_seconds: float = 10.0,
     external_cancel_check: Callable[[], bool] | None = None,
+    min_output_bytes: int | None = DEFAULT_MIN_RENDERED_VIDEO_BYTES,
 ) -> bool:
     """Re-encodes OpenCV's mp4v output into browser-compatible H.264/yuv420p with +faststart.
 
@@ -383,7 +385,7 @@ def _transcode_to_h264_faststart(
         heartbeat_interval_seconds=heartbeat_interval_seconds,
         terminate_timeout_seconds=terminate_timeout_seconds,
         external_cancel_check=external_cancel_check,
-        min_output_bytes=128,
+        min_output_bytes=min_output_bytes,
         require_mp4_header=True,
     )
     logger.info(
@@ -587,7 +589,11 @@ def render_annotated_video(
         cv2.imwrite(str(thumb_path), fallback_thumb_frame)
         thumb_written = thumb_path.is_file()
 
-    validate_rendered_video_file(raw_mp4, min_bytes=128, require_mp4_header=False)
+    validate_rendered_video_file(
+        raw_mp4,
+        min_bytes=DEFAULT_MIN_RENDERED_VIDEO_BYTES,
+        require_mp4_header=False,
+    )
     if progress_callback is not None:
         progress_callback(0.60)
 
@@ -1304,7 +1310,7 @@ def process_video_detection_job(
         # Verify output file before uploading
         processed_size = validate_rendered_video_file(
             processed_file_path,
-            min_bytes=128,
+            min_bytes=DEFAULT_MIN_RENDERED_VIDEO_BYTES,
             require_mp4_header=False,
         )
 

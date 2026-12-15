@@ -22,6 +22,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.services.video_job_lifecycle import (  # noqa: E402
     ActiveVideoJobRegistry,
+    DEFAULT_MIN_RENDERED_VIDEO_BYTES,
     STATUS_CANCELLED,
     STATUS_CANCEL_REQUESTED,
     STATUS_COMPLETED,
@@ -212,55 +213,195 @@ class FfmpegSafetyAndSubprocessControlTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
         self.assertGreaterEqual(len(hb_calls), 1)
 
-    def test_ffmpeg_failure_captures_exit_code_and_stderr_and_validates_output(self) -> None:
+    def _write_fake_ffmpeg(self, base: Path, name: str, body: str) -> Path:
+        script = base / name
+        script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def test_ffmpeg_success_default_and_none_min_output_bytes(self) -> None:
+        """Regression for NameError: name 'min_bytes' is not defined in run_cancellable_ffmpeg."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             inp = base / "raw.mp4"
-            out = base / "web.mp4"
-            inp.write_bytes(b"placeholder")
+            out_default = base / "web_default.mp4"
+            out_none = base / "web_none.mp4"
+            out_custom = base / "web_custom.mp4"
+            inp.write_bytes(b"source-raw-mp4")
 
-            # Use a tiny Python script as a fake failing ffmpeg binary
-            fake_fail_bin = base / "fake_ffmpeg_fail.py"
-            fake_fail_bin.write_text(
-                "#!/usr/bin/env python3\n"
-                "import sys\n"
-                "sys.stderr.write('libx264 encoder error: invalid frame size\\n')\n"
-                "sys.exit(2)\n",
-                encoding="utf-8",
+            fake_ok = self._write_fake_ffmpeg(
+                base,
+                "fake_ffmpeg_ok.py",
+                (
+                    "import pathlib, sys\n"
+                    "out_path = pathlib.Path(sys.argv[-1])\n"
+                    "out_path.write_bytes(b'\\x00\\x00\\x00\\x18ftypisom' + (b'\\x01' * 244))\n"
+                    "sys.exit(0)\n"
+                ),
             )
-            fake_fail_bin.chmod(0o755)
 
-            with self.assertRaises(VideoRenderError) as ctx:
+            # 1. Successful FFmpeg rendering with omitted min_output_bytes (uses default 128)
+            size_default = run_cancellable_ffmpeg(
+                str(fake_ok),
+                inp,
+                out_default,
+                allowed_dir=base,
+                timeout_seconds=5.0,
+            )
+            self.assertEqual(size_default, 256)
+            self.assertTrue(out_default.is_file())
+            self.assertGreaterEqual(size_default, DEFAULT_MIN_RENDERED_VIDEO_BYTES)
+
+            # 2. Explicit min_output_bytes=None safely falls back to DEFAULT_MIN_RENDERED_VIDEO_BYTES
+            size_none = run_cancellable_ffmpeg(
+                str(fake_ok),
+                inp,
+                out_none,
+                allowed_dir=base,
+                timeout_seconds=5.0,
+                min_output_bytes=None,
+            )
+            self.assertEqual(size_none, 256)
+            self.assertTrue(out_none.is_file())
+
+            # 3. Output smaller than custom configured min_output_bytes is rejected and cleaned up
+            with self.assertRaises(VideoRenderError) as small_ctx:
                 run_cancellable_ffmpeg(
-                    str(fake_fail_bin),
+                    str(fake_ok),
                     inp,
-                    out,
+                    out_custom,
                     allowed_dir=base,
                     timeout_seconds=5.0,
+                    min_output_bytes=512,
                 )
-            self.assertEqual(ctx.exception.returncode, 2)
-            self.assertIn("invalid frame size", ctx.exception.stderr)
+            self.assertIn("256 bytes < minimum 512 bytes", str(small_ctx.exception))
+            self.assertFalse(out_custom.exists(), "Truncated output file must be cleaned up")
 
-            # Missing output file fails validation
-            with self.assertRaises(VideoRenderError):
-                validate_rendered_video_file(base / "does_not_exist.mp4")
+    def test_ffmpeg_rejects_missing_empty_corrupt_and_nonzero_exit_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            inp = base / "raw.mp4"
+            inp.write_bytes(b"placeholder")
 
-            # Empty output file fails validation
-            empty_mp4 = base / "empty.mp4"
-            empty_mp4.write_bytes(b"")
-            with self.assertRaises(VideoRenderError):
-                validate_rendered_video_file(empty_mp4)
+            # Missing output file (exit 0 without creating output)
+            fake_missing = self._write_fake_ffmpeg(base, "fake_missing.py", "import sys; sys.exit(0)\n")
+            out_missing = base / "missing.mp4"
+            with self.assertRaises(VideoRenderError) as missing_ctx:
+                run_cancellable_ffmpeg(str(fake_missing), inp, out_missing, allowed_dir=base, timeout_seconds=5.0)
+            self.assertIn("missing", str(missing_ctx.exception).lower())
 
-            # Corrupt header fails validation
-            bad_mp4 = base / "corrupt.mp4"
-            bad_mp4.write_bytes(b"NOT_MP4_DATA" * 30)
-            with self.assertRaises(VideoRenderError):
-                validate_rendered_video_file(bad_mp4, require_mp4_header=True)
+            # Zero-byte output file -> rejected & cleaned up
+            fake_zero = self._write_fake_ffmpeg(
+                base,
+                "fake_zero.py",
+                "import pathlib, sys; pathlib.Path(sys.argv[-1]).write_bytes(b''); sys.exit(0)\n",
+            )
+            out_zero = base / "zero.mp4"
+            with self.assertRaises(VideoRenderError) as zero_ctx:
+                run_cancellable_ffmpeg(str(fake_zero), inp, out_zero, allowed_dir=base, timeout_seconds=5.0)
+            self.assertIn("empty", str(zero_ctx.exception).lower())
+            self.assertFalse(out_zero.exists(), "Zero-byte output must be cleaned up")
 
-            # Valid ftyp MP4 header passes validation
-            good_mp4 = base / "good.mp4"
-            good_mp4.write_bytes(b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 200))
-            self.assertEqual(validate_rendered_video_file(good_mp4), 212)
+            # Corrupt non-MP4 header -> rejected & cleaned up
+            fake_corrupt = self._write_fake_ffmpeg(
+                base,
+                "fake_corrupt.py",
+                "import pathlib, sys; pathlib.Path(sys.argv[-1]).write_bytes(b'NOT_MP4' * 40); sys.exit(0)\n",
+            )
+            out_corrupt = base / "corrupt.mp4"
+            with self.assertRaises(VideoRenderError) as corrupt_ctx:
+                run_cancellable_ffmpeg(str(fake_corrupt), inp, out_corrupt, allowed_dir=base, timeout_seconds=5.0)
+            self.assertIn("ftyp", str(corrupt_ctx.exception).lower())
+            self.assertFalse(out_corrupt.exists(), "Corrupt output must be cleaned up")
+
+            # Non-zero exit code -> captures exit code & stderr and cleans up partial file
+            fake_fail = self._write_fake_ffmpeg(
+                base,
+                "fake_ffmpeg_fail.py",
+                (
+                    "import pathlib, sys\n"
+                    "pathlib.Path(sys.argv[-1]).write_bytes(b'partial-corrupt')\n"
+                    "sys.stderr.write('libx264 encoder error: invalid frame size\\n')\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+            out_fail = base / "fail.mp4"
+            with self.assertRaises(VideoRenderError) as fail_ctx:
+                run_cancellable_ffmpeg(str(fake_fail), inp, out_fail, allowed_dir=base, timeout_seconds=5.0)
+            self.assertEqual(fail_ctx.exception.returncode, 2)
+            self.assertIn("invalid frame size", fail_ctx.exception.stderr)
+            self.assertFalse(out_fail.exists(), "Partial output from failed FFmpeg must be cleaned up")
+
+            # Direct validator checks
+            self.assertEqual(
+                validate_rendered_video_file(
+                    self._write_valid_mp4(base / "good.mp4", 212),
+                    min_bytes=None,
+                ),
+                212,
+            )
+
+    def _write_valid_mp4(self, path: Path, total_bytes: int = 212) -> Path:
+        header = b"\x00\x00\x00\x18ftypisom"
+        path.write_bytes(header + (b"\x00" * max(0, total_bytes - len(header))))
+        return path
+
+    def test_ffmpeg_timeout_and_cancellation_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            inp = base / "raw.mp4"
+            inp.write_bytes(b"placeholder")
+
+            # Fake hanging FFmpeg that writes partial bytes then sleeps
+            fake_hang = self._write_fake_ffmpeg(
+                base,
+                "fake_hang.py",
+                (
+                    "import pathlib, sys, time\n"
+                    "pathlib.Path(sys.argv[-1]).write_bytes(b'\\x00\\x00\\x00\\x18ftypisom' + b'x' * 200)\n"
+                    "time.sleep(20)\n"
+                ),
+            )
+
+            # Timeout kills process, raises VideoRenderTimeoutError, and removes partial output
+            out_timeout = base / "timeout.mp4"
+            with self.assertRaises(VideoRenderTimeoutError):
+                run_cancellable_ffmpeg(
+                    str(fake_hang),
+                    inp,
+                    out_timeout,
+                    allowed_dir=base,
+                    timeout_seconds=0.6,
+                    terminate_timeout_seconds=2.0,
+                )
+            self.assertFalse(out_timeout.exists(), "Partial output must be removed on FFmpeg timeout")
+
+            # Cancellation during FFmpeg rendering terminates process, raises VideoJobCancelledError,
+            # and cleans up the partial output file
+            registry = ActiveVideoJobRegistry()
+            handle = registry.register("job-ffmpeg-cancel", 1, "worker-1")
+            out_cancel = base / "cancelled.mp4"
+
+            def _cancel_soon() -> None:
+                time.sleep(0.25)
+                registry.request_cancel("job-ffmpeg-cancel", reason="User clicked cancel", terminate_timeout_seconds=2.0)
+
+            t = threading.Thread(target=_cancel_soon)
+            t.start()
+            with self.assertRaises(VideoJobCancelledError) as cancel_ctx:
+                run_cancellable_ffmpeg(
+                    str(fake_hang),
+                    inp,
+                    out_cancel,
+                    allowed_dir=base,
+                    timeout_seconds=10.0,
+                    cancel_handle=handle,
+                    terminate_timeout_seconds=2.0,
+                )
+            t.join(timeout=3.0)
+            self.assertIn("User clicked cancel", str(cancel_ctx.exception))
+            self.assertFalse(out_cancel.exists(), "Partial output must be removed on FFmpeg cancellation")
+
 
 
 class WatchdogStalenessEvaluationTests(unittest.TestCase):

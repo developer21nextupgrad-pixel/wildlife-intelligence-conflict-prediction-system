@@ -22,6 +22,10 @@ import time
 
 logger = logging.getLogger("wicps.video_job_lifecycle")
 
+# Minimum valid rendered MP4 output size in bytes (covers ftyp + minimal moov/mdat framing).
+# Matches the existing validation threshold across video rendering and upload verification.
+DEFAULT_MIN_RENDERED_VIDEO_BYTES = 128
+
 # Canonical lowercase status values matching existing WICPS database & frontend conventions.
 STATUS_QUEUED = "queued"
 STATUS_PROCESSING = "processing"
@@ -468,19 +472,31 @@ class ActiveVideoJobRegistry:
             return list(self._handles.keys())
 
 
+def _resolve_min_output_bytes(min_bytes: int | None) -> int:
+    """Resolve optional minimum output-size threshold safely to a positive integer."""
+    if min_bytes is None:
+        return DEFAULT_MIN_RENDERED_VIDEO_BYTES
+    return max(1, int(min_bytes))
+
+
 def validate_rendered_video_file(
     path: Path,
     *,
-    min_bytes: int = 128,
+    min_bytes: int | None = DEFAULT_MIN_RENDERED_VIDEO_BYTES,
     require_mp4_header: bool = True,
 ) -> int:
-    """Verify rendered output exists, is a regular file, is non-empty, and has valid container magic."""
+    """Verify rendered output exists, is a regular file, meets minimum size, and has valid MP4 header."""
+    effective_min_bytes = _resolve_min_output_bytes(min_bytes)
     if not path.exists() or not path.is_file():
         raise VideoRenderError(f"Rendered video file is missing: {path.name}")
     size = path.stat().st_size
-    if size < max(1, int(min_bytes)):
+    if size == 0:
         raise VideoRenderError(
-            f"Rendered video file is empty or truncated ({size} bytes): {path.name}"
+            f"Rendered video file is empty (0 bytes, minimum {effective_min_bytes} bytes): {path.name}"
+        )
+    if size < effective_min_bytes:
+        raise VideoRenderError(
+            f"Rendered video file is truncated ({size} bytes < minimum {effective_min_bytes} bytes): {path.name}"
         )
     if require_mp4_header:
         with path.open("rb") as fh:
@@ -639,12 +655,14 @@ def run_cancellable_ffmpeg(
     heartbeat_interval_seconds: float = 5.0,
     terminate_timeout_seconds: float = 10.0,
     external_cancel_check: Callable[[], bool] | None = None,
-    min_output_bytes: int = 128,
+    min_output_bytes: int | None = DEFAULT_MIN_RENDERED_VIDEO_BYTES,
     require_mp4_header: bool = True,
 ) -> int:
     """Execute FFmpeg H.264/faststart transcoding with full cancellation, timeout,
-    stderr diagnostics, and output validation. Returns validated output file size in bytes.
+    stderr diagnostics, partial-output cleanup, and output validation.
+    Returns validated output file size in bytes.
     """
+    resolved_min_bytes = _resolve_min_output_bytes(min_output_bytes)
     cmd = build_ffmpeg_transcode_command(
         ffmpeg_bin=ffmpeg_bin,
         input_path=input_path,
@@ -652,29 +670,54 @@ def run_cancellable_ffmpeg(
         allowed_dir=allowed_dir,
         threads=threads,
     )
-    result = run_cancellable_subprocess(
-        cmd,
-        timeout_seconds=timeout_seconds,
-        cancel_handle=cancel_handle,
-        heartbeat_callback=heartbeat_callback,
-        heartbeat_interval_seconds=heartbeat_interval_seconds,
-        terminate_timeout_seconds=terminate_timeout_seconds,
-        external_cancel_check=external_cancel_check,
-    )
-    if result.returncode != 0:
-        stderr_text = (result.stderr or b"").decode("utf-8", errors="replace").strip()
-        summary = stderr_text.splitlines()[-1] if stderr_text else "no stderr output"
-        raise VideoRenderError(
-            f"FFmpeg transcoding failed (exit code {result.returncode}): {summary[:300]}",
-            returncode=result.returncode,
-            stderr=stderr_text[:1000],
+
+    def _cleanup_partial_output() -> None:
+        try:
+            if output_path.resolve() != input_path.resolve() and output_path.exists():
+                output_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    try:
+        result = run_cancellable_subprocess(
+            cmd,
+            timeout_seconds=timeout_seconds,
+            cancel_handle=cancel_handle,
+            heartbeat_callback=heartbeat_callback,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            terminate_timeout_seconds=terminate_timeout_seconds,
+            external_cancel_check=external_cancel_check,
+        )
+        if cancel_handle is not None:
+            cancel_handle.raise_if_cancelled()
+        if external_cancel_check is not None and external_cancel_check():
+            raise VideoJobCancelledError("Cancelled after FFmpeg subprocess exit")
+
+        if result.returncode != 0:
+            stderr_text = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+            summary = stderr_text.splitlines()[-1] if stderr_text else "no stderr output"
+            raise VideoRenderError(
+                f"FFmpeg transcoding failed (exit code {result.returncode}): {summary[:300]}",
+                returncode=result.returncode,
+                stderr=stderr_text[:1000],
+            )
+
+        out_size = validate_rendered_video_file(
+            output_path,
+            min_bytes=resolved_min_bytes,
+            require_mp4_header=require_mp4_header,
         )
 
-    return validate_rendered_video_file(
-        output_path,
-        min_bytes=min_bytes,
-        require_mp4_header=require_mp4_header,
-    )
+        # Final race guard before returning success
+        if cancel_handle is not None:
+            cancel_handle.raise_if_cancelled()
+        if external_cancel_check is not None and external_cancel_check():
+            raise VideoJobCancelledError("Cancelled before FFmpeg completion handoff")
+
+        return out_size
+    except BaseException:
+        _cleanup_partial_output()
+        raise
 
 
 @dataclass(frozen=True)

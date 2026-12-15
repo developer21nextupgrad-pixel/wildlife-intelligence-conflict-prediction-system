@@ -750,3 +750,115 @@ def test_20_e2e_portrait_video_completes_and_migration_0015_safe(lifecycle_env, 
     finally:
         monkeypatch.delenv("DATABASE_URL", raising=False)
         get_settings.cache_clear()
+
+
+# 21. Hotfix regression: real _transcode_to_h264_faststart -> run_cancellable_ffmpeg path with mocked ffmpeg binary
+def test_21_e2e_mocked_ffmpeg_transcode_validation_and_cancellation_cleanup(
+    lifecycle_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = lifecycle_env
+    headers = _auth_headers(env["settings"], role="operator")
+    mp4 = _create_synthetic_mp4(env["tmp_path"], filename="ffmpeg_e2e.mp4", num_frames=12)
+
+    def _make_fake_ffmpeg(name: str, body: str) -> Path:
+        p = tmp_path / name
+        p.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    # (a) Successful mocked FFmpeg transcoding through the full upload -> render -> H.264 -> upload -> completed flow
+    fake_ok = _make_fake_ffmpeg(
+        "fake_ffmpeg_ok.py",
+        (
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[-1])\n"
+            "out.write_bytes(b'\\x00\\x00\\x00\\x18ftypisom' + (b'\\x02' * 512))\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    monkeypatch.setattr("app.services.video_detection.shutil.which", lambda _name: str(fake_ok))
+
+    with TestClient(env["app"]) as tc:
+        up_ok = tc.post(
+            "/api/v1/detections/videos/upload",
+            files={"file": ("ffmpeg_ok.mp4", mp4, "video/mp4")},
+            headers=headers,
+        )
+        assert up_ok.status_code == 202
+        ok_id = up_ok.json()["id"]
+        st_ok = _wait_for_status(tc, ok_id, headers, {"completed"}, timeout=15.0)
+        assert st_ok["status"] == "completed"
+        assert st_ok["processed_video_ready"] is True
+        dl = tc.get(
+            f"/api/v1/detections/videos/{ok_id}/video",
+            params={"variant": "processed"},
+            headers=headers,
+        )
+        assert dl.status_code == 200
+        assert dl.content[4:8] == b"ftyp"
+        assert len(dl.content) == 524
+
+        # (b) Zero-byte FFmpeg output -> job MUST be marked failed (never completed)
+        fake_zero = _make_fake_ffmpeg(
+            "fake_ffmpeg_zero.py",
+            "import pathlib, sys; pathlib.Path(sys.argv[-1]).write_bytes(b''); sys.exit(0)\n",
+        )
+        monkeypatch.setattr("app.services.video_detection.shutil.which", lambda _name: str(fake_zero))
+        up_zero = tc.post(
+            "/api/v1/detections/videos/upload",
+            files={"file": ("ffmpeg_zero.mp4", mp4, "video/mp4")},
+            headers=headers,
+        )
+        st_zero = _wait_for_status(tc, up_zero.json()["id"], headers, {"failed"}, timeout=15.0)
+        assert st_zero["status"] == "failed"
+        assert st_zero["processed_video_ready"] is False
+        assert "empty" in (st_zero["error_message"] or "").lower()
+
+        # (c) Truncated (<128B) FFmpeg output -> job MUST be marked failed
+        fake_small = _make_fake_ffmpeg(
+            "fake_ffmpeg_small.py",
+            "import pathlib, sys; pathlib.Path(sys.argv[-1]).write_bytes(b'\\x00\\x00\\x00\\x18ftypisom' + b'x' * 20); sys.exit(0)\n",
+        )
+        monkeypatch.setattr("app.services.video_detection.shutil.which", lambda _name: str(fake_small))
+        up_small = tc.post(
+            "/api/v1/detections/videos/upload",
+            files={"file": ("ffmpeg_small.mp4", mp4, "video/mp4")},
+            headers=headers,
+        )
+        st_small = _wait_for_status(tc, up_small.json()["id"], headers, {"failed"}, timeout=15.0)
+        assert st_small["status"] == "failed"
+        assert "truncated" in (st_small["error_message"] or "").lower()
+
+        # (d) Cancellation while FFmpeg subprocess is running -> job MUST finalize as cancelled (never failed/completed)
+        marker_file = tmp_path / "ffmpeg_started.flag"
+        fake_slow = _make_fake_ffmpeg(
+            "fake_ffmpeg_slow.py",
+            (
+                "import pathlib, sys, time\n"
+                f"pathlib.Path({str(marker_file)!r}).write_text('started', encoding='utf-8')\n"
+                "pathlib.Path(sys.argv[-1]).write_bytes(b'\\x00\\x00\\x00\\x18ftypisom' + b'x' * 200)\n"
+                "time.sleep(20)\n"
+            ),
+        )
+        monkeypatch.setattr("app.services.video_detection.shutil.which", lambda _name: str(fake_slow))
+        up_cancel = tc.post(
+            "/api/v1/detections/videos/upload",
+            files={"file": ("ffmpeg_cancel.mp4", mp4, "video/mp4")},
+            headers=headers,
+        )
+        cancel_id = up_cancel.json()["id"]
+        deadline = time.monotonic() + 10.0
+        while not marker_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker_file.exists(), "Mocked FFmpeg did not start within timeout"
+
+        cancel_resp = tc.post(
+            f"/api/v1/detections/videos/{cancel_id}/cancel",
+            json={"reason": "Cancel during FFmpeg transcode"},
+            headers=headers,
+        )
+        assert cancel_resp.status_code in {200, 202}
+        st_cancel = _wait_for_status(tc, cancel_id, headers, {"cancelled"}, timeout=10.0)
+        assert st_cancel["status"] == "cancelled"
+        assert st_cancel["processed_video_ready"] is False
+
