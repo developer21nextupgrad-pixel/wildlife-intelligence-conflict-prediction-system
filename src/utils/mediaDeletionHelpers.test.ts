@@ -19,16 +19,22 @@ import {
   toggleSelectAllHistory,
 } from './mediaDeletionHelpers';
 
-test('isVideoJobDeletable blocks queued and processing jobs and enforces canDelete', () => {
+test('isVideoJobDeletable blocks queued, processing, and cancel_requested jobs and enforces canDelete', () => {
   assert.equal(isVideoJobDeletable({ status: 'completed', canDelete: true }), true);
   assert.equal(isVideoJobDeletable({ status: 'failed', canDelete: true }), true);
+  assert.equal(isVideoJobDeletable({ status: 'cancelled', canDelete: true }), true);
   assert.equal(isVideoJobDeletable({ status: 'queued', canDelete: true }), false);
   assert.equal(isVideoJobDeletable({ status: 'processing', canDelete: true }), false);
+  assert.equal(isVideoJobDeletable({ status: 'cancel_requested', canDelete: true }), false);
   assert.equal(isVideoJobDeletable({ status: 'completed', canDelete: false }), false);
 
   assert.match(
     getVideoJobDeleteDisabledReason({ status: 'processing', canDelete: true }) ?? '',
     /currently processing/i
+  );
+  assert.match(
+    getVideoJobDeleteDisabledReason({ status: 'cancel_requested', canDelete: true }) ?? '',
+    /cancelling/i
   );
   assert.match(
     getVideoJobDeleteDisabledReason({ status: 'completed', canDelete: false }) ?? '',

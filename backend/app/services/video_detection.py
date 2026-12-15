@@ -21,9 +21,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 from pathlib import Path
 import shutil
-import subprocess
+import socket
 import tempfile
 import threading
 import time
@@ -33,7 +34,7 @@ import uuid
 import cv2
 import numpy as np
 from PIL import Image
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -44,6 +45,25 @@ from app.services.animal_detection import AnimalDetectionPipeline, get_animal_de
 from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
 from app.services.reid_service import ResolvedIdentityOutcome, resolve_animal_identity
 from app.services.storage import ObjectStorageBackend, get_storage_backend
+from app.services.video_job_lifecycle import (
+    ActiveVideoJobRegistry,
+    JobExecutionHandle,
+    STATUS_CANCELLED,
+    STATUS_CANCEL_REQUESTED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_PROCESSING,
+    STATUS_QUEUED,
+    VideoJobCancelledError,
+    VideoRenderError,
+    VideoRenderTimeoutError,
+    compute_render_dimensions,
+    compute_stage_progress,
+    evaluate_job_staleness,
+    is_terminal_status,
+    run_cancellable_ffmpeg,
+    validate_rendered_video_file,
+)
 from app.services.video_tracker import ByteTrackWildlifeTracker, TrackedDetectionEvent
 
 logger = logging.getLogger("wicps.video_detection")
@@ -324,44 +344,54 @@ def draw_detections_on_frame(
     return annotated
 
 
-def _transcode_to_h264_faststart(input_mp4: Path, output_mp4: Path) -> bool:
-    """Transcodes OpenCV MP4 to browser-compatible H.264/yuv420p MP4 with faststart if ffmpeg exists."""
+def _transcode_to_h264_faststart(
+    input_mp4: Path,
+    output_mp4: Path,
+    *,
+    allowed_dir: Path | None = None,
+    timeout_seconds: float = 180.0,
+    threads: int = 2,
+    cancel_handle: JobExecutionHandle | None = None,
+    heartbeat_callback: Callable[[float], None] | None = None,
+    heartbeat_interval_seconds: float = 5.0,
+    terminate_timeout_seconds: float = 10.0,
+    external_cancel_check: Callable[[], bool] | None = None,
+) -> bool:
+    """Re-encodes OpenCV's mp4v output into browser-compatible H.264/yuv420p with +faststart.
+
+    Returns ``False`` ONLY when ``ffmpeg`` is not installed on the host.
+    When ``ffmpeg`` IS installed, raises ``VideoJobCancelledError``, ``VideoRenderTimeoutError``,
+    or ``VideoRenderError`` on cancellation, timeout, non-zero exit code, or invalid output file
+    so broken renders are never silently masked.
+    """
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
+        logger.warning(
+            "ffmpeg binary not found in PATH; serving OpenCV mp4v output without H.264 transcode."
+        )
         return False
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        str(input_mp4),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "24",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
-        str(output_mp4),
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=False,
-            check=False,
-            capture_output=True,
-            timeout=180,
-        )
-        return proc.returncode == 0 and output_mp4.is_file() and output_mp4.stat().st_size > 0
-    except Exception as exc:
-        logger.warning("ffmpeg H.264 transcode skipped due to error: %s", exc)
-        return False
+    out_size = run_cancellable_ffmpeg(
+        ffmpeg_bin=ffmpeg_bin,
+        input_path=input_mp4,
+        output_path=output_mp4,
+        allowed_dir=allowed_dir,
+        timeout_seconds=timeout_seconds,
+        threads=threads,
+        cancel_handle=cancel_handle,
+        heartbeat_callback=heartbeat_callback,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        terminate_timeout_seconds=terminate_timeout_seconds,
+        external_cancel_check=external_cancel_check,
+        min_output_bytes=128,
+        require_mp4_header=True,
+    )
+    logger.info(
+        "FFmpeg H.264 faststart transcode succeeded output=%s size_bytes=%d",
+        output_mp4.name,
+        out_size,
+    )
+    return True
 
 
 def render_annotated_video(
@@ -375,8 +405,41 @@ def render_annotated_video(
     output_max_width: int = 1280,
     output_max_fps: float = 24.0,
     track_animal_codes: dict[int, str] | None = None,
+    total_source_frames: int = 0,
+    render_timeout_seconds: float = 180.0,
+    ffmpeg_threads: int = 2,
+    cancel_handle: JobExecutionHandle | None = None,
+    external_cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    heartbeat_callback: Callable[[], None] | None = None,
+    heartbeat_interval_seconds: float = 10.0,
+    terminate_timeout_seconds: float = 10.0,
 ) -> tuple[Path, str, Path | None]:
-    """Streams the source video frame-by-frame (O(1) RAM), draws tracked boxes, writes MP4 + thumbnail."""
+    """Streams the source video frame-by-frame (O(1) RAM), draws tracked boxes, writes MP4 + thumbnail.
+
+    Reliability hardening:
+    - Scales by the LONGEST edge (fixes 1080x1920 portrait videos exhausting memory/CPU in libx264).
+    - Enforces cooperative cancellation and total render timeout across both OpenCV encoding and FFmpeg.
+    - Emits intermediate progress and heartbeats during rendering so jobs never appear stuck at 78%.
+    - Validates final output file existence, non-zero size, and MP4 container header before returning.
+    """
+    render_started = time.monotonic()
+    total_budget = max(5.0, float(render_timeout_seconds))
+    hb_interval = max(1.0, float(heartbeat_interval_seconds))
+
+    def _check_cancel_and_timeout() -> None:
+        if cancel_handle is not None:
+            cancel_handle.raise_if_cancelled()
+        if external_cancel_check is not None and external_cancel_check():
+            raise VideoJobCancelledError("Cancelled during annotated video rendering")
+        elapsed = time.monotonic() - render_started
+        if elapsed >= total_budget:
+            raise VideoRenderTimeoutError(
+                f"Annotated video rendering exceeded timeout of {int(round(total_budget))}s"
+            )
+
+    _check_cancel_and_timeout()
+
     cap = cv2.VideoCapture(str(source_video_path))
     writer: cv2.VideoWriter | None = None
     raw_mp4 = output_dir / "annotated_raw.mp4"
@@ -385,7 +448,9 @@ def render_annotated_video(
     thumb_written = False
 
     safe_source_fps = source_fps if source_fps > 0.5 else 25.0
-    frame_stride = max(1, int(round(safe_source_fps / max(1.0, min(safe_source_fps, output_max_fps)))))
+    frame_stride = max(
+        1, int(round(safe_source_fps / max(1.0, min(safe_source_fps, output_max_fps))))
+    )
     out_fps = max(1.0, safe_source_fps / frame_stride)
     hold_seconds = max(0.75, 1.5 / max(0.25, sample_fps))
 
@@ -399,28 +464,50 @@ def render_annotated_video(
 
     try:
         if not cap.isOpened():
-            raise RuntimeError("Unable to re-open source video for annotation rendering.")
+            raise VideoRenderError("Unable to re-open source video for annotation rendering.")
 
         src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        estimated_total_frames = max(
+            int(total_source_frames or 0),
+            int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0),
+            1,
+        )
         if src_w <= 0 or src_h <= 0:
             ok_probe, probe_frame = cap.read()
             if not ok_probe or probe_frame is None:
-                raise RuntimeError("Failed to read source frame during video rendering.")
+                raise VideoRenderError("Failed to read source frame during video rendering.")
             src_h, src_w = probe_frame.shape[:2]
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-        scale = min(1.0, output_max_width / float(max(1, src_w)))
-        out_w = max(2, int(round(src_w * scale)) // 2 * 2)
-        out_h = max(2, int(round(src_h * scale)) // 2 * 2)
+        out_w, out_h = compute_render_dimensions(src_w, src_h, max_dimension=output_max_width)
+        logger.info(
+            "Rendering annotated video src=%dx%d out=%dx%d fps=%.2f->%.2f stride=%d est_frames=%d timeout=%.0fs",
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            safe_source_fps,
+            out_fps,
+            frame_stride,
+            estimated_total_frames,
+            total_budget,
+        )
 
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(raw_mp4), fourcc, out_fps, (out_w, out_h))
         if not writer.isOpened():
-            raise RuntimeError("OpenCV VideoWriter failed to initialize MP4 encoder.")
+            raise VideoRenderError("OpenCV VideoWriter failed to initialize MP4 encoder.")
 
         frame_idx = 0
+        written_frames = 0
+        last_hb_ts = time.monotonic()
+        last_progress_frac = 0.0
+
         while True:
+            if frame_idx % 4 == 0:
+                _check_cancel_and_timeout()
+
             should_write = (frame_idx % frame_stride == 0)
             is_best_thumb = (best_frame_index is not None and frame_idx == best_frame_index)
             if not should_write and not is_best_thumb:
@@ -466,6 +553,7 @@ def render_annotated_video(
 
             if should_write:
                 writer.write(annotated)
+                written_frames += 1
 
             if is_best_thumb and not thumb_written:
                 cv2.imwrite(str(thumb_path), annotated)
@@ -474,25 +562,71 @@ def render_annotated_video(
                 fallback_thumb_frame = annotated
 
             frame_idx += 1
+
+            # Emit intermediate rendering progress (0.05..0.55 of rendering stage) and heartbeat
+            now_m = time.monotonic()
+            frame_frac = min(1.0, frame_idx / float(estimated_total_frames))
+            stage_frac = 0.05 + 0.50 * frame_frac
+            if progress_callback is not None and (stage_frac - last_progress_frac >= 0.08 or frame_idx == 1):
+                progress_callback(stage_frac)
+                last_progress_frac = stage_frac
+            if heartbeat_callback is not None and (now_m - last_hb_ts) >= hb_interval:
+                heartbeat_callback()
+                last_hb_ts = now_m
+
+        if written_frames <= 0:
+            raise VideoRenderError("Annotated video renderer wrote zero output frames.")
     finally:
         if writer is not None:
             writer.release()
         cap.release()
 
+    _check_cancel_and_timeout()
+
     if not thumb_written and fallback_thumb_frame is not None:
         cv2.imwrite(str(thumb_path), fallback_thumb_frame)
         thumb_written = thumb_path.is_file()
 
-    if not raw_mp4.is_file() or raw_mp4.stat().st_size == 0:
-        raise RuntimeError("Annotated video writer produced an empty file.")
+    validate_rendered_video_file(raw_mp4, min_bytes=128, require_mp4_header=False)
+    if progress_callback is not None:
+        progress_callback(0.60)
 
-    if _transcode_to_h264_faststart(raw_mp4, h264_mp4):
+    remaining_budget = max(5.0, total_budget - (time.monotonic() - render_started))
+
+    def _ffmpeg_hb(_elapsed: float) -> None:
+        if heartbeat_callback is not None:
+            heartbeat_callback()
+        if progress_callback is not None:
+            # Gradually nudge progress from 0.65 -> 0.92 while FFmpeg encodes
+            frac = min(0.92, 0.65 + 0.27 * min(1.0, _elapsed / max(5.0, remaining_budget * 0.5)))
+            progress_callback(frac)
+
+    transcoded = _transcode_to_h264_faststart(
+        raw_mp4,
+        h264_mp4,
+        allowed_dir=output_dir,
+        timeout_seconds=remaining_budget,
+        threads=ffmpeg_threads,
+        cancel_handle=cancel_handle,
+        heartbeat_callback=_ffmpeg_hb,
+        heartbeat_interval_seconds=min(hb_interval, 5.0),
+        terminate_timeout_seconds=terminate_timeout_seconds,
+        external_cancel_check=external_cancel_check,
+    )
+
+    _check_cancel_and_timeout()
+
+    if transcoded:
         try:
             raw_mp4.unlink(missing_ok=True)
         except OSError:
             pass
+        if progress_callback is not None:
+            progress_callback(1.0)
         return h264_mp4, "video/mp4", (thumb_path if thumb_written else None)
 
+    if progress_callback is not None:
+        progress_callback(1.0)
     return raw_mp4, "video/mp4", (thumb_path if thumb_written else None)
 
 
@@ -515,6 +649,11 @@ def _crop_pil_from_bbox(pil_img: Image.Image, bbox: dict[str, Any]) -> Image.Ima
     return pil_img.crop((x0, y0, x1, y1)).copy()
 
 
+def _default_worker_id() -> str:
+    host = socket.gethostname()[:24]
+    return f"wicps-vid-{host}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
 def process_video_detection_job(
     job_id: uuid.UUID,
     *,
@@ -523,42 +662,196 @@ def process_video_detection_job(
     storage: ObjectStorageBackend | None = None,
     pipeline: AnimalDetectionPipeline | None = None,
     reid_extractor: MegaDescriptorExtractor | None = None,
+    worker_id: str | None = None,
+    expected_attempt: int | None = None,
+    cancel_handle: JobExecutionHandle | None = None,
+    registry: ActiveVideoJobRegistry | None = None,
 ) -> None:
-    """Executes the full video detection, ByteTrack tracking, unified Animal Re-ID, DB persistence, and rendering workflow.
+    """Executes the full video detection, ByteTrack tracking, unified Animal Re-ID,
+    annotated video rendering, storage upload, and atomic DB persistence workflow.
 
-    Designed to run safely in a background worker thread with isolated DB session & temp workspace.
+    Production reliability guarantees:
+    - Worker lease (``worker_id`` + ``execution_attempt``) prevents duplicate execution.
+    - Periodic background heartbeat thread updates ``last_heartbeat_at`` and polls DB
+      for cross-process ``cancel_requested`` signals.
+    - Cooperative cancellation checkpoints before/during every stage + FFmpeg subprocess
+      process-group termination.
+    - Monotonic stage-weighted progress updates (never hits 100% before output validation & upload).
+    - Atomic guarded completion commit ensures a cancelled job can NEVER be marked completed.
+    - ``try/finally`` guaranteed cleanup of temporary files, partial storage artifacts, and handles.
     """
     cfg = settings or get_settings()
     store = storage or get_storage_backend()
     cv_pipeline = pipeline or get_animal_detection_pipeline(cfg)
+    active_worker_id = worker_id or _default_worker_id()
     started_perf = time.perf_counter()
+    job_id_str = str(job_id)
+
+    current_attempt = int(expected_attempt or 1)
+    current_progress = 0
+    progress_lock = threading.Lock()
+    uploaded_temp_keys: list[str] = []
+    handle: JobExecutionHandle | None = cancel_handle
+    registered_in_registry = False
+    heartbeat_stop = threading.Event()
+    heartbeat_thread: threading.Thread | None = None
+    last_db_cancel_poll = 0.0
+
+    def _cleanup_unfinalized_uploads() -> None:
+        while uploaded_temp_keys:
+            key = uploaded_temp_keys.pop()
+            try:
+                store.delete_object(key)
+            except Exception:
+                logger.debug("Best-effort cleanup failed for partial key=%s", key, exc_info=True)
+
+    def _poll_db_cancel_requested(*, force: bool = False) -> bool:
+        nonlocal last_db_cancel_poll
+        now_m = time.monotonic()
+        if not force and (now_m - last_db_cancel_poll) < 0.75:
+            return bool(handle is not None and handle.is_cancelled())
+        last_db_cancel_poll = now_m
+        try:
+            with session_factory() as check_db:
+                row = check_db.get(VideoDetectionJob, job_id)
+                if row is None or row.is_deleted:
+                    if handle is not None:
+                        handle.request_cancel(
+                            "Job deleted while running",
+                            terminate_timeout_seconds=cfg.video_job_cancel_terminate_timeout_seconds,
+                        )
+                    return True
+                if int(row.execution_attempt or 1) != current_attempt:
+                    if handle is not None:
+                        handle.request_cancel(
+                            "Superseded by a newer execution attempt",
+                            terminate_timeout_seconds=cfg.video_job_cancel_terminate_timeout_seconds,
+                        )
+                    return True
+                if (row.status or "").strip().lower() in {STATUS_CANCEL_REQUESTED, STATUS_CANCELLED}:
+                    if handle is not None:
+                        handle.request_cancel(
+                            row.cancellation_reason or "Cancelled by user",
+                            terminate_timeout_seconds=cfg.video_job_cancel_terminate_timeout_seconds,
+                        )
+                    return True
+        except Exception:
+            logger.debug("DB cancellation poll error for job=%s", job_id, exc_info=True)
+        return bool(handle is not None and handle.is_cancelled())
+
+    def _check_cancelled(*, force_db: bool = False) -> None:
+        if handle is not None and handle.is_cancelled():
+            raise VideoJobCancelledError(handle.cancel_reason)
+        if _poll_db_cancel_requested(force=force_db):
+            reason = handle.cancel_reason if handle is not None else "Cancelled by user"
+            raise VideoJobCancelledError(reason)
+
+    def _touch_heartbeat() -> None:
+        now_utc = datetime.now(timezone.utc)
+        try:
+            with session_factory() as hb_db:
+                row = hb_db.get(VideoDetectionJob, job_id)
+                if row is None or row.is_deleted:
+                    if handle is not None:
+                        handle.request_cancel("Job removed during execution")
+                    return
+                if int(row.execution_attempt or 1) != current_attempt:
+                    return
+                status_lower = (row.status or "").strip().lower()
+                if status_lower in {STATUS_CANCEL_REQUESTED, STATUS_CANCELLED}:
+                    if handle is not None:
+                        handle.request_cancel(
+                            row.cancellation_reason or "Cancelled by user",
+                            terminate_timeout_seconds=cfg.video_job_cancel_terminate_timeout_seconds,
+                        )
+                    return
+                if status_lower == STATUS_PROCESSING and row.worker_id == active_worker_id:
+                    row.last_heartbeat_at = now_utc
+                    hb_db.commit()
+        except Exception:
+            logger.debug("Heartbeat update failed for video job=%s", job_id, exc_info=True)
 
     def _update_job_progress(
         *,
-        status_val: str | None = None,
-        progress: int | None = None,
-        stage: str | None = None,
+        stage: str,
+        fraction: float = 0.0,
+        explicit_progress: int | None = None,
         frames_processed: int | None = None,
         sampled_frames_count: int | None = None,
-        error_msg: str | None = None,
     ) -> None:
+        nonlocal current_progress
+        _check_cancelled(force_db=False)
+        with progress_lock:
+            if explicit_progress is not None:
+                target_pct = max(current_progress, max(0, min(99, int(explicit_progress))))
+            else:
+                target_pct = compute_stage_progress(
+                    stage,
+                    fraction,
+                    previous_progress=current_progress,
+                )
+            current_progress = target_pct
+        now_utc = datetime.now(timezone.utc)
+        values: dict[str, Any] = {
+            "progress_percent": target_pct,
+            "current_stage": stage,
+            "last_heartbeat_at": now_utc,
+            "last_progress_at": now_utc,
+            "updated_at": now_utc,
+        }
+        if frames_processed is not None:
+            values["frames_processed"] = int(frames_processed)
+        if sampled_frames_count is not None:
+            values["sampled_frames_count"] = int(sampled_frames_count)
+
         with session_factory() as db_sess:
-            row = db_sess.get(VideoDetectionJob, job_id)
-            if not row:
-                return
-            if status_val is not None:
-                row.status = status_val
-            if progress is not None:
-                row.progress_percent = max(0, min(100, int(progress)))
-            if stage is not None:
-                row.current_stage = stage
-            if frames_processed is not None:
-                row.frames_processed = int(frames_processed)
-            if sampled_frames_count is not None:
-                row.sampled_frames_count = int(sampled_frames_count)
-            if error_msg is not None:
-                row.error_message = error_msg[:500]
+            res = db_sess.execute(
+                update(VideoDetectionJob)
+                .where(
+                    VideoDetectionJob.id == job_id,
+                    VideoDetectionJob.execution_attempt == current_attempt,
+                    VideoDetectionJob.worker_id == active_worker_id,
+                    VideoDetectionJob.status == STATUS_PROCESSING,
+                )
+                .values(**values)
+            )
             db_sess.commit()
+            if res.rowcount == 0:
+                # Re-check whether cancellation took ownership
+                _check_cancelled(force_db=True)
+
+    def _finalize_cancelled(reason: str | None) -> None:
+        _cleanup_unfinalized_uploads()
+        clean_reason = (reason or "Cancelled by user").strip()[:255]
+        now_utc = datetime.now(timezone.utc)
+        duration_ms = max(1, int(round((time.perf_counter() - started_perf) * 1000)))
+        try:
+            with session_factory() as db:
+                job = db.get(VideoDetectionJob, job_id)
+                if not job or int(job.execution_attempt or 1) != current_attempt:
+                    return
+                if (job.status or "").strip().lower() == STATUS_COMPLETED:
+                    return
+                job.status = STATUS_CANCELLED
+                job.current_stage = "cancelled"
+                job.cancellation_requested_at = job.cancellation_requested_at or now_utc
+                job.cancelled_at = now_utc
+                job.cancellation_reason = job.cancellation_reason or clean_reason
+                job.error_message = None
+                job.completed_at = now_utc
+                job.last_heartbeat_at = now_utc
+                job.processing_duration_ms = duration_ms
+                db.commit()
+            logger.info(
+                "Cancelled video detection job=%s attempt=%d worker=%s reason=%s duration_ms=%d",
+                job_id,
+                current_attempt,
+                active_worker_id,
+                clean_reason,
+                duration_ms,
+            )
+        except Exception:
+            logger.exception("Failed to persist cancelled status for video job=%s", job_id)
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix=f"wicps_vid_{job_id.hex[:8]}_")
     tmp_dir = Path(tmp_dir_obj.name)
@@ -566,9 +859,69 @@ def process_video_detection_job(
     best_track_crops: dict[int, tuple[float, Image.Image, int, float]] = {}
 
     try:
+        # Step 1: Atomically inspect & claim worker lease
         with session_factory() as db:
             job = db.get(VideoDetectionJob, job_id)
             if not job or job.is_deleted:
+                return
+            current_status = (job.status or "").strip().lower()
+            current_attempt = int(job.execution_attempt or 1)
+            if expected_attempt is not None and current_attempt != int(expected_attempt):
+                logger.info(
+                    "Skipping stale execution for video job=%s expected_attempt=%d current_attempt=%d",
+                    job_id,
+                    expected_attempt,
+                    current_attempt,
+                )
+                return
+            if is_terminal_status(current_status):
+                return
+            if current_status == STATUS_CANCEL_REQUESTED:
+                now_utc = datetime.now(timezone.utc)
+                job.status = STATUS_CANCELLED
+                job.current_stage = "cancelled"
+                job.cancelled_at = now_utc
+                job.completed_at = now_utc
+                job.last_heartbeat_at = now_utc
+                db.commit()
+                return
+
+            now_utc = datetime.now(timezone.utc)
+            claim = db.execute(
+                update(VideoDetectionJob)
+                .where(
+                    VideoDetectionJob.id == job_id,
+                    VideoDetectionJob.execution_attempt == current_attempt,
+                    VideoDetectionJob.status.in_([STATUS_QUEUED, STATUS_PROCESSING]),
+                    VideoDetectionJob.is_deleted.is_(False),
+                )
+                .values(
+                    status=STATUS_PROCESSING,
+                    current_stage="loading_video",
+                    progress_percent=4,
+                    error_message=None,
+                    started_at=now_utc,
+                    completed_at=None,
+                    cancelled_at=None,
+                    cancellation_requested_at=None,
+                    cancellation_reason=None,
+                    worker_id=active_worker_id,
+                    last_heartbeat_at=now_utc,
+                    last_progress_at=now_utc,
+                    frames_processed=0,
+                    updated_at=now_utc,
+                )
+            )
+            if claim.rowcount == 0:
+                db.rollback()
+                return
+            # Clear prior events if this is a retry
+            db.execute(delete(VideoDetectionEvent).where(VideoDetectionEvent.job_id == job_id))
+            db.commit()
+
+            # Re-read metadata snapshot
+            job = db.get(VideoDetectionJob, job_id)
+            if not job:
                 return
             source_key = job.source_video_object_key
             source_filename = job.source_filename
@@ -583,21 +936,48 @@ def process_video_detection_job(
             job_location_name = job.location_name
             job_latitude = job.latitude
             job_longitude = job.longitude
+            current_progress = 4
 
-            job.status = "processing"
-            job.current_stage = "loading_video"
-            job.progress_percent = 5
-            job.error_message = None
-            job.started_at = datetime.now(timezone.utc)
-            job.frames_processed = 0
-            # Clear prior events if this is a retry (existing Re-ID embeddings/matches stay deduplicated via source_dedup_key)
-            db.execute(delete(VideoDetectionEvent).where(VideoDetectionEvent.job_id == job_id))
-            db.commit()
+        if registry is not None:
+            if handle is None:
+                handle = registry.register(job_id_str, current_attempt, active_worker_id)
+            else:
+                # Ensure handle is registered under this job_id
+                existing_h = registry.get(job_id_str)
+                if existing_h is None:
+                    handle = registry.register(job_id_str, current_attempt, active_worker_id)
+            registered_in_registry = True
+        elif handle is None:
+            handle = JobExecutionHandle(
+                job_id=job_id_str,
+                execution_attempt=current_attempt,
+                worker_id=active_worker_id,
+            )
 
+        # Start periodic heartbeat thread
+        hb_interval_s = max(1.0, float(cfg.video_job_heartbeat_interval_seconds))
+
+        def _heartbeat_loop() -> None:
+            while not heartbeat_stop.wait(timeout=min(hb_interval_s, 5.0)):
+                _touch_heartbeat()
+
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"wicps-vid-hb-{job_id.hex[:8]}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
+
+        _check_cancelled(force_db=True)
+
+        # Step 2: Download source video into isolated temp workspace
         ext = Path(source_filename).suffix.lower() or ".mp4"
         local_source_path = tmp_dir / f"source{ext}"
         store.download_to_file(source_key, local_source_path)
 
+        _check_cancelled(force_db=True)
+
+        # Step 3: Compute frame sampling plan
         sampled_indices = compute_sampled_frame_indices(
             total_frames=total_frames,
             source_fps=source_fps,
@@ -608,8 +988,8 @@ def process_video_detection_job(
         total_sampled = max(1, len(sampled_indices))
 
         _update_job_progress(
-            progress=12,
-            stage="extracting_and_detecting",
+            stage="sampling_frames",
+            fraction=0.5,
             sampled_frames_count=len(sampled_indices),
             frames_processed=0,
         )
@@ -622,7 +1002,6 @@ def process_video_detection_job(
         )
 
         batch_size = max(1, int(cfg.video_detection_batch_size))
-        # Bounded frame queue: holds at most `batch_size` RGB frames in memory at once
         frame_queue: deque[tuple[int, float, Image.Image]] = deque(maxlen=batch_size)
         events_by_frame: dict[int, list[TrackedDetectionEvent]] = {}
         all_events: list[TrackedDetectionEvent] = []
@@ -630,10 +1009,19 @@ def process_video_detection_job(
         detector_model_name = getattr(cv_pipeline, "detector_model_name", "MegaDetector v5a")
         classifier_model_name = getattr(cv_pipeline, "classifier_model_name", "Google SpeciesNet")
 
+        def _close_frame_queue() -> None:
+            while frame_queue:
+                _f, _t, img = frame_queue.popleft()
+                try:
+                    img.close()
+                except Exception:
+                    pass
+
         def _flush_batch() -> None:
             nonlocal processed_count, detector_model_name, classifier_model_name
             if not frame_queue:
                 return
+            _check_cancelled(force_db=False)
             batch_items = list(frame_queue)
             frame_queue.clear()
 
@@ -641,22 +1029,32 @@ def process_video_detection_job(
                 (f"{source_key}#frame={f_idx}", pil_img)
                 for f_idx, _ts, pil_img in batch_items
             ]
-            if hasattr(cv_pipeline, "analyze_image_batch"):
-                batch_outputs = cv_pipeline.analyze_image_batch(
-                    infer_inputs,
-                    country_code=country_code,
-                    admin1_region=admin1_region,
-                )
-            else:
-                batch_outputs = [
-                    cv_pipeline.analyze_image(
-                        pil_img,
-                        image_key=img_key,
+            try:
+                if hasattr(cv_pipeline, "analyze_image_batch"):
+                    batch_outputs = cv_pipeline.analyze_image_batch(
+                        infer_inputs,
                         country_code=country_code,
                         admin1_region=admin1_region,
                     )
-                    for img_key, pil_img in infer_inputs
-                ]
+                else:
+                    batch_outputs = [
+                        cv_pipeline.analyze_image(
+                            pil_img,
+                            image_key=img_key,
+                            country_code=country_code,
+                            admin1_region=admin1_region,
+                        )
+                        for img_key, pil_img in infer_inputs
+                    ]
+            except Exception:
+                for _f_idx, _ts, pil_img in batch_items:
+                    try:
+                        pil_img.close()
+                    except Exception:
+                        pass
+                raise
+
+            _check_cancelled(force_db=False)
 
             for (f_idx, ts, pil_img), analysis in zip(batch_items, batch_outputs):
                 try:
@@ -673,7 +1071,6 @@ def process_video_detection_job(
                     events_by_frame[f_idx] = frame_events
                     all_events.extend(frame_events)
 
-                    # Track-level best crop selection: retain strictly 1 best crop per track_id in memory
                     for ev in frame_events:
                         if ev.category != "animal":
                             continue
@@ -698,14 +1095,13 @@ def process_video_detection_job(
                 finally:
                     pil_img.close()
 
-            # Map inference progress smoothly to 15% .. 70%
-            pct = 15 + int(round((processed_count / total_sampled) * 55))
             _update_job_progress(
-                progress=min(70, pct),
-                stage="running_detection_and_tracking",
+                stage="detecting_animals",
+                fraction=processed_count / float(total_sampled),
                 frames_processed=processed_count,
             )
 
+        # Step 4: Frame extraction + batched detection
         cap = cv2.VideoCapture(str(local_source_path))
         try:
             if not cap.isOpened():
@@ -714,6 +1110,8 @@ def process_video_detection_job(
             max_target_frame = max(sampled_indices) if sampled_indices else 0
             frame_idx = 0
             while frame_idx <= max_target_frame:
+                if frame_idx % 8 == 0:
+                    _check_cancelled(force_db=False)
                 if frame_idx not in sampled_set:
                     if not cap.grab():
                         break
@@ -736,17 +1134,25 @@ def process_video_detection_job(
 
             _flush_batch()
         finally:
+            _close_frame_queue()
             cap.release()
 
-        tracks_summary, species_summary = tracker.finalize()
+        _check_cancelled(force_db=True)
 
-        # Track-level Unified Animal Identity Resolution (1 Re-ID resolution per unique animal track)
+        # Step 5: Finalize ByteTrack trajectories
+        _update_job_progress(stage="tracking_animals", fraction=0.5)
+        tracks_summary, species_summary = tracker.finalize()
+        _update_job_progress(stage="tracking_animals", fraction=1.0)
+
+        _check_cancelled(force_db=True)
+
+        # Step 6: Track-level Unified Animal Identity Resolution
         track_identity_map: dict[int, ResolvedIdentityOutcome] = {}
         track_animal_codes: dict[int, str] = {}
         date_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         if cfg.megadescriptor_enabled and tracks_summary:
-            _update_job_progress(progress=74, stage="matching_animal_identities")
+            _update_job_progress(stage="matching_animal_identities", fraction=0.1)
             extractor = reid_extractor
             if extractor is None:
                 try:
@@ -760,10 +1166,10 @@ def process_video_detection_job(
                     extractor = None
 
             if extractor is not None:
+                animal_tracks = [t for t in tracks_summary if t.get("category") == "animal"]
                 with session_factory() as reid_db:
-                    for track in tracks_summary:
-                        if track.get("category") != "animal":
-                            continue
+                    for idx_t, track in enumerate(animal_tracks):
+                        _check_cancelled(force_db=False)
                         tid = int(track["track_id"])
                         crop_entry = best_track_crops.get(tid)
                         if crop_entry is None:
@@ -805,7 +1211,13 @@ def process_video_detection_job(
                                 tid,
                                 exc,
                             )
+                        _update_job_progress(
+                            stage="matching_animal_identities",
+                            fraction=(idx_t + 1) / float(max(1, len(animal_tracks))),
+                        )
                     reid_db.commit()
+
+        _check_cancelled(force_db=True)
 
         # Enrich tracks_summary with permanent Animal Identity & Re-ID decision metadata
         enriched_tracks_summary: list[dict[str, Any]] = []
@@ -857,10 +1269,16 @@ def process_video_detection_job(
 
         best_frame_idx: int | None = None
         if tracks_summary:
-            top_track = max(tracks_summary, key=lambda t: (t["category"] == "animal", t["max_confidence"]))
+            top_track = max(
+                tracks_summary, key=lambda t: (t["category"] == "animal", t["max_confidence"])
+            )
             best_frame_idx = int(top_track["best_frame_index"])
 
-        _update_job_progress(progress=78, stage="rendering_annotated_video")
+        # Step 7: Render annotated video with timeout, cancellation, and intermediate progress
+        _update_job_progress(stage="rendering_annotated_video", fraction=0.05)
+
+        def _render_progress(frac: float) -> None:
+            _update_job_progress(stage="rendering_annotated_video", fraction=frac)
 
         processed_file_path, processed_ct, thumb_path = render_annotated_video(
             source_video_path=local_source_path,
@@ -872,34 +1290,73 @@ def process_video_detection_job(
             output_max_width=cfg.video_detection_output_max_width,
             output_max_fps=cfg.video_detection_output_max_fps,
             track_animal_codes=track_animal_codes,
+            total_source_frames=total_frames,
+            render_timeout_seconds=cfg.video_render_timeout_seconds,
+            ffmpeg_threads=cfg.video_ffmpeg_threads,
+            cancel_handle=handle,
+            external_cancel_check=lambda: _poll_db_cancel_requested(force=False),
+            progress_callback=_render_progress,
+            heartbeat_callback=_touch_heartbeat,
+            heartbeat_interval_seconds=hb_interval_s,
+            terminate_timeout_seconds=cfg.video_job_cancel_terminate_timeout_seconds,
         )
 
-        _update_job_progress(progress=90, stage="uploading_processed_video")
+        # Verify output file before uploading
+        processed_size = validate_rendered_video_file(
+            processed_file_path,
+            min_bytes=128,
+            require_mp4_header=False,
+        )
+
+        _check_cancelled(force_db=True)
+
+        # Step 8: Upload validated output video & thumbnail
+        _update_job_progress(stage="uploading_output", fraction=0.1)
 
         processed_key = store.put_file(
             f"video-detections/{date_prefix}/{job_id}_annotated.mp4",
             processed_file_path,
             content_type=processed_ct,
         )
-        processed_size = int(processed_file_path.stat().st_size)
+        uploaded_temp_keys.append(processed_key)
+
+        _check_cancelled(force_db=True)
+        _update_job_progress(stage="uploading_output", fraction=0.6)
 
         thumb_key: str | None = None
-        if thumb_path and thumb_path.is_file():
+        if thumb_path and thumb_path.is_file() and thumb_path.stat().st_size > 0:
             thumb_key = store.put_file(
                 f"video-detections/{date_prefix}/{job_id}_thumb.jpg",
                 thumb_path,
                 content_type="image/jpeg",
             )
+            uploaded_temp_keys.append(thumb_key)
+
+        _check_cancelled(force_db=True)
+        _update_job_progress(stage="uploading_output", fraction=0.95)
 
         unique_animals_count = sum(1 for t in tracks_summary if t["category"] == "animal")
         primary_species = species_summary[0]["species_label"] if species_summary else None
         primary_confidence = species_summary[0]["max_confidence"] if species_summary else None
         duration_ms = max(1, int(round((time.perf_counter() - started_perf) * 1000)))
 
+        # Step 9: Atomic guarded completion commit — NEVER mark a cancelled job completed!
         with session_factory() as db:
             job = db.get(VideoDetectionJob, job_id)
-            if not job:
-                return
+            if not job or job.is_deleted:
+                raise VideoJobCancelledError("Job was deleted before completion")
+
+            status_now = (job.status or "").strip().lower()
+            if (
+                status_now in {STATUS_CANCEL_REQUESTED, STATUS_CANCELLED}
+                or (handle is not None and handle.is_cancelled())
+                or int(job.execution_attempt or 1) != current_attempt
+                or job.worker_id != active_worker_id
+            ):
+                raise VideoJobCancelledError(
+                    job.cancellation_reason
+                    or (handle.cancel_reason if handle is not None else "Cancelled before final commit")
+                )
 
             representative_event_by_track: dict[int, VideoDetectionEvent] = {}
             if reconciled_events:
@@ -931,7 +1388,9 @@ def process_video_detection_job(
                     )
                     event_rows.append(ev_row)
                     best_fidx_for_track = (
-                        best_track_crops[ev.track_id][2] if ev.track_id in best_track_crops else None
+                        best_track_crops[ev.track_id][2]
+                        if ev.track_id in best_track_crops
+                        else None
                     )
                     if ev.track_id not in representative_event_by_track or (
                         best_fidx_for_track is not None and ev.frame_index == best_fidx_for_track
@@ -940,7 +1399,6 @@ def process_video_detection_job(
                 db.add_all(event_rows)
                 db.flush()
 
-                # Back-link representative VideoDetectionEvent IDs onto AnimalEmbedding & ReidMatch
                 for tid, outcome in track_identity_map.items():
                     rep_ev = representative_event_by_track.get(tid)
                     if rep_ev is None:
@@ -952,33 +1410,57 @@ def process_video_detection_job(
                     if match_row is not None:
                         match_row.video_event_id = rep_ev.id
 
-            job.processed_video_object_key = processed_key
-            job.processed_content_type = processed_ct
-            job.processed_file_size_bytes = processed_size
-            job.thumbnail_object_key = thumb_key
-            job.sampled_frames_count = len(sampled_indices)
-            job.frames_processed = processed_count
-            job.total_detection_events = len(reconciled_events)
-            job.unique_tracks_count = len(tracks_summary)
-            job.unique_animals_count = unique_animals_count
-            job.primary_species = primary_species
-            job.primary_confidence = primary_confidence
-            job.species_summary = species_summary
-            job.tracks_summary = tracks_summary
-            job.detector_model = detector_model_name[:160]
-            job.classifier_model = classifier_model_name[:160]
-            job.tracker_name = tracker.tracker_name
-            job.processing_duration_ms = duration_ms
-            job.status = "completed"
-            job.progress_percent = 100
-            job.current_stage = "completed"
-            job.error_message = None
-            job.completed_at = datetime.now(timezone.utc)
+            now_utc = datetime.now(timezone.utc)
+            final_res = db.execute(
+                update(VideoDetectionJob)
+                .where(
+                    VideoDetectionJob.id == job_id,
+                    VideoDetectionJob.execution_attempt == current_attempt,
+                    VideoDetectionJob.worker_id == active_worker_id,
+                    VideoDetectionJob.status == STATUS_PROCESSING,
+                )
+                .values(
+                    processed_video_object_key=processed_key,
+                    processed_content_type=processed_ct,
+                    processed_file_size_bytes=processed_size,
+                    thumbnail_object_key=thumb_key,
+                    sampled_frames_count=len(sampled_indices),
+                    frames_processed=processed_count,
+                    total_detection_events=len(reconciled_events),
+                    unique_tracks_count=len(tracks_summary),
+                    unique_animals_count=unique_animals_count,
+                    primary_species=primary_species,
+                    primary_confidence=primary_confidence,
+                    species_summary=species_summary,
+                    tracks_summary=tracks_summary,
+                    detector_model=detector_model_name[:160],
+                    classifier_model=classifier_model_name[:160],
+                    tracker_name=tracker.tracker_name,
+                    processing_duration_ms=duration_ms,
+                    status=STATUS_COMPLETED,
+                    progress_percent=100,
+                    current_stage="completed",
+                    error_message=None,
+                    completed_at=now_utc,
+                    last_heartbeat_at=now_utc,
+                    last_progress_at=now_utc,
+                    updated_at=now_utc,
+                )
+            )
+            if final_res.rowcount == 0:
+                db.rollback()
+                raise VideoJobCancelledError(
+                    "Job status changed concurrently before completion commit"
+                )
             db.commit()
+            # Output keys are now durably owned by the completed job
+            uploaded_temp_keys.clear()
 
         logger.info(
-            "Completed video detection job=%s frames=%d events=%d unique_animals=%d reid_resolved=%d primary=%s duration_ms=%d",
+            "Completed video detection job=%s attempt=%d worker=%s frames=%d events=%d unique_animals=%d reid_resolved=%d primary=%s duration_ms=%d",
             job_id,
+            current_attempt,
+            active_worker_id,
             processed_count,
             len(reconciled_events),
             unique_animals_count,
@@ -987,23 +1469,50 @@ def process_video_detection_job(
             duration_ms,
         )
 
+    except VideoJobCancelledError as cancel_exc:
+        _finalize_cancelled(cancel_exc.reason)
+
     except Exception as exc:
-        logger.exception("Video detection job=%s failed: %s", job_id, exc)
+        # If cancellation triggered an error (e.g., killed FFmpeg subprocess), finalize as cancelled
+        if handle is not None and handle.is_cancelled():
+            _finalize_cancelled(handle.cancel_reason)
+            return
+
+        _cleanup_unfinalized_uploads()
+        logger.exception("Video detection job=%s attempt=%d failed: %s", job_id, current_attempt, exc)
         err_text = f"{type(exc).__name__}: {str(exc)}"
         duration_ms = max(1, int(round((time.perf_counter() - started_perf) * 1000)))
+        now_utc = datetime.now(timezone.utc)
         try:
             with session_factory() as db:
                 job = db.get(VideoDetectionJob, job_id)
-                if job:
-                    job.status = "failed"
-                    job.current_stage = "failed"
-                    job.error_message = err_text[:500]
-                    job.processing_duration_ms = duration_ms
-                    job.completed_at = datetime.now(timezone.utc)
+                if job and int(job.execution_attempt or 1) == current_attempt:
+                    status_now = (job.status or "").strip().lower()
+                    if status_now == STATUS_CANCEL_REQUESTED:
+                        job.status = STATUS_CANCELLED
+                        job.current_stage = "cancelled"
+                        job.cancelled_at = now_utc
+                        job.completed_at = now_utc
+                        job.last_heartbeat_at = now_utc
+                        job.processing_duration_ms = duration_ms
+                    elif status_now not in {STATUS_COMPLETED, STATUS_CANCELLED}:
+                        job.status = STATUS_FAILED
+                        job.current_stage = "failed"
+                        job.error_message = err_text[:500]
+                        job.processing_duration_ms = duration_ms
+                        job.completed_at = now_utc
+                        job.last_heartbeat_at = now_utc
                     db.commit()
         except Exception:
             logger.exception("Failed to persist failure status for video job=%s", job_id)
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None and heartbeat_thread.is_alive():
+            heartbeat_thread.join(timeout=2.0)
+        if registered_in_registry and registry is not None:
+            registry.unregister(job_id_str, handle)
+        elif handle is not None:
+            handle.mark_finished()
         for _score, crop_img, _fidx, _ts in best_track_crops.values():
             try:
                 crop_img.close()
@@ -1013,13 +1522,138 @@ def process_video_detection_job(
         tmp_dir_obj.cleanup()
 
 
-class VideoDetectionWorkerManager:
-    """Bounded thread pool for CPU-safe background video processing without blocking FastAPI."""
+def recover_stale_video_jobs(
+    session_factory: sessionmaker[Session] | Callable[[], Session] = SessionLocal,
+    *,
+    worker_manager: "VideoDetectionWorkerManager | None" = None,
+    settings: Settings | None = None,
+    startup_orphan_mode: bool = False,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Scan active ``processing`` / ``cancel_requested`` jobs and safely recover truly stalled or
+    orphaned jobs without ever interrupting legitimately heartbeating work.
+    """
+    cfg = settings or get_settings()
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
 
-    def __init__(self, max_workers: int = 1) -> None:
+    current_wid = worker_manager.worker_id if worker_manager is not None else None
+    scanned = 0
+    recovered_failed = 0
+    recovered_cancelled = 0
+
+    with session_factory() as db:
+        rows = (
+            db.execute(
+                select(VideoDetectionJob).where(
+                    VideoDetectionJob.is_deleted.is_(False),
+                    VideoDetectionJob.status.in_([STATUS_PROCESSING, STATUS_CANCEL_REQUESTED]),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for job in rows:
+            scanned += 1
+            is_local = (
+                worker_manager.is_job_active(str(job.id))
+                if worker_manager is not None
+                else False
+            )
+            decision = evaluate_job_staleness(
+                status=job.status,
+                last_heartbeat_at=job.last_heartbeat_at,
+                started_at=job.started_at,
+                updated_at=job.updated_at,
+                cancellation_requested_at=job.cancellation_requested_at,
+                worker_id=job.worker_id,
+                current_worker_id=current_wid,
+                is_locally_active=is_local,
+                now=now_utc,
+                stale_threshold_seconds=cfg.video_job_stale_threshold_seconds,
+                cancel_grace_seconds=max(
+                    15, int(cfg.video_job_cancel_terminate_timeout_seconds) * 3
+                ),
+                startup_orphan_mode=startup_orphan_mode,
+            )
+            if not decision.is_stale or decision.recommended_status is None:
+                continue
+
+            if decision.recommended_status == STATUS_CANCELLED:
+                res = db.execute(
+                    update(VideoDetectionJob)
+                    .where(
+                        VideoDetectionJob.id == job.id,
+                        VideoDetectionJob.execution_attempt == job.execution_attempt,
+                        VideoDetectionJob.status == STATUS_CANCEL_REQUESTED,
+                    )
+                    .values(
+                        status=STATUS_CANCELLED,
+                        current_stage="cancelled",
+                        cancelled_at=now_utc,
+                        completed_at=now_utc,
+                        cancellation_reason=(
+                            job.cancellation_reason or decision.reason or "Cancelled by watchdog"
+                        )[:255],
+                        updated_at=now_utc,
+                    )
+                )
+                if res.rowcount > 0:
+                    recovered_cancelled += 1
+                    logger.warning(
+                        "Watchdog finalized orphaned cancel_requested video job=%s age=%.1fs",
+                        job.id,
+                        decision.age_seconds,
+                    )
+            elif decision.recommended_status == STATUS_FAILED:
+                res = db.execute(
+                    update(VideoDetectionJob)
+                    .where(
+                        VideoDetectionJob.id == job.id,
+                        VideoDetectionJob.execution_attempt == job.execution_attempt,
+                        VideoDetectionJob.status == STATUS_PROCESSING,
+                    )
+                    .values(
+                        status=STATUS_FAILED,
+                        current_stage="failed",
+                        error_message=(decision.reason or "Video processing stalled")[:500],
+                        completed_at=now_utc,
+                        updated_at=now_utc,
+                    )
+                )
+                if res.rowcount > 0:
+                    recovered_failed += 1
+                    logger.warning(
+                        "Watchdog recovered stale video job=%s stage=%s progress=%d age=%.1fs -> failed",
+                        job.id,
+                        job.current_stage,
+                        job.progress_percent,
+                        decision.age_seconds,
+                    )
+        db.commit()
+
+    return {
+        "scanned": scanned,
+        "recovered_failed": recovered_failed,
+        "recovered_cancelled": recovered_cancelled,
+    }
+
+
+class VideoDetectionWorkerManager:
+    """Bounded thread pool with live per-job cancellation handles, process-group termination,
+    and periodic stuck-job watchdog recovery without blocking FastAPI requests.
+    """
+
+    def __init__(self, max_workers: int = 1, *, worker_id: str | None = None) -> None:
         self._max_workers = max(1, int(max_workers))
+        self.worker_id = worker_id or _default_worker_id()
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._registry = ActiveVideoJobRegistry()
+        self._pending_futures: dict[str, Future] = {}
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -1030,6 +1664,14 @@ class VideoDetectionWorkerManager:
                 )
             return self._executor
 
+    def is_job_active(self, job_id: uuid.UUID | str) -> bool:
+        key = str(job_id)
+        if self._registry.get(key) is not None:
+            return True
+        with self._lock:
+            fut = self._pending_futures.get(key)
+            return fut is not None and not fut.done()
+
     def submit_job(
         self,
         job_id: uuid.UUID,
@@ -1039,8 +1681,11 @@ class VideoDetectionWorkerManager:
         storage: ObjectStorageBackend | None = None,
         pipeline: AnimalDetectionPipeline | None = None,
         reid_extractor: MegaDescriptorExtractor | None = None,
+        expected_attempt: int | None = None,
     ) -> Future:
-        return self._get_executor().submit(
+        job_key = str(job_id)
+        executor = self._get_executor()
+        fut = executor.submit(
             process_video_detection_job,
             job_id,
             session_factory=session_factory,
@@ -1048,9 +1693,124 @@ class VideoDetectionWorkerManager:
             storage=storage,
             pipeline=pipeline,
             reid_extractor=reid_extractor,
+            worker_id=self.worker_id,
+            expected_attempt=expected_attempt,
+            registry=self._registry,
         )
+        with self._lock:
+            self._pending_futures[job_key] = fut
+
+        def _cleanup_future(_done_fut: Future) -> None:
+            with self._lock:
+                if self._pending_futures.get(job_key) is _done_fut:
+                    self._pending_futures.pop(job_key, None)
+
+        fut.add_done_callback(_cleanup_future)
+        return fut
+
+    def request_cancel(
+        self,
+        job_id: uuid.UUID | str,
+        *,
+        reason: str | None = None,
+        terminate_timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Request immediate cancellation of a queued or actively running job.
+
+        - If still queued in the ThreadPoolExecutor (not yet started), cancels the Future immediately.
+        - If currently executing, sets its ``JobExecutionHandle.cancel_event`` and terminates any
+          active child subprocesses (FFmpeg) belonging ONLY to that job.
+        """
+        job_key = str(job_id)
+        cancelled_queued_future = False
+        with self._lock:
+            fut = self._pending_futures.get(job_key)
+            if fut is not None and fut.cancel():
+                cancelled_queued_future = True
+                self._pending_futures.pop(job_key, None)
+
+        handle, terminated_pids = self._registry.request_cancel(
+            job_key,
+            reason=reason,
+            terminate_timeout_seconds=terminate_timeout_seconds,
+        )
+        return {
+            "cancelled_queued_future": cancelled_queued_future,
+            "was_active": handle is not None,
+            "terminated_pids": terminated_pids,
+            "handle": handle,
+        }
+
+    def start_watchdog(
+        self,
+        *,
+        session_factory: sessionmaker[Session] | Callable[[], Session] = SessionLocal,
+        settings: Settings | None = None,
+        run_startup_recovery: bool = True,
+    ) -> None:
+        cfg = settings or get_settings()
+        if run_startup_recovery:
+            try:
+                summary = recover_stale_video_jobs(
+                    session_factory,
+                    worker_manager=self,
+                    settings=cfg,
+                    startup_orphan_mode=True,
+                )
+                if summary["recovered_failed"] or summary["recovered_cancelled"]:
+                    logger.warning(
+                        "Startup video job recovery completed: scanned=%d recovered_failed=%d recovered_cancelled=%d",
+                        summary["scanned"],
+                        summary["recovered_failed"],
+                        summary["recovered_cancelled"],
+                    )
+            except Exception as exc:
+                logger.warning("Startup video job recovery skipped: %s", exc)
+
+        with self._lock:
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            self._watchdog_stop.clear()
+            interval_s = max(5.0, float(cfg.video_job_watchdog_interval_seconds))
+
+            def _watchdog_loop() -> None:
+                while not self._watchdog_stop.wait(timeout=interval_s):
+                    try:
+                        recover_stale_video_jobs(
+                            session_factory,
+                            worker_manager=self,
+                            settings=cfg,
+                            startup_orphan_mode=False,
+                        )
+                    except Exception as exc:
+                        logger.warning("Video job watchdog cycle error: %s", exc)
+
+            self._watchdog_thread = threading.Thread(
+                target=_watchdog_loop,
+                name="wicps-video-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def stop_watchdog(self, timeout: float = 5.0) -> None:
+        self._watchdog_stop.set()
+        with self._lock:
+            thread = self._watchdog_thread
+            self._watchdog_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.5, float(timeout)))
 
     def shutdown(self, wait: bool = False) -> None:
+        self.stop_watchdog(timeout=2.0)
+        for active_id in self._registry.active_job_ids():
+            try:
+                self._registry.request_cancel(
+                    active_id,
+                    reason="Server shutting down",
+                    terminate_timeout_seconds=3.0,
+                )
+            except Exception:
+                pass
         with self._lock:
             if self._executor is not None:
                 self._executor.shutdown(wait=wait)
@@ -1067,6 +1827,6 @@ def get_video_worker_manager(settings: Settings | None = None) -> VideoDetection
         if _default_worker_manager is None:
             cfg = settings or get_settings()
             _default_worker_manager = VideoDetectionWorkerManager(
-                max_workers=cfg.video_detection_max_workers
+                max_workers=cfg.effective_video_job_max_concurrency
             )
         return _default_worker_manager

@@ -5,10 +5,12 @@ import {
 } from '../utils/requestCoordinator';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Download,
   ExternalLink,
   Eye,
   Film,
@@ -24,6 +26,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  StopCircle,
   Target,
   Trash2,
   Upload,
@@ -37,18 +40,22 @@ import {
   VillageRiskProfile,
 } from '../types';
 import { apiBridge } from '../services/apiBridge';
-import { AuthenticatedUserProfile } from '../utils/authStorage';
+import { AuthenticatedUserProfile, getStoredAuthToken } from '../utils/authStorage';
 import {
   buildDeterministicUploadKey,
   formatReidDecisionBadge,
   validateLocationContextInputs,
 } from '../utils/animalIntelligence';
 import {
+  canCancelVideoJob,
+  canRetryVideoJob,
   formatProcessingStageLabel,
   formatVideoDuration,
   formatVideoFileSize,
   formatVideoTimestamp,
   getVideoStatusBadge,
+  isActiveVideoJobStatus,
+  shouldPollVideoJob,
   validateVideoUploadFile,
 } from '../utils/videoDetectionHelpers';
 import { AuthImage } from './AuthImage';
@@ -169,9 +176,12 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
     return () => window.clearTimeout(timer);
   }, [historySearch]);
 
-  // Delete confirmation modal state
+  // Cancel, retry, download, and delete confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<VideoDetectionJob | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [cancelTarget, setCancelTarget] = useState<VideoDetectionJob | null>(null);
+  const [cancellingJobIds, setCancellingJobIds] = useState<Record<string, boolean>>({});
+  const [isDownloadingAnnotated, setIsDownloadingAnnotated] = useState<boolean>(false);
 
   const canUpload =
     !currentUser || ['admin', 'operator', 'analyst'].includes((currentUser.role || '').toLowerCase());
@@ -264,9 +274,9 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
     fetchEventsForJob(activeJob.id, eventsPage);
   }, [activeJob?.id, activeJob?.status, eventsPage, fetchEventsForJob]);
 
-  // Poll active job status while queued or processing (non-overlapping, 429-aware backoff)
+  // Poll active job status while queued, processing, or cancel_requested (stops immediately on completed/failed/cancelled)
   useEffect(() => {
-    if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'processing')) {
+    if (!activeJob || !shouldPollVideoJob(activeJob.status)) {
       return;
     }
     const jobId = activeJob.id;
@@ -290,28 +300,38 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
         if (cancelled) return;
         rateLimitHits = 0;
 
-        setActiveJob((prev) =>
-          prev && prev.id === st.id
-            ? {
-                ...prev,
-                status: st.status,
-                progressPercent: st.progressPercent,
-                currentStage: st.currentStage,
-                framesProcessed: st.framesProcessed,
-                sampledFramesCount: st.sampledFramesCount,
-                uniqueTracksCount: st.uniqueTracksCount,
-                uniqueAnimalsCount: st.uniqueAnimalsCount,
-                totalDetectionEvents: st.totalDetectionEvents,
-                processingDurationMs: st.processingDurationMs,
-                processedVideoReady: st.processedVideoReady,
-                processedVideoUrl: st.processedVideoUrl ?? prev.processedVideoUrl,
-                errorMessage: st.errorMessage,
-                updatedAt: st.updatedAt,
-              }
-            : prev
-        );
+        const applyStatusUpdate = (jobItem: VideoDetectionJob): VideoDetectionJob => ({
+          ...jobItem,
+          status: st.status,
+          progressPercent: st.progressPercent,
+          currentStage: st.currentStage,
+          framesProcessed: st.framesProcessed,
+          sampledFramesCount: st.sampledFramesCount,
+          uniqueTracksCount: st.uniqueTracksCount,
+          uniqueAnimalsCount: st.uniqueAnimalsCount,
+          totalDetectionEvents: st.totalDetectionEvents,
+          processingDurationMs: st.processingDurationMs,
+          processedVideoReady: st.processedVideoReady,
+          processedVideoUrl: st.processedVideoUrl ?? jobItem.processedVideoUrl,
+          errorMessage: st.errorMessage,
+          startedAt: st.startedAt ?? jobItem.startedAt,
+          completedAt: st.completedAt ?? jobItem.completedAt,
+          cancellationRequestedAt:
+            st.cancellationRequestedAt ?? jobItem.cancellationRequestedAt,
+          cancelledAt: st.cancelledAt ?? jobItem.cancelledAt,
+          cancellationReason: st.cancellationReason ?? jobItem.cancellationReason,
+          lastHeartbeatAt: st.lastHeartbeatAt ?? jobItem.lastHeartbeatAt,
+          lastProgressAt: st.lastProgressAt ?? jobItem.lastProgressAt,
+          executionAttempt: st.executionAttempt ?? jobItem.executionAttempt,
+          canCancel: st.canCancel,
+          canRetry: st.canRetry,
+          updatedAt: st.updatedAt,
+        });
 
-        if (st.status === 'completed' || st.status === 'failed') {
+        setActiveJob((prev) => (prev && prev.id === st.id ? applyStatusUpdate(prev) : prev));
+        setJobs((prev) => prev.map((item) => (item.id === st.id ? applyStatusUpdate(item) : item)));
+
+        if (st.status === 'completed' || st.status === 'failed' || st.status === 'cancelled') {
           await fetchJobDetail(st.id);
           await fetchJobs(false);
           if (st.status === 'completed') {
@@ -320,10 +340,13 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                 st.uniqueAnimalsCount === 1 ? '' : 's'
               } across ${st.totalDetectionEvents} timestamped detections.`
             );
+          } else if (st.status === 'cancelled') {
+            setUploadNotice('Video processing was cancelled and stopped cleanly.');
           }
           return;
         }
-        scheduleNext(3000);
+        // Poll slightly faster while waiting for active cancellation to confirm
+        scheduleNext(st.status === 'cancel_requested' ? 1500 : 3000);
       } catch (err) {
         if (cancelled) return;
         const classified = classifyApiError(err);
@@ -343,7 +366,7 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
       }
     };
 
-    scheduleNext(3000);
+    scheduleNext(activeJob.status === 'cancel_requested' ? 1200 : 2500);
 
     return () => {
       cancelled = true;
@@ -463,19 +486,105 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
     }
   };
 
+  const handleConfirmCancelJob = async () => {
+    if (!cancelTarget) return;
+    const targetId = cancelTarget.id;
+    const targetName = cancelTarget.sourceFilename;
+    if (cancellingJobIds[targetId]) return;
+
+    setCancellingJobIds((prev) => ({ ...prev, [targetId]: true }));
+    setUploadError(null);
+    setUploadNotice(null);
+    try {
+      const res = await apiBridge.cancelVideoDetectionJob(
+        targetId,
+        'Cancelled by operator from Video Detection console'
+      );
+      const applyCancelResult = (item: VideoDetectionJob): VideoDetectionJob => ({
+        ...item,
+        status: res.status,
+        currentStage: res.currentStage,
+        progressPercent: res.progressPercent,
+        cancellationRequestedAt: res.cancellationRequestedAt ?? item.cancellationRequestedAt,
+        cancelledAt: res.cancelledAt ?? item.cancelledAt,
+        cancellationReason: res.cancellationReason ?? item.cancellationReason,
+        canCancel: false,
+        canRetry: res.status === 'cancelled',
+      });
+      setActiveJob((prev) => (prev && prev.id === targetId ? applyCancelResult(prev) : prev));
+      setJobs((prev) => prev.map((item) => (item.id === targetId ? applyCancelResult(item) : item)));
+      setCancelTarget(null);
+      setUploadNotice(
+        res.status === 'cancelled'
+          ? `Cancelled processing for "${targetName}".`
+          : `Cancellation requested for "${targetName}". Waiting for worker to stop...`
+      );
+      if (res.status === 'cancelled') {
+        await fetchJobDetail(targetId);
+      }
+      await fetchJobs(false);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : `Failed to cancel processing for "${targetName}".`
+      );
+      setCancelTarget(null);
+    } finally {
+      setCancellingJobIds((prev) => {
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+    }
+  };
+
   const handleRetryJob = async (job: VideoDetectionJob) => {
+    if (isRetrying) return;
     setIsRetrying(true);
     setUploadError(null);
     setUploadNotice(null);
     try {
       const retried = await apiBridge.retryVideoDetectionJob(job.id);
       setActiveJob(retried);
-      setUploadNotice(`Re-queued "${retried.sourceFilename}" for background analysis.`);
+      setUploadNotice(
+        `Re-queued "${retried.sourceFilename}" (attempt #${retried.executionAttempt}) for background analysis.`
+      );
       await fetchJobs(false);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Failed to retry video job.');
     } finally {
       setIsRetrying(false);
+    }
+  };
+
+  const handleDownloadAnnotatedVideo = async (job: VideoDetectionJob) => {
+    if (!job.processedVideoReady || !job.processedVideoUrl || isDownloadingAnnotated) return;
+    setIsDownloadingAnnotated(true);
+    setUploadError(null);
+    try {
+      const token = getStoredAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const res = await fetch(job.processedVideoUrl, { headers });
+      if (!res.ok) {
+        throw new Error(`Download failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `annotated_${job.sourceFilename.replace(/\.[^.]+$/, '')}.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Failed to download annotated video.'
+      );
+    } finally {
+      setIsDownloadingAnnotated(false);
     }
   };
 
@@ -550,8 +659,11 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
   }, [activeJob, videoVariant]);
 
   const isUploading = uploadPhase === 'uploading' || uploadPhase === 'queued';
-  const isJobRunning =
-    activeJob?.status === 'queued' || activeJob?.status === 'processing';
+  const isJobRunning = Boolean(activeJob && isActiveVideoJobStatus(activeJob.status));
+  const isActiveCancelling = Boolean(
+    activeJob &&
+      (activeJob.status === 'cancel_requested' || Boolean(cancellingJobIds[activeJob.id]))
+  );
 
   return (
     <div className="space-y-6">
@@ -926,41 +1038,83 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {activeJob.processedVideoReady && (
-                    <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5 text-[11px] font-bold">
+                    <>
+                      <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5 text-[11px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => setVideoVariant('processed')}
+                          className={`px-2.5 py-1 rounded-lg transition ${
+                            videoVariant === 'processed'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Annotated
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVideoVariant('source')}
+                          className={`px-2.5 py-1 rounded-lg transition ${
+                            videoVariant === 'source'
+                              ? 'bg-slate-700 text-white'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Original
+                        </button>
+                      </div>
+
                       <button
                         type="button"
-                        onClick={() => setVideoVariant('processed')}
-                        className={`px-2.5 py-1 rounded-lg transition ${
-                          videoVariant === 'processed'
-                            ? 'bg-emerald-600 text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
+                        onClick={() => void handleDownloadAnnotatedVideo(activeJob)}
+                        disabled={isDownloadingAnnotated}
+                        data-testid="download-annotated-video-button"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white text-xs font-bold transition"
                       >
-                        Annotated
+                        {isDownloadingAnnotated ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Download MP4</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setVideoVariant('source')}
-                        className={`px-2.5 py-1 rounded-lg transition ${
-                          videoVariant === 'source'
-                            ? 'bg-slate-700 text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        Original
-                      </button>
-                    </div>
+                    </>
                   )}
 
-                  {activeJob.status === 'failed' && canUpload && (
+                  {canCancelVideoJob(activeJob) && !isActiveCancelling && (
                     <button
                       type="button"
-                      onClick={() => handleRetryJob(activeJob)}
+                      onClick={() => setCancelTarget(activeJob)}
+                      data-testid="cancel-active-video-button"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600/90 hover:bg-red-500 text-white text-xs font-bold transition"
+                    >
+                      <StopCircle className="w-3.5 h-3.5" />
+                      <span>Cancel Processing</span>
+                    </button>
+                  )}
+
+                  {isActiveCancelling && (
+                    <button
+                      type="button"
+                      disabled
+                      data-testid="cancelling-active-video-button"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-950/90 border border-orange-700/70 text-orange-200 text-xs font-bold cursor-not-allowed"
+                    >
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Cancelling...</span>
+                    </button>
+                  )}
+
+                  {canRetryVideoJob(activeJob) && canUpload && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryJob(activeJob)}
                       disabled={isRetrying}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition"
+                      data-testid="retry-active-video-button"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white text-xs font-bold transition"
                     >
                       <RotateCcw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
-                      <span>Retry</span>
+                      <span>Retry Processing</span>
                     </button>
                   )}
                 </div>
@@ -968,24 +1122,84 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
 
               {/* Background Job Live Progress Banner */}
               {isJobRunning && (
-                <div className="bg-sky-950/40 border border-sky-700/60 rounded-xl p-4 space-y-2.5">
+                <div
+                  className={`rounded-xl p-4 space-y-2.5 border ${
+                    activeJob.status === 'cancel_requested'
+                      ? 'bg-orange-950/40 border-orange-700/60'
+                      : 'bg-sky-950/40 border-sky-700/60'
+                  }`}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-sky-200 flex items-center gap-2">
-                      <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                    <span
+                      className={`font-bold flex items-center gap-2 ${
+                        activeJob.status === 'cancel_requested'
+                          ? 'text-orange-200'
+                          : 'text-sky-200'
+                      }`}
+                    >
+                      <Loader2
+                        className={`w-4 h-4 animate-spin ${
+                          activeJob.status === 'cancel_requested'
+                            ? 'text-orange-400'
+                            : 'text-sky-400'
+                        }`}
+                      />
                       {formatProcessingStageLabel(activeJob.currentStage)}
                     </span>
-                    <span className="font-mono text-sky-300 font-bold">
-                      {activeJob.progressPercent}% ({activeJob.framesProcessed}/{activeJob.sampledFramesCount} frames)
+                    <span
+                      className={`font-mono font-bold ${
+                        activeJob.status === 'cancel_requested'
+                          ? 'text-orange-300'
+                          : 'text-sky-300'
+                      }`}
+                    >
+                      {activeJob.progressPercent}% ({activeJob.framesProcessed}/
+                      {activeJob.sampledFramesCount} frames)
                     </span>
                   </div>
                   <div className="w-full h-2.5 rounded-full bg-slate-900 overflow-hidden">
                     <div
-                      className="h-full bg-sky-500 transition-all duration-300"
+                      className={`h-full transition-all duration-300 ${
+                        activeJob.status === 'cancel_requested'
+                          ? 'bg-orange-500'
+                          : 'bg-sky-500'
+                      }`}
                       style={{ width: `${Math.max(4, activeJob.progressPercent)}%` }}
                     />
                   </div>
-                  <p className="text-[11px] text-slate-400">
-                    Processing runs in a bounded background worker so you can continue navigating WICPS while frames are analyzed.
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span>
+                      {activeJob.status === 'cancel_requested'
+                        ? 'Stopping active worker & FFmpeg subprocesses and cleaning temporary files...'
+                        : 'Processing runs in a bounded background worker with live heartbeats and timeout protection.'}
+                    </span>
+                    <span className="font-mono text-slate-400">
+                      Attempt #{activeJob.executionAttempt || 1} • Updated{' '}
+                      {formatCreatedAt(
+                        activeJob.lastHeartbeatAt ||
+                          activeJob.lastProgressAt ||
+                          activeJob.updatedAt
+                      )}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Cancelled Status Banner */}
+              {activeJob.status === 'cancelled' && (
+                <div className="bg-slate-950/70 border border-slate-700 rounded-xl p-4 space-y-1.5 text-xs">
+                  <div className="font-bold text-slate-200 flex items-center gap-2">
+                    <Ban className="w-4 h-4 text-slate-400" />
+                    <span>Video Processing Cancelled</span>
+                  </div>
+                  <p className="text-slate-300 text-[11px]">
+                    {activeJob.cancellationReason || 'Cancelled by user.'}{' '}
+                    {activeJob.cancelledAt
+                      ? `Stopped at ${formatCreatedAt(activeJob.cancelledAt)}.`
+                      : ''}
+                  </p>
+                  <p className="text-slate-400 text-[11px]">
+                    Temporary render artifacts were cleaned up. Original video remains available if you want to retry processing.
                   </p>
                 </div>
               )}
@@ -1522,6 +1736,8 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
               <option value="completed">Completed</option>
               <option value="processing">Processing</option>
               <option value="queued">Queued</option>
+              <option value="cancel_requested">Cancelling</option>
+              <option value="cancelled">Cancelled</option>
               <option value="failed">Failed</option>
             </select>
 
@@ -1607,15 +1823,34 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 font-mono">
-                      <span>
-                        {job.uniqueAnimalsCount} unique • {job.totalDetectionEvents} events
-                      </span>
-                      {job.primarySpecies && (
-                        <span className="text-emerald-300 truncate max-w-[160px]">
-                          {job.primarySpecies}
+                      {isActiveVideoJobStatus(job.status) ? (
+                        <span className="text-sky-300 truncate">
+                          {job.progressPercent}% • {formatProcessingStageLabel(job.currentStage)}
                         </span>
+                      ) : (
+                        <>
+                          <span>
+                            {job.uniqueAnimalsCount} unique • {job.totalDetectionEvents} events
+                          </span>
+                          {job.primarySpecies && (
+                            <span className="text-emerald-300 truncate max-w-[160px]">
+                              {job.primarySpecies}
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
+
+                    {isActiveVideoJobStatus(job.status) && (
+                      <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            job.status === 'cancel_requested' ? 'bg-orange-500' : 'bg-sky-500'
+                          }`}
+                          style={{ width: `${Math.max(4, job.progressPercent)}%` }}
+                        />
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span className="text-[10px] text-slate-500 font-mono">
@@ -1630,11 +1865,34 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                           <Eye className="w-3 h-3" />
                           <span>Inspect</span>
                         </button>
-                        {job.status === 'failed' && canUpload && (
+                        {canCancelVideoJob(job) && !cancellingJobIds[job.id] && (
                           <button
                             type="button"
-                            onClick={() => handleRetryJob(job)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-700/70 text-[10px] font-semibold text-amber-200"
+                            onClick={() => setCancelTarget(job)}
+                            data-testid={`cancel-video-job-${job.id}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-700/70 text-[10px] font-semibold text-red-200"
+                          >
+                            <StopCircle className="w-3 h-3" />
+                            <span>Cancel</span>
+                          </button>
+                        )}
+                        {(job.status === 'cancel_requested' || cancellingJobIds[job.id]) && (
+                          <button
+                            type="button"
+                            disabled
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-orange-950/80 border border-orange-700/70 text-[10px] font-semibold text-orange-200 cursor-not-allowed"
+                          >
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Cancelling</span>
+                          </button>
+                        )}
+                        {canRetryVideoJob(job) && canUpload && (
+                          <button
+                            type="button"
+                            disabled={isRetrying}
+                            onClick={() => void handleRetryJob(job)}
+                            data-testid={`retry-video-job-${job.id}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 disabled:opacity-50 border border-amber-700/70 text-[10px] font-semibold text-amber-200"
                           >
                             <RotateCcw className="w-3 h-3" />
                             <span>Retry</span>
@@ -1694,6 +1952,60 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Cancel Processing Confirmation Modal */}
+      {cancelTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-video-modal-title"
+          data-testid="cancel-video-modal"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-orange-950 border border-orange-800 flex items-center justify-center text-orange-400 shrink-0">
+                <StopCircle className="w-4 h-4" />
+              </div>
+              <div className="space-y-1">
+                <h3 id="cancel-video-modal-title" className="text-sm font-black text-white">
+                  Cancel Video Processing?
+                </h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Stop active processing for{' '}
+                  <strong className="text-slate-200">{cancelTarget.sourceFilename}</strong> (currently{' '}
+                  {cancelTarget.progressPercent}% — {formatProcessingStageLabel(cancelTarget.currentStage)})?
+                </p>
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 text-xs text-slate-300 leading-relaxed">
+              The background worker and any active FFmpeg rendering subprocess for this job will be terminated cleanly. Partial temporary outputs will be deleted, while your original upload remains available for retry.
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(cancellingJobIds[cancelTarget.id])}
+                onClick={() => setCancelTarget(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Keep Processing
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(cancellingJobIds[cancelTarget.id])}
+                onClick={() => void handleConfirmCancelJob()}
+                data-testid="confirm-cancel-video-button"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-60 text-xs font-bold text-white"
+              >
+                {cancellingJobIds[cancelTarget.id] && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>Confirm Cancel</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete Confirmation Modal */}
       {deleteTarget && (

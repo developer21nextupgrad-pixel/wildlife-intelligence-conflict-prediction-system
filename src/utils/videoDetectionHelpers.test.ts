@@ -2,13 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  canCancelVideoJob,
+  canRetryVideoJob,
   formatProcessingStageLabel,
   formatVideoDuration,
   formatVideoFileSize,
   formatVideoTimestamp,
   getVideoStatusBadge,
+  isActiveVideoJobStatus,
+  isTerminalVideoJobStatus,
   mapVideoJobFromApi,
+  mapVideoStatusFromApi,
   resolveVideoApiMediaUrl,
+  shouldPollVideoJob,
   validateVideoUploadFile,
 } from './videoDetectionHelpers';
 
@@ -59,10 +65,48 @@ test('time and file size formatters format cleanly', () => {
   assert.equal(formatVideoFileSize(5 * 1024 * 1024), '5.00 MB');
 });
 
-test('stage labels, status badges, and media URLs resolve accurately', () => {
+test('stage labels, status badges, polling rules, and media URLs resolve accurately', () => {
   assert.match(formatProcessingStageLabel('extracting_and_detecting'), /ByteTrack/i);
+  assert.match(formatProcessingStageLabel('rendering_annotated_video'), /Rendering annotated/i);
+  assert.match(formatProcessingStageLabel('uploading_output'), /Uploading validated/i);
+  assert.match(formatProcessingStageLabel('cancel_requested'), /Stopping active/i);
   assert.equal(getVideoStatusBadge('completed').label, 'Completed');
   assert.equal(getVideoStatusBadge('failed').label, 'Failed');
+  assert.equal(getVideoStatusBadge('cancel_requested').label, 'Cancelling...');
+  assert.equal(getVideoStatusBadge('cancelled').label, 'Cancelled');
+
+  assert.equal(isActiveVideoJobStatus('queued'), true);
+  assert.equal(isActiveVideoJobStatus('processing'), true);
+  assert.equal(isActiveVideoJobStatus('cancel_requested'), true);
+  assert.equal(isActiveVideoJobStatus('cancelled'), false);
+  assert.equal(isActiveVideoJobStatus('completed'), false);
+  assert.equal(isActiveVideoJobStatus('failed'), false);
+
+  assert.equal(isTerminalVideoJobStatus('completed'), true);
+  assert.equal(isTerminalVideoJobStatus('failed'), true);
+  assert.equal(isTerminalVideoJobStatus('cancelled'), true);
+  assert.equal(isTerminalVideoJobStatus('cancel_requested'), false);
+
+  // Polling stays active during cancel_requested until backend confirms cancelled, then stops
+  assert.equal(shouldPollVideoJob('queued'), true);
+  assert.equal(shouldPollVideoJob('processing'), true);
+  assert.equal(shouldPollVideoJob('cancel_requested'), true);
+  assert.equal(shouldPollVideoJob('cancelled'), false);
+  assert.equal(shouldPollVideoJob('completed'), false);
+  assert.equal(shouldPollVideoJob('failed'), false);
+
+  assert.equal(canCancelVideoJob({ status: 'queued', canCancel: true }), true);
+  assert.equal(canCancelVideoJob({ status: 'processing', canCancel: true }), true);
+  assert.equal(canCancelVideoJob({ status: 'cancel_requested', canCancel: true }), false);
+  assert.equal(canCancelVideoJob({ status: 'completed', canCancel: true }), false);
+  assert.equal(canCancelVideoJob({ status: 'processing', canCancel: false }), false);
+
+  assert.equal(canRetryVideoJob({ status: 'failed', canRetry: true }), true);
+  assert.equal(canRetryVideoJob({ status: 'cancelled', canRetry: true }), true);
+  assert.equal(canRetryVideoJob({ status: 'processing', canRetry: true }), false);
+  assert.equal(canRetryVideoJob({ status: 'completed', canRetry: true }), false);
+  assert.equal(canRetryVideoJob({ status: 'cancelled', canRetry: false }), false);
+
   assert.equal(
     resolveVideoApiMediaUrl(
       '/api/v1/detections/videos/123/video?variant=processed',
@@ -74,6 +118,41 @@ test('stage labels, status badges, and media URLs resolve accurately', () => {
     resolveVideoApiMediaUrl('/api/v1/detections/videos/123/thumbnail', '/api/v1'),
     '/api/v1/detections/videos/123/thumbnail'
   );
+});
+
+test('mapVideoStatusFromApi maps cancellation, heartbeat, and execution attempt metadata', () => {
+  const mapped = mapVideoStatusFromApi(
+    {
+      id: 'job-cancel-1',
+      status: 'cancelled',
+      progress_percent: 78,
+      current_stage: 'cancelled',
+      frames_processed: 12,
+      sampled_frames_count: 12,
+      unique_tracks_count: 1,
+      unique_animals_count: 1,
+      total_detection_events: 4,
+      processing_duration_ms: 9100,
+      processed_video_ready: false,
+      cancellation_requested_at: '2026-12-15T01:00:00Z',
+      cancelled_at: '2026-12-15T01:00:02Z',
+      cancellation_reason: 'Cancelled by user',
+      last_heartbeat_at: '2026-12-15T01:00:02Z',
+      last_progress_at: '2026-12-15T00:59:58Z',
+      execution_attempt: 2,
+      can_cancel: false,
+      can_retry: true,
+      updated_at: '2026-12-15T01:00:02Z',
+    },
+    '/api/v1'
+  );
+
+  assert.equal(mapped.status, 'cancelled');
+  assert.equal(mapped.cancelledAt, '2026-12-15T01:00:02Z');
+  assert.equal(mapped.cancellationReason, 'Cancelled by user');
+  assert.equal(mapped.executionAttempt, 2);
+  assert.equal(mapped.canCancel, false);
+  assert.equal(mapped.canRetry, true);
 });
 
 test('mapVideoJobFromApi maps snake_case backend response to typed VideoDetectionJob', () => {
@@ -99,6 +178,7 @@ test('mapVideoJobFromApi maps snake_case backend response to typed VideoDetectio
       status: 'completed',
       progress_percent: 100,
       current_stage: 'completed',
+      execution_attempt: 1,
       processing_duration_ms: 4200,
       total_detection_events: 12,
       unique_tracks_count: 2,
@@ -161,6 +241,8 @@ test('mapVideoJobFromApi maps snake_case backend response to typed VideoDetectio
       detector_model: 'MegaDetector v5a',
       classifier_model: 'Google SpeciesNet',
       tracker_name: 'ByteTrack (constant-velocity IoU + Hungarian)',
+      can_cancel: false,
+      can_retry: false,
       can_delete: true,
       is_deleted: false,
       created_at: '2026-12-06T12:00:00Z',
@@ -175,5 +257,8 @@ test('mapVideoJobFromApi maps snake_case backend response to typed VideoDetectio
   assert.deepEqual(mapped.speciesSummary[0].trackIds, [1, 2]);
   assert.equal(mapped.tracksSummary[0].bestTimestampSeconds, 1.0);
   assert.equal(mapped.events[0].isTrackFirstSeen, true);
+  assert.equal(mapped.executionAttempt, 1);
+  assert.equal(mapped.canCancel, false);
+  assert.equal(mapped.canRetry, false);
   assert.equal(mapped.canDelete, true);
 });

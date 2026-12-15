@@ -26,6 +26,22 @@ services:
         value: "true"
       - key: VIDEO_DETECTION_MAX_WORKERS
         value: "1"
+      - key: VIDEO_JOB_MAX_CONCURRENCY
+        value: "1"
+      - key: VIDEO_RENDER_TIMEOUT_SECONDS
+        value: "180"
+      - key: VIDEO_JOB_HEARTBEAT_INTERVAL_SECONDS
+        value: "10"
+      - key: VIDEO_JOB_STALE_THRESHOLD_SECONDS
+        value: "180"
+      - key: VIDEO_JOB_WATCHDOG_INTERVAL_SECONDS
+        value: "30"
+      - key: VIDEO_JOB_CANCEL_TERMINATE_TIMEOUT_SECONDS
+        value: "10"
+      - key: VIDEO_JOB_MAX_RETRIES
+        value: "3"
+      - key: VIDEO_FFMPEG_THREADS
+        value: "2"
       - key: VIDEO_DETECTION_BATCH_SIZE
         value: "4"
       - key: VIDEO_DETECTION_MAX_SAMPLED_FRAMES

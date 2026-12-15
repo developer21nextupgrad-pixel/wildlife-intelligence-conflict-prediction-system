@@ -7,6 +7,7 @@ import uuid
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     Form,
@@ -17,7 +18,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -32,6 +33,8 @@ from app.schemas.video_detection import (
     VideoDetectionJobListResponse,
     VideoDetectionJobResponse,
     VideoDetectionStatusResponse,
+    VideoJobCancelRequest,
+    VideoJobCancelResponse,
     VideoSpeciesSummaryItem,
     VideoTrackSummaryItem,
 )
@@ -53,6 +56,16 @@ from app.services.video_detection import (
     VideoValidationError,
     get_video_worker_manager,
     validate_and_probe_video_file,
+)
+from app.services.video_job_lifecycle import (
+    STATUS_CANCELLED,
+    STATUS_CANCEL_REQUESTED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_PROCESSING,
+    STATUS_QUEUED,
+    can_cancel_status,
+    can_retry_status,
 )
 from app.services.wildlife_intelligence import resolve_detection_context
 
@@ -96,6 +109,39 @@ def _can_delete_job(
     if "admin" in effective or "reviewer" in effective:
         return True
     return principal.user_id is not None and record.uploaded_by_user_id == principal.user_id
+
+
+def _can_manage_job(
+    record: VideoDetectionJob, principal: AuthenticatedPrincipal | None
+) -> bool:
+    """Owner, reviewer, or admin can cancel/retry a video job. Legacy ownerless rows allow operators."""
+    if principal is None:
+        return False
+    effective = principal.effective_roles
+    if "admin" in effective or "reviewer" in effective:
+        return True
+    if record.uploaded_by_user_id is None:
+        return True
+    return principal.user_id is not None and record.uploaded_by_user_id == principal.user_id
+
+
+def _can_cancel_job(
+    record: VideoDetectionJob, principal: AuthenticatedPrincipal | None
+) -> bool:
+    return _can_manage_job(record, principal) and can_cancel_status(record.status)
+
+
+def _can_retry_job(
+    record: VideoDetectionJob,
+    principal: AuthenticatedPrincipal | None,
+    settings: Settings,
+) -> bool:
+    if not _can_manage_job(record, principal):
+        return False
+    if not can_retry_status(record.status):
+        return False
+    max_attempts = 1 + max(0, int(settings.video_job_max_retries))
+    return int(record.execution_attempt or 1) < max_attempts
 
 
 def _event_to_response(ev: VideoDetectionEvent) -> VideoDetectionEventResponse:
@@ -180,6 +226,13 @@ def _job_to_response(
         error_message=record.error_message,
         started_at=record.started_at,
         completed_at=record.completed_at,
+        cancellation_requested_at=record.cancellation_requested_at,
+        cancelled_at=record.cancelled_at,
+        cancellation_reason=record.cancellation_reason,
+        last_heartbeat_at=record.last_heartbeat_at,
+        last_progress_at=record.last_progress_at,
+        worker_id=record.worker_id,
+        execution_attempt=int(record.execution_attempt or 1),
         processing_duration_ms=record.processing_duration_ms,
         total_detection_events=record.total_detection_events,
         unique_tracks_count=record.unique_tracks_count,
@@ -202,6 +255,8 @@ def _job_to_response(
         location_name=record.location_name,
         idempotency_key=record.idempotency_key,
         uploaded_by_user_id=record.uploaded_by_user_id,
+        can_cancel=_can_cancel_job(record, principal),
+        can_retry=_can_retry_job(record, principal, settings),
         can_delete=_can_delete_job(record, principal),
         is_deleted=record.is_deleted,
         created_at=record.created_at,
@@ -444,6 +499,7 @@ async def upload_video_for_detection(
         settings=settings,
         storage=storage,
         pipeline=pipeline,
+        expected_attempt=int(job.execution_attempt or 1),
     )
 
     logger.info(
@@ -585,6 +641,15 @@ def get_video_detection_status(
         error_message=job.error_message,
         started_at=job.started_at,
         completed_at=job.completed_at,
+        cancellation_requested_at=job.cancellation_requested_at,
+        cancelled_at=job.cancelled_at,
+        cancellation_reason=job.cancellation_reason,
+        last_heartbeat_at=job.last_heartbeat_at,
+        last_progress_at=job.last_progress_at,
+        worker_id=job.worker_id,
+        execution_attempt=int(job.execution_attempt or 1),
+        can_cancel=_can_cancel_job(job, principal),
+        can_retry=_can_retry_job(job, principal, settings),
         updated_at=job.updated_at,
     )
 
@@ -746,6 +811,202 @@ def get_video_detection_thumbnail(
 
 
 @router.post(
+    "/{job_id}/cancel",
+    response_model=VideoJobCancelResponse,
+)
+def cancel_video_detection_job(
+    job_id: uuid.UUID,
+    response: Response,
+    payload: VideoJobCancelRequest | None = Body(default=None),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    worker: VideoDetectionWorkerManager = Depends(_get_worker_dep),
+) -> VideoJobCancelResponse:
+    job = db.get(VideoDetectionJob, job_id)
+    if not job or job.is_deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Video detection job not found.",
+        )
+
+    if not _can_manage_job(job, principal):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions. Only the uploader, a reviewer, or an administrator can cancel this video job.",
+        )
+
+    current_status = (job.status or "").strip().lower()
+    if current_status == STATUS_COMPLETED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot cancel a completed video detection job.",
+        )
+    if current_status == STATUS_FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot cancel a failed video detection job. Use retry to reprocess it.",
+        )
+    if current_status == STATUS_CANCELLED:
+        response.status_code = status.HTTP_200_OK
+        return VideoJobCancelResponse(
+            id=job.id,
+            status=STATUS_CANCELLED,
+            current_stage=job.current_stage,
+            progress_percent=job.progress_percent,
+            cancellation_requested_at=job.cancellation_requested_at,
+            cancelled_at=job.cancelled_at,
+            cancellation_reason=job.cancellation_reason,
+            execution_attempt=int(job.execution_attempt or 1),
+            worker_termination_pending=False,
+            message="Video detection job is already cancelled.",
+        )
+
+    clean_reason = (
+        (payload.reason if payload and payload.reason else None)
+        or job.cancellation_reason
+        or "Cancelled by user"
+    ).strip()[:255]
+    now_utc = datetime.now(timezone.utc)
+
+    if current_status in {STATUS_QUEUED, STATUS_PROCESSING}:
+        transition = db.execute(
+            update(VideoDetectionJob)
+            .where(
+                VideoDetectionJob.id == job.id,
+                VideoDetectionJob.status.in_([STATUS_QUEUED, STATUS_PROCESSING]),
+                VideoDetectionJob.is_deleted.is_(False),
+            )
+            .values(
+                status=STATUS_CANCEL_REQUESTED,
+                current_stage="cancel_requested",
+                cancellation_requested_at=now_utc,
+                cancellation_reason=clean_reason,
+                updated_at=now_utc,
+            )
+        )
+        db.commit()
+        db.refresh(job)
+        if transition.rowcount == 0:
+            re_status = (job.status or "").strip().lower()
+            if re_status == STATUS_COMPLETED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Video detection job completed before cancellation could be applied.",
+                )
+            if re_status == STATUS_FAILED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Video detection job failed before cancellation could be applied.",
+                )
+            if re_status == STATUS_CANCELLED:
+                response.status_code = status.HTTP_200_OK
+                return VideoJobCancelResponse(
+                    id=job.id,
+                    status=STATUS_CANCELLED,
+                    current_stage=job.current_stage,
+                    progress_percent=job.progress_percent,
+                    cancellation_requested_at=job.cancellation_requested_at,
+                    cancelled_at=job.cancelled_at,
+                    cancellation_reason=job.cancellation_reason,
+                    execution_attempt=int(job.execution_attempt or 1),
+                    worker_termination_pending=False,
+                    message="Video detection job is already cancelled.",
+                )
+
+    cancel_info = worker.request_cancel(
+        job.id,
+        reason=clean_reason,
+        terminate_timeout_seconds=settings.video_job_cancel_terminate_timeout_seconds,
+    )
+    handle = cancel_info.get("handle")
+
+    if handle is not None:
+        # Wait briefly so quick cancellations confirm 'cancelled' immediately without blocking long
+        handle.wait_until_finished(timeout=1.5)
+        db.expire_all()
+        job = db.get(VideoDetectionJob, job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video detection job not found.")
+
+    post_status = (job.status or "").strip().lower()
+    if post_status == STATUS_CANCEL_REQUESTED:
+        # Determine whether the job can be safely finalized immediately:
+        # 1) Queued job whose Future was cancelled or never started in this worker.
+        # 2) Orphaned stuck job (no live worker actively processing it and heartbeat is stale or missing).
+        hb = job.last_heartbeat_at
+        if hb is not None and hb.tzinfo is None:
+            hb = hb.replace(tzinfo=timezone.utc)
+        hb_grace = max(30, int(settings.video_job_heartbeat_interval_seconds) * 3)
+        heartbeat_is_stale = hb is None or (now_utc - hb).total_seconds() >= hb_grace
+        is_orphaned = (
+            not cancel_info.get("was_active")
+            and not worker.is_job_active(job.id)
+            and (
+                current_status == STATUS_QUEUED
+                or cancel_info.get("cancelled_queued_future")
+                or job.worker_id == worker.worker_id
+                or heartbeat_is_stale
+            )
+        )
+        if is_orphaned:
+            fin = db.execute(
+                update(VideoDetectionJob)
+                .where(
+                    VideoDetectionJob.id == job.id,
+                    VideoDetectionJob.status == STATUS_CANCEL_REQUESTED,
+                )
+                .values(
+                    status=STATUS_CANCELLED,
+                    current_stage="cancelled",
+                    cancelled_at=now_utc,
+                    completed_at=now_utc,
+                    cancellation_reason=clean_reason,
+                    updated_at=now_utc,
+                )
+            )
+            db.commit()
+            db.refresh(job)
+            if fin.rowcount > 0:
+                logger.info(
+                    "Finalized immediate cancellation for video job=%s prev_status=%s actor=%s",
+                    job.id,
+                    current_status,
+                    principal.audit_label,
+                )
+
+    final_status = (job.status or "").strip().lower()
+    if final_status == STATUS_CANCELLED:
+        response.status_code = status.HTTP_200_OK
+        return VideoJobCancelResponse(
+            id=job.id,
+            status=STATUS_CANCELLED,
+            current_stage=job.current_stage,
+            progress_percent=job.progress_percent,
+            cancellation_requested_at=job.cancellation_requested_at,
+            cancelled_at=job.cancelled_at,
+            cancellation_reason=job.cancellation_reason,
+            execution_attempt=int(job.execution_attempt or 1),
+            worker_termination_pending=False,
+            message="Video processing cancelled and stopped cleanly.",
+        )
+
+    response.status_code = status.HTTP_202_ACCEPTED
+    return VideoJobCancelResponse(
+        id=job.id,
+        status=STATUS_CANCEL_REQUESTED,
+        current_stage=job.current_stage,
+        progress_percent=job.progress_percent,
+        cancellation_requested_at=job.cancellation_requested_at,
+        cancelled_at=job.cancelled_at,
+        cancellation_reason=job.cancellation_reason,
+        execution_attempt=int(job.execution_attempt or 1),
+        worker_termination_pending=True,
+        message="Cancellation requested. Stopping active video processing...",
+    )
+
+
+@router.post(
     "/{job_id}/retry",
     response_model=VideoDetectionJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -765,23 +1026,82 @@ def retry_video_detection_job(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Video detection job not found.",
         )
-    if job.status in {"queued", "processing"}:
+    if not _can_manage_job(job, principal):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions. Only the uploader, a reviewer, or an administrator can retry this video job.",
+        )
+
+    current_status = (job.status or "").strip().lower()
+    if current_status in {STATUS_QUEUED, STATUS_PROCESSING, STATUS_CANCEL_REQUESTED}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Video detection job is already queued or currently processing.",
+            detail="Video detection job is already queued, processing, or cancelling.",
         )
+    if current_status == STATUS_COMPLETED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Completed video detection jobs do not need retry.",
+        )
+    if not can_retry_status(current_status):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Video detection job cannot be retried from status '{current_status}'.",
+        )
+
+    old_attempt = int(job.execution_attempt or 1)
+    max_attempts = 1 + max(0, int(settings.video_job_max_retries))
+    if old_attempt >= max_attempts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Maximum retry limit reached ({settings.video_job_max_retries} retries). "
+                "Please re-upload the video or inspect the failure cause."
+            ),
+        )
+
     if not storage.exists(job.source_video_object_key):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Original source video is no longer available in storage; please upload again.",
         )
 
-    job.status = "queued"
-    job.progress_percent = 0
-    job.current_stage = "queued"
-    job.frames_processed = 0
-    job.error_message = None
-    job.completed_at = None
+    now_utc = datetime.now(timezone.utc)
+    next_attempt = old_attempt + 1
+    res = db.execute(
+        update(VideoDetectionJob)
+        .where(
+            VideoDetectionJob.id == job.id,
+            VideoDetectionJob.execution_attempt == old_attempt,
+            VideoDetectionJob.status.in_([STATUS_FAILED, STATUS_CANCELLED]),
+            VideoDetectionJob.is_deleted.is_(False),
+        )
+        .values(
+            status=STATUS_QUEUED,
+            progress_percent=0,
+            current_stage="queued",
+            frames_processed=0,
+            error_message=None,
+            started_at=None,
+            completed_at=None,
+            cancellation_requested_at=None,
+            cancelled_at=None,
+            cancellation_reason=None,
+            worker_id=None,
+            last_heartbeat_at=None,
+            last_progress_at=None,
+            processed_video_object_key=None,
+            processed_file_size_bytes=None,
+            execution_attempt=next_attempt,
+            updated_at=now_utc,
+        )
+    )
+    if res.rowcount == 0:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Video detection job was modified concurrently and cannot be retried right now.",
+        )
     db.commit()
     db.refresh(job)
 
@@ -791,6 +1111,14 @@ def retry_video_detection_job(
         settings=settings,
         storage=storage,
         pipeline=pipeline,
+        expected_attempt=next_attempt,
+    )
+
+    logger.info(
+        "Queued retry for video detection job=%s attempt=%d actor=%s",
+        job.id,
+        next_attempt,
+        principal.audit_label,
     )
 
     return _job_to_response(

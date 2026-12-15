@@ -939,7 +939,13 @@ export interface IotEventRecord {
   updatedAt: string;
 }
 
-export type VideoDetectionJobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+export type VideoDetectionJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'cancel_requested'
+  | 'cancelled'
+  | 'completed'
+  | 'failed';
 
 export interface VideoSpeciesSummary {
   speciesLabel: string;
@@ -1018,7 +1024,29 @@ export interface VideoDetectionStatus {
   errorMessage?: string | null;
   startedAt?: string | null;
   completedAt?: string | null;
+  cancellationRequestedAt?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastProgressAt?: string | null;
+  workerId?: string | null;
+  executionAttempt: number;
+  canCancel: boolean;
+  canRetry: boolean;
   updatedAt: string;
+}
+
+export interface VideoJobCancelResult {
+  id: string;
+  status: VideoDetectionJobStatus;
+  currentStage: string;
+  progressPercent: number;
+  cancellationRequestedAt?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  executionAttempt: number;
+  workerTerminationPending: boolean;
+  message: string;
 }
 
 export interface VideoDetectionJob {
@@ -1050,6 +1078,13 @@ export interface VideoDetectionJob {
   errorMessage?: string | null;
   startedAt?: string | null;
   completedAt?: string | null;
+  cancellationRequestedAt?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastProgressAt?: string | null;
+  workerId?: string | null;
+  executionAttempt: number;
   processingDurationMs: number;
 
   totalDetectionEvents: number;
@@ -1076,6 +1111,8 @@ export interface VideoDetectionJob {
   idempotencyKey?: string | null;
 
   uploadedByUserId?: string | null;
+  canCancel: boolean;
+  canRetry: boolean;
   canDelete: boolean;
   isDeleted: boolean;
   createdAt: string;

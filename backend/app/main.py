@@ -24,6 +24,7 @@ from app.services.cctv_worker import get_cctv_worker_manager
 from app.services.hotspot_prediction_service import get_hotspot_worker_manager
 from app.services.megadescriptor import get_megadescriptor_extractor
 from app.services.seed import seed_demo_data
+from app.services.video_detection import get_video_worker_manager
 
 logger = logging.getLogger("wicps.app")
 
@@ -122,7 +123,22 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
                 get_megadescriptor_extractor(settings).ensure_loaded()
             except Exception as exc:
                 logger.warning("Startup MegaDescriptor preload failed: %s", exc)
+        # Start video job stuck-job watchdog (with safe startup orphan recovery) in non-test environments
+        # where a real session factory is configured; test harnesses invoke recover_stale_video_jobs directly.
+        if (settings.environment or "").strip().lower() != "test":
+            try:
+                get_video_worker_manager(settings).start_watchdog(
+                    session_factory=SessionLocal,
+                    settings=settings,
+                    run_startup_recovery=True,
+                )
+            except Exception as exc:
+                logger.warning("Startup video watchdog initialization failed: %s", exc)
         yield
+        try:
+            get_video_worker_manager(settings).stop_watchdog(timeout=3.0)
+        except Exception as exc:
+            logger.warning("Error during video watchdog shutdown cleanup: %s", exc)
         try:
             stopped = get_cctv_worker_manager().stop_all(timeout=5.0)
             if stopped:

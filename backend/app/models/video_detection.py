@@ -46,7 +46,9 @@ class VideoDetectionJob(TimestampMixin, Base):
         CheckConstraint("unique_tracks_count >= 0", name="ck_video_det_jobs_unique_tracks"),
         CheckConstraint("unique_animals_count >= 0", name="ck_video_det_jobs_unique_animals"),
         CheckConstraint("processing_duration_ms >= 0", name="ck_video_det_jobs_proc_ms"),
+        CheckConstraint("execution_attempt >= 1", name="ck_video_det_jobs_exec_attempt"),
         Index("ix_video_det_jobs_status_created", "status", "created_at"),
+        Index("ix_video_det_jobs_status_heartbeat", "status", "last_heartbeat_at"),
         Index("ix_video_det_jobs_deleted_created", "is_deleted", "created_at"),
         Index("ix_video_det_jobs_uploaded_by", "uploaded_by_user_id"),
         Index("ix_video_det_jobs_camera_id", "camera_id"),
@@ -81,6 +83,21 @@ class VideoDetectionJob(TimestampMixin, Base):
     error_message: Mapped[str | None] = mapped_column(String(512), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_progress_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    execution_attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     processing_duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     # Aggregated detection & ByteTrack tracking results

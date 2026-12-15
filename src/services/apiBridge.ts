@@ -42,6 +42,7 @@ import {
   VideoDetectionJob,
   VideoDetectionJobListResult,
   VideoDetectionStatus,
+  VideoJobCancelResult,
   CctvCameraCreateInput,
   CctvCameraListResult,
   CctvCameraRecord,
@@ -79,6 +80,7 @@ import {
   ApiVideoDetectionEventDto,
   ApiVideoDetectionJobDto,
   ApiVideoDetectionStatusDto,
+  ApiVideoJobCancelDto,
   mapVideoEventFromApi,
   mapVideoJobFromApi,
   mapVideoStatusFromApi,
@@ -1831,6 +1833,30 @@ export const apiBridge = {
       page: res.page,
       pageSize: res.page_size,
       totalPages: res.total_pages,
+    };
+  },
+
+  async cancelVideoDetectionJob(
+    jobId: string,
+    reason?: string
+  ): Promise<VideoJobCancelResult> {
+    const body = reason && reason.trim() ? JSON.stringify({ reason: reason.trim() }) : undefined;
+    const dto = await apiRequest<ApiVideoJobCancelDto>(`/detections/videos/${jobId}/cancel`, {
+      method: 'POST',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body,
+    });
+    return {
+      id: dto.id,
+      status: dto.status,
+      currentStage: dto.current_stage,
+      progressPercent: Math.max(0, Math.min(100, Number(dto.progress_percent ?? 0))),
+      cancellationRequestedAt: dto.cancellation_requested_at ?? null,
+      cancelledAt: dto.cancelled_at ?? null,
+      cancellationReason: dto.cancellation_reason ?? null,
+      executionAttempt: Number(dto.execution_attempt ?? 1),
+      workerTerminationPending: Boolean(dto.worker_termination_pending),
+      message: dto.message,
     };
   },
 

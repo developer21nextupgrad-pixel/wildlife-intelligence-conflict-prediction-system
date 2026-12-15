@@ -68,9 +68,19 @@ class VideoDetectionEventResponse(BaseModel):
     reid_similarity_score: float | None = None
 
 
+VideoJobStatusLiteral = Literal[
+    "queued",
+    "processing",
+    "cancel_requested",
+    "cancelled",
+    "completed",
+    "failed",
+]
+
+
 class VideoDetectionStatusResponse(BaseModel):
     id: uuid.UUID
-    status: Literal["queued", "processing", "completed", "failed"]
+    status: VideoJobStatusLiteral
     progress_percent: int = Field(..., ge=0, le=100)
     current_stage: str
     frames_processed: int = Field(..., ge=0)
@@ -84,6 +94,15 @@ class VideoDetectionStatusResponse(BaseModel):
     error_message: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    cancellation_requested_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    last_heartbeat_at: datetime | None = None
+    last_progress_at: datetime | None = None
+    worker_id: str | None = None
+    execution_attempt: int = Field(default=1, ge=1)
+    can_cancel: bool = False
+    can_retry: bool = False
     updated_at: datetime
 
 
@@ -110,12 +129,19 @@ class VideoDetectionJobResponse(BaseModel):
     sample_fps: float
     sampled_frames_count: int
     frames_processed: int
-    status: Literal["queued", "processing", "completed", "failed"]
+    status: VideoJobStatusLiteral
     progress_percent: int
     current_stage: str
     error_message: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    cancellation_requested_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    last_heartbeat_at: datetime | None = None
+    last_progress_at: datetime | None = None
+    worker_id: str | None = None
+    execution_attempt: int = Field(default=1, ge=1)
     processing_duration_ms: int
 
     total_detection_events: int
@@ -142,10 +168,29 @@ class VideoDetectionJobResponse(BaseModel):
     idempotency_key: str | None = None
 
     uploaded_by_user_id: uuid.UUID | None = None
+    can_cancel: bool = False
+    can_retry: bool = False
     can_delete: bool = False
     is_deleted: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class VideoJobCancelRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class VideoJobCancelResponse(BaseModel):
+    id: uuid.UUID
+    status: VideoJobStatusLiteral
+    current_stage: str
+    progress_percent: int = Field(..., ge=0, le=100)
+    cancellation_requested_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    execution_attempt: int = Field(default=1, ge=1)
+    worker_termination_pending: bool = False
+    message: str
 
 
 class VideoDetectionJobListResponse(BaseModel):

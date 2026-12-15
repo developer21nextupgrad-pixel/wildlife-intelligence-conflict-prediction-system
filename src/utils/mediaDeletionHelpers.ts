@@ -9,7 +9,11 @@ import {
   VideoDetectionJobStatus,
 } from '../types';
 
-const ACTIVE_VIDEO_STATUSES = new Set<VideoDetectionJobStatus>(['queued', 'processing']);
+const ACTIVE_VIDEO_STATUSES = new Set<VideoDetectionJobStatus>([
+  'queued',
+  'processing',
+  'cancel_requested',
+]);
 
 export function isVideoJobDeletable(job: Pick<VideoDetectionJob, 'status' | 'canDelete'>): boolean {
   if (!job.canDelete) return false;
@@ -23,7 +27,7 @@ export function getVideoJobDeleteDisabledReason(
     return 'Only the uploader, a reviewer, or an administrator can delete this video.';
   }
   if (ACTIVE_VIDEO_STATUSES.has(job.status)) {
-    return 'Cannot delete a video while it is queued or currently processing.';
+    return 'Cannot delete a video while it is queued, currently processing, or cancelling.';
   }
   return null;
 }

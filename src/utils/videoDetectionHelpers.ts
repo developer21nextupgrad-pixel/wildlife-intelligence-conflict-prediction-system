@@ -104,7 +104,29 @@ export interface ApiVideoDetectionStatusDto {
   error_message?: string | null;
   started_at?: string | null;
   completed_at?: string | null;
+  cancellation_requested_at?: string | null;
+  cancelled_at?: string | null;
+  cancellation_reason?: string | null;
+  last_heartbeat_at?: string | null;
+  last_progress_at?: string | null;
+  worker_id?: string | null;
+  execution_attempt?: number;
+  can_cancel?: boolean;
+  can_retry?: boolean;
   updated_at: string;
+}
+
+export interface ApiVideoJobCancelDto {
+  id: string;
+  status: VideoDetectionJobStatus;
+  current_stage: string;
+  progress_percent: number;
+  cancellation_requested_at?: string | null;
+  cancelled_at?: string | null;
+  cancellation_reason?: string | null;
+  execution_attempt?: number;
+  worker_termination_pending?: boolean;
+  message: string;
 }
 
 export interface ApiVideoDetectionJobDto {
@@ -136,6 +158,13 @@ export interface ApiVideoDetectionJobDto {
   error_message?: string | null;
   started_at?: string | null;
   completed_at?: string | null;
+  cancellation_requested_at?: string | null;
+  cancelled_at?: string | null;
+  cancellation_reason?: string | null;
+  last_heartbeat_at?: string | null;
+  last_progress_at?: string | null;
+  worker_id?: string | null;
+  execution_attempt?: number;
   processing_duration_ms: number;
 
   total_detection_events: number;
@@ -162,6 +191,8 @@ export interface ApiVideoDetectionJobDto {
   idempotency_key?: string | null;
 
   uploaded_by_user_id?: string | null;
+  can_cancel?: boolean;
+  can_retry?: boolean;
   can_delete?: boolean;
   is_deleted?: boolean;
   created_at: string;
@@ -235,18 +266,63 @@ export function formatVideoFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function isActiveVideoJobStatus(status: VideoDetectionJobStatus): boolean {
+  return status === 'queued' || status === 'processing' || status === 'cancel_requested';
+}
+
+export function isTerminalVideoJobStatus(status: VideoDetectionJobStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+export function shouldPollVideoJob(status: VideoDetectionJobStatus | null | undefined): boolean {
+  if (!status) return false;
+  return isActiveVideoJobStatus(status);
+}
+
+export function canCancelVideoJob(
+  job: Pick<VideoDetectionJob, 'status' | 'canCancel'> | null | undefined
+): boolean {
+  if (!job) return false;
+  return Boolean(job.canCancel && (job.status === 'queued' || job.status === 'processing'));
+}
+
+export function canRetryVideoJob(
+  job: Pick<VideoDetectionJob, 'status' | 'canRetry'> | null | undefined
+): boolean {
+  if (!job) return false;
+  return Boolean(job.canRetry && (job.status === 'failed' || job.status === 'cancelled'));
+}
+
 export function formatProcessingStageLabel(stage: string): string {
   switch ((stage || '').trim().toLowerCase()) {
     case 'queued':
       return 'Queued for background worker';
+    case 'uploading':
+    case 'loading_video':
     case 'downloading_source':
-      return 'Preparing uploaded video';
+      return 'Loading uploaded video';
+    case 'sampling_frames':
+      return 'Sampling frames at target FPS';
+    case 'detecting_animals':
     case 'extracting_and_detecting':
-      return 'Extracting frames & running MegaDetector + SpeciesNet + ByteTrack';
+    case 'running_detection_and_tracking':
+      return 'Detecting wildlife (MegaDetector + SpeciesNet + ByteTrack)';
+    case 'tracking_animals':
+    case 'aggregating_tracks':
+      return 'Tracking unique animals across frames';
+    case 'matching_animal_identities':
+      return 'Matching individual wildlife identities (MegaDescriptor)';
+    case 'rendering_annotated_video':
     case 'rendering_video':
-      return 'Drawing bounding boxes & encoding web-playable MP4';
+      return 'Rendering annotated video & encoding web-playable MP4';
+    case 'uploading_output':
+    case 'uploading_processed_video':
     case 'uploading_artifacts':
-      return 'Saving annotated video & thumbnail to storage';
+      return 'Uploading validated annotated video & thumbnail';
+    case 'cancel_requested':
+      return 'Stopping active processing & cleaning up';
+    case 'cancelled':
+      return 'Processing cancelled';
     case 'completed':
       return 'Analysis complete';
     case 'failed':
@@ -275,6 +351,16 @@ export function getVideoStatusBadge(status: VideoDetectionJobStatus): {
       return {
         label: 'Queued',
         classes: 'bg-amber-950/80 text-amber-300 border-amber-700/70',
+      };
+    case 'cancel_requested':
+      return {
+        label: 'Cancelling...',
+        classes: 'bg-orange-950/80 text-orange-300 border-orange-700/70',
+      };
+    case 'cancelled':
+      return {
+        label: 'Cancelled',
+        classes: 'bg-slate-800/90 text-slate-300 border-slate-600/80',
       };
     case 'failed':
     default:
@@ -393,9 +479,10 @@ export function mapVideoStatusFromApi(
   dto: ApiVideoDetectionStatusDto,
   apiBaseUrl: string
 ): VideoDetectionStatus {
+  const status = dto.status;
   return {
     id: dto.id,
-    status: dto.status,
+    status,
     progressPercent: Math.max(0, Math.min(100, Number(dto.progress_percent ?? 0))),
     currentStage: dto.current_stage,
     framesProcessed: Number(dto.frames_processed ?? 0),
@@ -409,6 +496,21 @@ export function mapVideoStatusFromApi(
     errorMessage: dto.error_message ?? null,
     startedAt: dto.started_at ?? null,
     completedAt: dto.completed_at ?? null,
+    cancellationRequestedAt: dto.cancellation_requested_at ?? null,
+    cancelledAt: dto.cancelled_at ?? null,
+    cancellationReason: dto.cancellation_reason ?? null,
+    lastHeartbeatAt: dto.last_heartbeat_at ?? null,
+    lastProgressAt: dto.last_progress_at ?? null,
+    workerId: dto.worker_id ?? null,
+    executionAttempt: Number(dto.execution_attempt ?? 1),
+    canCancel:
+      dto.can_cancel !== undefined
+        ? Boolean(dto.can_cancel)
+        : status === 'queued' || status === 'processing',
+    canRetry:
+      dto.can_retry !== undefined
+        ? Boolean(dto.can_retry)
+        : status === 'failed' || status === 'cancelled',
     updatedAt: dto.updated_at,
   };
 }
@@ -417,6 +519,7 @@ export function mapVideoJobFromApi(
   dto: ApiVideoDetectionJobDto,
   apiBaseUrl: string
 ): VideoDetectionJob {
+  const status = dto.status;
   return {
     id: dto.id,
     sourceFilename: dto.source_filename,
@@ -445,12 +548,19 @@ export function mapVideoJobFromApi(
     sampleFps: Number(dto.sample_fps ?? 2),
     sampledFramesCount: Number(dto.sampled_frames_count ?? 0),
     framesProcessed: Number(dto.frames_processed ?? 0),
-    status: dto.status,
+    status,
     progressPercent: Math.max(0, Math.min(100, Number(dto.progress_percent ?? 0))),
     currentStage: dto.current_stage,
     errorMessage: dto.error_message ?? null,
     startedAt: dto.started_at ?? null,
     completedAt: dto.completed_at ?? null,
+    cancellationRequestedAt: dto.cancellation_requested_at ?? null,
+    cancelledAt: dto.cancelled_at ?? null,
+    cancellationReason: dto.cancellation_reason ?? null,
+    lastHeartbeatAt: dto.last_heartbeat_at ?? null,
+    lastProgressAt: dto.last_progress_at ?? null,
+    workerId: dto.worker_id ?? null,
+    executionAttempt: Number(dto.execution_attempt ?? 1),
     processingDurationMs: Number(dto.processing_duration_ms ?? 0),
 
     totalDetectionEvents: Number(dto.total_detection_events ?? 0),
@@ -484,6 +594,14 @@ export function mapVideoJobFromApi(
     idempotencyKey: dto.idempotency_key ?? null,
 
     uploadedByUserId: dto.uploaded_by_user_id ?? null,
+    canCancel:
+      dto.can_cancel !== undefined
+        ? Boolean(dto.can_cancel)
+        : status === 'queued' || status === 'processing',
+    canRetry:
+      dto.can_retry !== undefined
+        ? Boolean(dto.can_retry)
+        : status === 'failed' || status === 'cancelled',
     canDelete: Boolean(dto.can_delete),
     isDeleted: Boolean(dto.is_deleted),
     createdAt: dto.created_at,

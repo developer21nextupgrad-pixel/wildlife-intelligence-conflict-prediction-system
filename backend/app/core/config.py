@@ -142,12 +142,29 @@ class Settings(BaseSettings):
     video_detection_output_max_width: int = 1280
     video_detection_output_max_fps: float = 24.0
     video_detection_max_workers: int = 1
+    video_job_max_concurrency: int | None = None
+    video_render_timeout_seconds: int = 180
+    video_job_heartbeat_interval_seconds: int = 10
+    video_job_stale_threshold_seconds: int = 180
+    video_job_watchdog_interval_seconds: int = 30
+    video_job_cancel_terminate_timeout_seconds: int = 10
+    video_job_max_retries: int = 3
+    video_ffmpeg_threads: int = 2
     video_detection_upload_rate_limit_requests: int = 12
     video_detection_upload_rate_limit_window_seconds: int = 300
     video_tracker_high_conf_threshold: float = 0.45
     video_tracker_low_conf_threshold: float = 0.20
     video_tracker_iou_threshold: float = 0.25
     video_tracker_max_lost_seconds: float = 2.5
+
+    @property
+    def effective_video_job_max_concurrency(self) -> int:
+        raw = (
+            self.video_job_max_concurrency
+            if self.video_job_max_concurrency is not None
+            else self.video_detection_max_workers
+        )
+        return max(1, int(raw))
 
     # Phase 2: Real-Time Live CCTV Wildlife Detection & Multi-Camera Workers
     cctv_worker_mode: str = "embedded"  # "embedded" | "external"

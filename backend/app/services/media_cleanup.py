@@ -31,7 +31,7 @@ from app.services.storage import ObjectStorageBackend, validate_object_key
 
 logger = logging.getLogger("wicps.media_cleanup")
 
-ACTIVE_VIDEO_JOB_STATUSES = frozenset({"queued", "processing"})
+ACTIVE_VIDEO_JOB_STATUSES = frozenset({"queued", "processing", "cancel_requested"})
 CONFIRMED_VERIFICATION_STATUSES = frozenset({"confirmed", "verified"})
 PROVISIONAL_VERIFICATION_STATUSES = frozenset({"provisional"})
 _RETRY_QUEUE_FILENAME = "_cleanup_retry_queue.jsonl"
@@ -362,8 +362,8 @@ def can_delete_animal_identity(
 def ensure_video_job_not_running(job: VideoDetectionJob) -> None:
     if (job.status or "").strip().lower() in ACTIVE_VIDEO_JOB_STATUSES:
         raise ActiveVideoJobConflictError(
-            "Cannot delete a video detection job while it is queued or currently processing. "
-            "Wait for processing to finish before deleting."
+            "Cannot delete a video detection job while it is queued, currently processing, or cancelling. "
+            "Wait for processing or cancellation to finish before deleting."
         )
 
 
