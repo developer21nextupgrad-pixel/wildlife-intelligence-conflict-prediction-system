@@ -205,7 +205,13 @@ def _load_conflict_inputs(
         inc_stmt = inc_stmt.where(Incident.date_time >= df_utc)
     else:
         inc_stmt = inc_stmt.where(Incident.date_time >= now - timedelta(days=365))
-    incidents = list(db.execute(inc_stmt.order_by(Incident.date_time.desc()).limit(1000)).scalars().all())
+    incidents = list(
+        db.execute(
+            inc_stmt.order_by(Incident.date_time.desc(), Incident.incident_code.asc()).limit(1000)
+        )
+        .scalars()
+        .all()
+    )
 
     # 2. Field sightings (default bounded window: last 90 days unless explicitly filtered)
     s_base_stmt = select(Sighting).where(Sighting.is_demo.is_(is_demo_mode))

@@ -6,6 +6,7 @@ Runnable directly with Python stdlib `unittest` (zero database or third-party de
 
 import ast
 from datetime import datetime, timedelta, timezone
+import itertools
 import math
 import pathlib
 import sys
@@ -584,6 +585,203 @@ class ConflictPredictionAuditFindingsRegressionTest(unittest.TestCase):
         self.assertIn("covered_signal_ids.update(zone_covered_ids)", build_src)
         self.assertNotIn("z_ev['incidents']", build_src)
         self.assertNotIn('z_ev["incidents"]', build_src)
+
+    def test_finding3_incident_dedup_is_independent_of_input_ordering(self) -> None:
+        base_ts = datetime(2026, 4, 5, 6, 0, tzinfo=timezone.utc)
+        shared_fp = "fp-shared-order"
+        inc_1 = {
+            "id": "id-1",
+            "code": "INC-D1",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.8100,
+            "longitude": 80.9100,
+            "timestamp": base_ts,
+            "content_fingerprint": shared_fp,
+            "dedup_key": None,
+        }
+        inc_2_fp = {
+            "id": "id-2",
+            "code": "INC-D2",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.8100,
+            "longitude": 80.9100,
+            "timestamp": base_ts,
+            "content_fingerprint": shared_fp,
+            "dedup_key": None,
+        }
+        # Newer un-fingerprinted manual duplicate (arrives FIRST under SQL ORDER BY date_time DESC)
+        inc_3_st = {
+            "id": "id-3",
+            "code": "INC-D3",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.81025,
+            "longitude": 80.91020,
+            "timestamp": base_ts + timedelta(minutes=5),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        inc_4_type = {
+            "id": "id-4",
+            "code": "INC-D4",
+            "signal_type": "incident",
+            "incident_type": "Human Injury / Attack",
+            "species": "Asian Elephant",
+            "latitude": 28.8100,
+            "longitude": 80.9100,
+            "timestamp": base_ts,
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        inc_5_dist = {
+            "id": "id-5",
+            "code": "INC-D5",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.8155,
+            "longitude": 80.9100,
+            "timestamp": base_ts,
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        inc_6_time = {
+            "id": "id-6",
+            "code": "INC-D6",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.8100,
+            "longitude": 80.9100,
+            "timestamp": base_ts - timedelta(hours=2),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+
+        # Every permutation of the duplicate triple must pick inc_1 as primary with [INC-D2, INC-D3]
+        for perm in itertools.permutations([inc_1, inc_2_fp, inc_3_st]):
+            kept, dropped = deduplicate_conflict_signals(list(perm))
+            self.assertEqual(dropped, 2)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["code"], "INC-D1")
+            self.assertEqual(kept[0]["merged_duplicate_ids"], ["id-2", "id-3"])
+            self.assertEqual(kept[0]["merged_duplicate_codes"], ["INC-D2", "INC-D3"])
+
+        # Full 6-record scenario in SQL DESC order vs ASC order vs reversed order must be identical
+        orderings = [
+            [inc_3_st, inc_1, inc_2_fp, inc_4_type, inc_5_dist, inc_6_time],  # SQL date_time DESC
+            [inc_6_time, inc_1, inc_2_fp, inc_4_type, inc_5_dist, inc_3_st],  # SQL date_time ASC
+            [inc_5_dist, inc_3_st, inc_6_time, inc_2_fp, inc_4_type, inc_1],  # scrambled
+        ]
+        baseline_kept, baseline_dropped = deduplicate_conflict_signals(orderings[0])
+        self.assertEqual(baseline_dropped, 2)
+        self.assertEqual(len(baseline_kept), 4)
+        for ordering in orderings[1:]:
+            kept, dropped = deduplicate_conflict_signals(ordering)
+            self.assertEqual(dropped, baseline_dropped)
+            self.assertEqual(kept, baseline_kept)
+        merged = [item for item in baseline_kept if item.get("merged_duplicate_codes")]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["code"], "INC-D1")
+        self.assertEqual(merged[0]["merged_duplicate_codes"], ["INC-D2", "INC-D3"])
+
+    def test_finding3_incident_dedup_transitive_grouping_across_all_permutations(self) -> None:
+        base_ts = datetime(2026, 4, 6, 8, 0, tzinfo=timezone.utc)
+
+        # Case A: Fingerprint + spatio-temporal bridge (C is ~55m from B, ~166m from A; A & B share fp)
+        inc_a = {
+            "id": "t-a",
+            "code": "INC-TA",
+            "signal_type": "incident",
+            "incident_type": "Livestock Predation",
+            "species": "Bengal Tiger",
+            "latitude": 28.5000,
+            "longitude": 80.5000,
+            "timestamp": base_ts,
+            "content_fingerprint": "fp-bridge",
+            "dedup_key": None,
+        }
+        inc_b = {
+            "id": "t-b",
+            "code": "INC-TB",
+            "signal_type": "incident",
+            "incident_type": "Livestock Predation",
+            "species": "Bengal Tiger",
+            "latitude": 28.5010,  # ~111 m north of A
+            "longitude": 80.5000,
+            "timestamp": base_ts + timedelta(minutes=8),
+            "content_fingerprint": "fp-bridge",
+            "dedup_key": None,
+        }
+        inc_c = {
+            "id": "t-c",
+            "code": "INC-TC",
+            "signal_type": "incident",
+            "incident_type": "Livestock Predation",
+            "species": "Bengal Tiger",
+            "latitude": 28.5015,  # ~55 m from B (<=150 m), ~166 m from A (>150 m)
+            "longitude": 80.5000,
+            "timestamp": base_ts + timedelta(minutes=12),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        for perm in itertools.permutations([inc_a, inc_b, inc_c]):
+            kept, dropped = deduplicate_conflict_signals(list(perm))
+            self.assertEqual(dropped, 2)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["code"], "INC-TA")
+            self.assertEqual(kept[0]["merged_duplicate_ids"], ["t-b", "t-c"])
+            self.assertEqual(kept[0]["merged_duplicate_codes"], ["INC-TB", "INC-TC"])
+
+        # Case B: Transitive spatio-temporal chain across un-fingerprinted reports (X ~ Y ~ Z)
+        inc_x = {
+            "id": "c-x",
+            "code": "INC-CX",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.6000,
+            "longitude": 80.6000,
+            "timestamp": base_ts,
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        inc_y = {
+            "id": "c-y",
+            "code": "INC-CY",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.6008,  # ~89 m from X
+            "longitude": 80.6000,
+            "timestamp": base_ts + timedelta(minutes=6),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        inc_z = {
+            "id": "c-z",
+            "code": "INC-CZ",
+            "signal_type": "incident",
+            "incident_type": "Crop Depredation",
+            "species": "Asian Elephant",
+            "latitude": 28.6016,  # ~89 m from Y, ~178 m from X
+            "longitude": 80.6000,
+            "timestamp": base_ts + timedelta(minutes=12),
+            "content_fingerprint": None,
+            "dedup_key": None,
+        }
+        for perm in itertools.permutations([inc_x, inc_y, inc_z]):
+            kept, dropped = deduplicate_conflict_signals(list(perm))
+            self.assertEqual(dropped, 2)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["code"], "INC-CX")
+            self.assertEqual(kept[0]["merged_duplicate_ids"], ["c-y", "c-z"])
+            self.assertEqual(kept[0]["merged_duplicate_codes"], ["INC-CY", "INC-CZ"])
 
 
 if __name__ == "__main__":

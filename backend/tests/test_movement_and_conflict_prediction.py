@@ -1426,5 +1426,110 @@ def test_registered_risk_zone_over_15_signals_prevents_duplicate_grid_zone(
     assert len(detail["nearby_incidents"]) == 15
 
 
+def test_incident_deduplication_order_independence_and_transitive_grouping(
+    db_session: Session,
+) -> None:
+    """Verifies that SQL DESC loading order never causes a newer un-fingerprinted manual
+    duplicate to displace a fingerprinted primary, and that transitive fingerprint +
+    spatio-temporal duplicates merge into one group with complete traceability.
+    """
+    from app.services.conflict_prediction_service import (
+        generate_conflict_forecast,
+        get_predicted_risk_zone_detail,
+    )
+
+    is_pg = is_postgres_backend(db_session)
+    ref_time = datetime(2026, 4, 12, 12, 0, tzinfo=timezone.utc)
+    base_ts = ref_time - timedelta(hours=5)
+    tag = uuid.uuid4().hex[:5].upper()
+    dist_name = f"TransDedup-{tag}"
+    shared_fp = f"fp-trans-{tag}"
+
+    def _inc(
+        code: str,
+        *,
+        ts: datetime,
+        lat: float,
+        lng: float,
+        fp: str | None,
+    ) -> Incident:
+        return Incident(
+            incident_code=code,
+            species="Bengal Tiger",
+            date_time=ts,
+            latitude=lat,
+            longitude=lng,
+            geom=make_point_geom(lat, lng, is_pg),
+            village=f"Bridge Village {tag}",
+            district=dist_name,
+            forest_range="Bridge Range",
+            incident_type="Livestock Predation",
+            severity="High",
+            status="Verified",
+            description="Transitive dedup test.",
+            reported_by="Forest Guard",
+            is_demo=False,
+            verification_status="VERIFIED",
+            verified_by="DFO",
+            verified_at=ref_time,
+            original_source="Register",
+            gps_valid=True,
+            content_fingerprint=fp,
+        )
+
+    # Insert in reverse chronological order: C is newest (~55m from B, ~166m from A),
+    # B shares fingerprint with A (~111m north of A), A is earliest fingerprinted primary.
+    inc_c = _inc(
+        f"INC-TR3-{tag}",
+        ts=base_ts + timedelta(minutes=12),
+        lat=28.9515,
+        lng=81.0500,
+        fp=None,
+    )
+    inc_b = _inc(
+        f"INC-TR2-{tag}",
+        ts=base_ts + timedelta(minutes=8),
+        lat=28.9510,
+        lng=81.0500,
+        fp=shared_fp,
+    )
+    inc_a = _inc(
+        f"INC-TR1-{tag}",
+        ts=base_ts,
+        lat=28.9500,
+        lng=81.0500,
+        fp=shared_fp,
+    )
+    db_session.add_all([inc_c, inc_b, inc_a])
+    db_session.commit()
+
+    forecast = generate_conflict_forecast(
+        db_session,
+        horizon_hours=24,
+        division=dist_name,
+        species="Bengal Tiger",
+        reference_time=ref_time,
+    )
+    assert forecast["summary"]["deduplicated_signals_count"] == 2
+    assert forecast["summary"]["total_incidents_evaluated"] == 1
+
+    zone_id = forecast["risk_zones"][0]["zone_id"]
+    detail = get_predicted_risk_zone_detail(
+        db_session,
+        zone_id=zone_id,
+        horizon_hours=24,
+        division=dist_name,
+        species="Bengal Tiger",
+        reference_time=ref_time,
+    )
+    assert detail is not None
+    assert len(detail["nearby_incidents"]) == 1
+    kept_inc = detail["nearby_incidents"][0]
+    assert kept_inc["code"] == inc_a.incident_code
+    assert kept_inc["merged_duplicate_codes"] == [inc_b.incident_code, inc_c.incident_code]
+    assert kept_inc["merged_duplicate_ids"] == [str(inc_b.id), str(inc_c.id)]
+
+
+
 
 

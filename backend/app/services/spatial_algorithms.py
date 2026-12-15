@@ -742,82 +742,193 @@ def _record_merged_traceability(canonical: dict[str, Any], duplicate: Mapping[st
                 merged_codes.append(dup_code_str)
 
 
+def _incident_primary_sort_key(sig: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Deterministic key for selecting the canonical primary record in a duplicate incident group.
+
+    Order of preference (completely independent of input ordering):
+    1. Record carrying a persisted `content_fingerprint` (canonical ingested provenance)
+       over un-fingerprinted manual duplicates.
+    2. Record carrying an explicit `dedup_key`.
+    3. Earliest valid UTC timestamp (original occurrence time).
+    4. Lexicographically smallest non-empty incident `code`, then `id`, then coordinates.
+    """
+    fp = str(sig.get("content_fingerprint") or "").strip()
+    explicit_key = str(sig.get("dedup_key") or "").strip()
+    has_fp = 0 if fp else 1
+    has_explicit = 0 if explicit_key else 1
+
+    dt = ensure_utc(sig.get("timestamp"))
+    ts_sort = (0, dt.timestamp()) if dt is not None else (1, math.inf)
+
+    code = str(sig.get("code") or "").strip()
+    code_sort = (0, code.lower(), code) if code else (1, "", "")
+
+    sig_id = str(sig.get("id") or "").strip()
+    id_sort = (0, sig_id) if sig_id else (1, "")
+
+    lat = sig.get("latitude")
+    lng = sig.get("longitude")
+    coord_sort = (float(lat), float(lng)) if is_valid_coordinate(lat, lng) else (math.inf, math.inf)
+
+    return (has_fp, has_explicit, ts_sort, code_sort, id_sort, coord_sort)
+
+
+def _deduplicate_incident_signals(
+    incident_signals: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Order-independent two-phase incident deduplication with deterministic primary selection.
+
+    Phase 1: Merge exact duplicates sharing `dedup_key`, `content_fingerprint`, or `code`.
+    Phase 2: Evaluate all incidents within identical `(species, incident_type)` buckets using
+             distance <= `INCIDENT_DEDUP_RADIUS_KM` (150 m) and timestamp difference <=
+             `INCIDENT_DEDUP_WINDOW_SECONDS` (15 min), uniting matching groups transitively
+             via Disjoint Set Union (Union-Find) so results are invariant to input order.
+    """
+    n = len(incident_signals)
+    if n == 0:
+        return [], 0
+
+    copies = [dict(raw) for raw in incident_signals]
+    for item in copies:
+        if isinstance(item.get("merged_duplicate_ids"), list):
+            item["merged_duplicate_ids"] = list(item["merged_duplicate_ids"])
+        if isinstance(item.get("merged_duplicate_codes"), list):
+            item["merged_duplicate_codes"] = list(item["merged_duplicate_codes"])
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    # Phase 1: Exact identity / content_fingerprint / incident_code merges
+    key_owner: dict[str, int] = {}
+    for idx, sig in enumerate(copies):
+        explicit_raw = sig.get("dedup_key")
+        explicit_sig = f"k:{str(explicit_raw).strip()}" if (explicit_raw and str(explicit_raw).strip()) else None
+        fp_raw = sig.get("content_fingerprint")
+        fp_sig = f"fp:inc:{str(fp_raw).strip()}" if (fp_raw and str(fp_raw).strip()) else None
+        code_raw = sig.get("code")
+        code_sig = f"code:inc:{str(code_raw).strip().lower()}" if (code_raw and str(code_raw).strip()) else None
+
+        for candidate_key in (explicit_sig, fp_sig, code_sig):
+            if not candidate_key:
+                continue
+            prev = key_owner.get(candidate_key)
+            if prev is None:
+                key_owner[candidate_key] = idx
+            else:
+                union(prev, idx)
+
+    # Phase 2: Spatio-temporal + attribute matching across all incidents in matching (species, incident_type)
+    buckets: dict[tuple[str, str], list[tuple[float, float, float, int]]] = {}
+    for idx, sig in enumerate(copies):
+        dt = ensure_utc(sig.get("timestamp"))
+        lat = sig.get("latitude")
+        lng = sig.get("longitude")
+        if dt is None or not is_valid_coordinate(lat, lng):
+            continue
+        sp = str(sig.get("species") or "unknown").strip().lower()
+        inc_type = str(sig.get("incident_type") or "").strip().lower()
+        buckets.setdefault((sp, inc_type), []).append((dt.timestamp(), float(lat), float(lng), idx))
+
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        # Sort chronologically so sliding time-window scan is exact and O(k log k)
+        members.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
+        m_len = len(members)
+        for i in range(m_len):
+            ts_i, lat_i, lng_i, idx_i = members[i]
+            for j in range(i + 1, m_len):
+                ts_j, lat_j, lng_j, idx_j = members[j]
+                if (ts_j - ts_i) > INCIDENT_DEDUP_WINDOW_SECONDS:
+                    break
+                if find(idx_i) == find(idx_j):
+                    continue
+                if haversine_km(lat_i, lng_i, lat_j, lng_j) <= INCIDENT_DEDUP_RADIUS_KM:
+                    union(idx_i, idx_j)
+
+    # Collect connected components and choose one deterministic primary per group
+    components: dict[int, list[dict[str, Any]]] = {}
+    for idx, sig in enumerate(copies):
+        components.setdefault(find(idx), []).append(sig)
+
+    kept_incidents: list[dict[str, Any]] = []
+    dropped = 0
+    for group in components.values():
+        group.sort(key=_incident_primary_sort_key)
+        canonical = group[0]
+        for dup in group[1:]:
+            dropped += 1
+            _record_merged_traceability(canonical, dup)
+        kept_incidents.append(canonical)
+
+    # Deterministic output order (newest primary first, tie-broken by primary sort key)
+    def _output_sort_key(sig: Mapping[str, Any]) -> tuple[Any, ...]:
+        dt = ensure_utc(sig.get("timestamp"))
+        neg_ts = -dt.timestamp() if dt is not None else math.inf
+        return (neg_ts, _incident_primary_sort_key(sig))
+
+    kept_incidents.sort(key=_output_sort_key)
+    return kept_incidents, dropped
+
+
 def deduplicate_conflict_signals(
     signals: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
     """Deduplicates repeated sightings/incidents so duplicate triggers never inflate risk.
 
-    - For `incident` signals:
-      1. Matches exact explicit `dedup_key` (if provided), persisted `content_fingerprint`,
+    - For `incident` signals (order-independent, two-phase):
+      1. Merges exact duplicates sharing `dedup_key`, persisted `content_fingerprint`,
          or identical `code`.
-      2. Otherwise applies defensible spatio-temporal + attribute matching: identical
-         species AND identical `incident_type`, valid coordinates within 150 m
-         (`INCIDENT_DEDUP_RADIUS_KM`), and timestamps within 15 minutes
-         (`INCIDENT_DEDUP_WINDOW_SECONDS`). Distinct nearby incidents (different type,
-         different species, >150 m apart, or >15 min apart) are preserved separately.
+      2. Evaluates remaining/all incidents within identical `(species, incident_type)` groups
+         using coordinates within 150 m (`INCIDENT_DEDUP_RADIUS_KM`) and timestamps within
+         15 minutes (`INCIDENT_DEDUP_WINDOW_SECONDS`), uniting matching groups transitively.
+      3. Deterministically selects one primary record per group (preferring persisted
+         `content_fingerprint`, earliest UTC timestamp, and smallest incident code) regardless
+         of input ordering. Distinct nearby incidents (different type, different species,
+         >150 m apart, or >15 min apart) are preserved separately.
     - For non-incident signals (sightings/embeddings):
       Uses explicit `dedup_key` if available, else
       `(signal_type, species_lower, rounded_lat_3dp, rounded_lng_3dp, 30min_time_bucket)`.
     - Preserves dropped source record traceability (`merged_duplicate_ids` and
       `merged_duplicate_codes`) on the kept canonical signal without mutating inputs.
     """
-    seen: dict[str, dict[str, Any]] = {}
-    incidents_by_group: dict[tuple[str, str], list[tuple[datetime, float, float, dict[str, Any]]]] = {}
-    kept: list[dict[str, Any]] = []
-    dropped = 0
+    incident_inputs: list[Mapping[str, Any]] = []
+    other_inputs: list[Mapping[str, Any]] = []
 
-    for idx, raw in enumerate(signals):
+    for raw in signals:
+        st = str(raw.get("signal_type") or "unknown").strip().lower()
+        if st == "incident":
+            incident_inputs.append(raw)
+        else:
+            other_inputs.append(raw)
+
+    kept_incidents, dropped = _deduplicate_incident_signals(incident_inputs)
+
+    seen: dict[str, dict[str, Any]] = {}
+    kept_others: list[dict[str, Any]] = []
+    for idx, raw in enumerate(other_inputs):
         sig = dict(raw)
+        if isinstance(sig.get("merged_duplicate_ids"), list):
+            sig["merged_duplicate_ids"] = list(sig["merged_duplicate_ids"])
+        if isinstance(sig.get("merged_duplicate_codes"), list):
+            sig["merged_duplicate_codes"] = list(sig["merged_duplicate_codes"])
         st = str(sig.get("signal_type") or "unknown").strip().lower()
         sp = str(sig.get("species") or "unknown").strip().lower()
         explicit_key = sig.get("dedup_key")
         explicit_sig = f"k:{str(explicit_key).strip()}" if (explicit_key and str(explicit_key).strip()) else None
-
-        if st == "incident":
-            fp_raw = sig.get("content_fingerprint")
-            fp_sig = f"fp:inc:{str(fp_raw).strip()}" if (fp_raw and str(fp_raw).strip()) else None
-            code_raw = sig.get("code")
-            code_sig = f"code:inc:{str(code_raw).strip().lower()}" if (code_raw and str(code_raw).strip()) else None
-
-            matched_canonical: dict[str, Any] | None = None
-            for candidate_key in (explicit_sig, fp_sig, code_sig):
-                if candidate_key and candidate_key in seen:
-                    matched_canonical = seen[candidate_key]
-                    break
-
-            dt = ensure_utc(sig.get("timestamp"))
-            lat = sig.get("latitude")
-            lng = sig.get("longitude")
-            has_valid_coords = is_valid_coordinate(lat, lng)
-            inc_type = str(sig.get("incident_type") or "").strip().lower()
-            group_key = (sp, inc_type)
-
-            if matched_canonical is None and dt is not None and has_valid_coords:
-                lat_f = float(lat)
-                lng_f = float(lng)
-                for ex_dt, ex_lat, ex_lng, ex_sig in incidents_by_group.get(group_key, ()):
-                    if abs((dt - ex_dt).total_seconds()) <= INCIDENT_DEDUP_WINDOW_SECONDS:
-                        if haversine_km(lat_f, lng_f, ex_lat, ex_lng) <= INCIDENT_DEDUP_RADIUS_KM:
-                            matched_canonical = ex_sig
-                            break
-
-            if matched_canonical is not None:
-                dropped += 1
-                _record_merged_traceability(matched_canonical, sig)
-                for candidate_key in (explicit_sig, fp_sig, code_sig):
-                    if candidate_key and candidate_key not in seen:
-                        seen[candidate_key] = matched_canonical
-                continue
-
-            for candidate_key in (explicit_sig, fp_sig, code_sig):
-                if candidate_key:
-                    seen[candidate_key] = sig
-            if dt is not None and has_valid_coords:
-                incidents_by_group.setdefault(group_key, []).append(
-                    (dt, float(lat), float(lng), sig)
-                )
-            kept.append(sig)
-            continue
 
         if explicit_sig:
             key = explicit_sig
@@ -839,9 +950,9 @@ def deduplicate_conflict_signals(
             _record_merged_traceability(seen[key], sig)
             continue
         seen[key] = sig
-        kept.append(sig)
+        kept_others.append(sig)
 
-    return kept, dropped
+    return kept_incidents + kept_others, dropped
 
 
 def score_conflict_risk_zone(
