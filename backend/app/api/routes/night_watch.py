@@ -35,6 +35,7 @@ from app.schemas.alert import (
     AlertDetailResponse,
     AlertRecommendationItem,
     AlertResponse,
+    NotificationChannelStatusItem,
 )
 from app.schemas.common import PaginatedResponse
 from app.schemas.night_watch import (
@@ -355,6 +356,7 @@ def get_night_watch_alert_detail(
     alert_id: uuid.UUID,
     db: Session = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
 ) -> AlertDetailResponse:
     alert = db.get(Alert, alert_id)
     if alert is None or alert.source_type != "night_watch":
@@ -363,17 +365,19 @@ def get_night_watch_alert_detail(
             detail="Night Watch alert not found.",
         )
     assert_night_watch_range_access(db, principal, alert.forest_range, action="alert detail")
-    bundle = get_alert_detail_bundle(db, alert_id)
+    bundle = get_alert_detail_bundle(db, alert=alert, settings=settings)
     return AlertDetailResponse(
         alert=AlertResponse.model_validate(bundle["alert"]),
+        allowed_transitions=bundle["allowed_transitions"],
         recommendations=[
-            AlertRecommendationItem(**item)
-            for item in bundle["recommendations"]
-            if isinstance(item, dict)
+            AlertRecommendationItem.model_validate(r) for r in bundle["recommendations"]
         ],
+        advisory_notice=bundle["advisory_notice"],
         audit_logs=[AlertAuditLogResponse.model_validate(a) for a in bundle["audit_logs"]],
         deliveries=[AlertDeliveryResponse.model_validate(d) for d in bundle["deliveries"]],
-        advisory_notice=bundle["advisory_notice"],
+        channel_status=[
+            NotificationChannelStatusItem.model_validate(c) for c in bundle["channel_status"]
+        ],
     )
 
 
