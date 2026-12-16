@@ -191,6 +191,7 @@ class ImmediateTestWorker(VideoDetectionWorkerManager):
         settings=None,
         storage=None,
         pipeline=None,
+        expected_attempt: int | None = None,
     ) -> Future:
         fut: Future = Future()
         process_video_detection_job(
@@ -199,6 +200,7 @@ class ImmediateTestWorker(VideoDetectionWorkerManager):
             settings=settings,
             storage=storage,
             pipeline=pipeline,
+            expected_attempt=expected_attempt,
         )
         fut.set_result(None)
         return fut
