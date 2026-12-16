@@ -16,6 +16,7 @@ from app.api.routes import (
     incidents,
     ingest,
     iot,
+    night_watch,
     patrols,
     sightings,
     video_detections,
@@ -42,3 +43,4 @@ api_router.include_router(conflict_prediction.router)
 api_router.include_router(hotspots.router)
 api_router.include_router(data_readiness.router)
 api_router.include_router(iot.router)
+api_router.include_router(night_watch.router)

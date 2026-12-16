@@ -23,6 +23,7 @@ from app.services.animal_detection import get_animal_detection_pipeline
 from app.services.cctv_worker import get_cctv_worker_manager
 from app.services.hotspot_prediction_service import get_hotspot_worker_manager
 from app.services.megadescriptor import get_megadescriptor_extractor
+from app.services.night_watch_tasks import get_night_watch_worker_manager
 from app.services.seed import seed_demo_data
 from app.services.video_detection import get_video_worker_manager
 
@@ -149,6 +150,10 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
             get_hotspot_worker_manager().shutdown(wait=False)
         except Exception as exc:
             logger.warning("Error during hotspot worker shutdown cleanup: %s", exc)
+        try:
+            get_night_watch_worker_manager(settings).shutdown(wait=False)
+        except Exception as exc:
+            logger.warning("Error during Night Watch worker shutdown cleanup: %s", exc)
 
     application = FastAPI(
         title=settings.app_name,

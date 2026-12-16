@@ -22,6 +22,12 @@ from app.models.data_readiness import (
 )
 from app.models.hotspot import HotspotAnalysisRun, HotspotZone
 from app.models.incident import Incident
+from app.models.night_watch import (
+    NightWatchEventRecord,
+    NightWatchSchedule,
+    NightWatchScheduleAuditLog,
+    NightWatchZoneConfig,
+)
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
 from app.models.sighting import Sighting
@@ -65,6 +71,10 @@ __all__ = [
     "IotEventRecord",
     "UserAccount",
     "PasswordResetToken",
+    "NightWatchSchedule",
+    "NightWatchScheduleAuditLog",
+    "NightWatchZoneConfig",
+    "NightWatchEventRecord",
 ]
 
 

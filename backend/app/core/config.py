@@ -230,6 +230,22 @@ class Settings(BaseSettings):
     hotspot_weight_temporal_recurrence: float = 0.12
     hotspot_weight_settlement_proximity: float = 0.10
 
+    # Night Watch & Smart Emergency Alert System (Part 1 Backend Foundation)
+    night_watch_enabled: bool = True
+    night_watch_default_start_time: str = "23:00"
+    night_watch_default_end_time: str = "06:00"
+    night_watch_default_timezone: str = "Asia/Kolkata"
+    night_watch_default_min_confidence: float = 0.45
+    night_watch_default_cooldown_minutes: int = 30
+    night_watch_dedup_bucket_minutes: int = 10
+    night_watch_max_workers: int = 2
+    night_watch_task_timeout_seconds: int = 30
+    night_watch_task_max_retries: int = 3
+    night_watch_task_retry_backoff_seconds: int = 5
+    night_watch_celery_broker_url: str | None = None
+    night_watch_celery_result_backend: str | None = None
+    redis_url: str | None = None
+
     @model_validator(mode="before")
     @classmethod
     def drop_blank_env_placeholders(cls, data: Any) -> Any:
@@ -286,6 +302,9 @@ class Settings(BaseSettings):
         "sms_api_url",
         "sms_api_token",
         "sms_from_number",
+        "night_watch_celery_broker_url",
+        "night_watch_celery_result_backend",
+        "redis_url",
         mode="before",
     )
     @classmethod

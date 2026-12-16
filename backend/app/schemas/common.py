@@ -30,6 +30,7 @@ AlertSourceTypeLiteral = Literal[
     "manual",
     "detection_rule",
     "conflict_prediction",
+    "night_watch",
 ]
 
 NotificationChannelLiteral = Literal[

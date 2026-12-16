@@ -408,4 +408,19 @@ def record_cctv_detection_event(
         camera.latest_preview_object_key = snapshot_key
 
     db.flush()
+
+    # 4. Non-blocking Night Watch hook (evaluated strictly against event timestamp in background)
+    if settings.night_watch_enabled and (settings.environment or "").strip().lower() != "test":
+        try:
+            from app.services.night_watch_service import build_event_dict_from_cctv
+            from app.services.night_watch_tasks import get_night_watch_worker_manager
+
+            nw_payload = build_event_dict_from_cctv(event, camera)
+            get_night_watch_worker_manager(settings).submit_payload_nonblocking(
+                nw_payload,
+                settings=settings,
+            )
+        except Exception as nw_exc:
+            logger.warning("Night Watch CCTV hook skipped for event=%s: %s", event.id, nw_exc)
+
     return event

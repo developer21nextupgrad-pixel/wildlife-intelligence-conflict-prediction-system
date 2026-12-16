@@ -92,6 +92,7 @@ class AuthenticatedPrincipal:
     roles: frozenset[str]
     auth_method: str
     user_id: uuid.UUID | None = None
+    forest_ranges: frozenset[str] = frozenset()
 
     @property
     def effective_roles(self) -> set[str]:
@@ -152,6 +153,25 @@ def _extract_roles_from_claims(claims: dict[str, Any], role_claim: str) -> set[s
     return parsed
 
 
+def _extract_forest_ranges_from_claims(claims: dict[str, Any]) -> set[str]:
+    parsed: set[str] = set()
+    for key in ("forest_ranges", "allowed_ranges", "forest_range"):
+        val = claims.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            for part in val.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    parsed.add(cleaned)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                cleaned = str(item or "").strip()
+                if cleaned:
+                    parsed.add(cleaned)
+    return parsed
+
+
 def create_access_token(
     *,
     subject: str,
@@ -160,6 +180,7 @@ def create_access_token(
     role: str,
     settings: Settings,
     user_id: uuid.UUID | None = None,
+    forest_ranges: list[str] | tuple[str, ...] | None = None,
     expires_delta: timedelta | None = None,
 ) -> str:
     if not settings.auth_jwt_secret:
@@ -184,6 +205,10 @@ def create_access_token(
     }
     if user_id is not None:
         payload["uid"] = str(user_id)
+    if forest_ranges:
+        cleaned_ranges = [r.strip() for r in forest_ranges if str(r or "").strip()]
+        if cleaned_ranges:
+            payload["forest_ranges"] = cleaned_ranges
     return jwt.encode(payload, settings.auth_jwt_secret, algorithm="HS256")
 
 
@@ -308,6 +333,7 @@ def decode_and_verify_token(token: str, settings: Settings) -> AuthenticatedPrin
         roles=frozenset(roles),
         auth_method=auth_method,
         user_id=uid,
+        forest_ranges=frozenset(_extract_forest_ranges_from_claims(claims)),
     )
 
 

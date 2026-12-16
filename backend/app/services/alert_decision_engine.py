@@ -673,11 +673,16 @@ def dispatch_alert_notifications(
                 if existing is not None:
                     skipped_duplicates_count += 1
                     continue
+                user_label = (
+                    getattr(user, "display_name", None)
+                    or getattr(user, "full_name", None)
+                    or user.username
+                )
                 attempt = AlertDeliveryAttempt(
                     alert_id=alert.id,
                     officer_id=None,
                     recipient_user_id=user.id,
-                    officer_name=user.full_name,
+                    officer_name=user_label,
                     channel="in_app",
                     provider_name="wicps_in_app_inbox",
                     routing_basis="authorized_console_user",
@@ -685,7 +690,7 @@ def dispatch_alert_notifications(
                     status="delivered",
                     attempt_number=1,
                     dedup_key=dedup_key,
-                    detail=f"In-app alert notification recorded for authorized user {user.full_name}.",
+                    detail=f"In-app alert notification recorded for authorized user {user_label}.",
                 )
                 db.add(attempt)
                 created_deliveries.append(attempt)
@@ -1359,3 +1364,267 @@ def compute_alert_summary(
         "unread_in_app_notifications": unread_in_app,
         "channel_status": get_notification_channel_status(settings),
     }
+
+
+def create_night_watch_alert(
+    db: Session,
+    *,
+    night_watch_event_id: uuid.UUID,
+    event_category: str,
+    species: str | None,
+    severity: str,
+    risk_score: float,
+    scoring_version: str,
+    event_timestamp: datetime,
+    latitude: float,
+    longitude: float,
+    affected_village: str,
+    village_id: uuid.UUID | None,
+    district: str,
+    forest_range: str | None,
+    risk_zone_id: uuid.UUID | None,
+    zone_name: str | None,
+    animal_identity_id: uuid.UUID | None,
+    animal_detection_id: uuid.UUID | None,
+    evidence_ref: str | None,
+    event_fingerprint: str,
+    decision_explanation: str,
+    supporting_evidence: dict[str, Any],
+    risk_factors: list[dict[str, Any]],
+    schedule_context: dict[str, Any],
+    assigned_officer_ids: list[str] | None = None,
+    principal: AuthenticatedPrincipal | None = None,
+    settings: Settings | None = None,
+) -> tuple[Alert, bool, dict[str, Any]]:
+    """Extend the unified WICPS Alert Decision Engine for Night Watch emergency alerts.
+
+    Guarantees:
+    - Idempotent creation keyed on ``nw:{event_fingerprint}`` (never duplicates alerts).
+    - Persists into existing ``alerts`` and ``alert_audit_logs`` tables (no parallel engine).
+    - Produces a structured, notification-ready payload for Part 2 WhatsApp/SMS/escalation
+      WITHOUT dispatching external WhatsApp or SMS messages in Part 1.
+    - Advisory recommendations never auto-dispatch patrols or emergency hardware.
+
+    Returns ``(alert, created_new, notification_payload)``.
+    """
+    dedup_key = f"nw:{event_fingerprint}"[:180]
+    ext_key = f"nw:{event_fingerprint}"[:160]
+
+    existing = db.scalars(
+        select(Alert).where(
+            (Alert.external_ref_key == ext_key) | (Alert.dedup_key == dedup_key)
+        )
+    ).first()
+    if existing is not None:
+        existing_payload = (existing.supporting_evidence_json or {}).get("notification_payload") or {}
+        return existing, False, existing_payload
+
+    norm_sev = severity if severity in {"Critical", "High", "Medium", "Low"} else "High"
+    display_species = (
+        _normalize_species(species)
+        if species and species.strip()
+        else event_category.replace("_", " ").title()[:64]
+    )
+    resolved_village_id = village_id or resolve_village_id(db, None, affected_village, zone_name)
+    ev_ts_utc = (
+        event_timestamp.astimezone(timezone.utc)
+        if event_timestamp.tzinfo is not None
+        else event_timestamp.replace(tzinfo=timezone.utc)
+    )
+
+    # Resolve target officers (zone-assigned first, else ranked on-duty officers) for Part 2 payload
+    recipient_officers: list[dict[str, Any]] = []
+    if assigned_officer_ids:
+        valid_uuids: list[uuid.UUID] = []
+        for raw_oid in assigned_officer_ids:
+            try:
+                valid_uuids.append(uuid.UUID(str(raw_oid)))
+            except ValueError:
+                continue
+        if valid_uuids:
+            for off in db.scalars(
+                select(ForestOfficer).where(
+                    ForestOfficer.id.in_(valid_uuids),
+                    ForestOfficer.notification_enabled.is_(True),
+                )
+            ).all():
+                recipient_officers.append(
+                    {
+                        "officer_id": str(off.id),
+                        "name": off.name,
+                        "badge_number": off.badge_number,
+                        "role": off.role,
+                        "forest_range": off.forest_range,
+                        "routing_basis": "zone_assigned_officer",
+                        "whatsapp_opt_in": bool(off.whatsapp_opt_in),
+                        "sms_opt_in": bool(off.sms_opt_in),
+                    }
+                )
+    if not recipient_officers:
+        ranked = rank_officers_for_alert(
+            db,
+            latitude=latitude,
+            longitude=longitude,
+            district=district,
+            forest_range=forest_range,
+        )
+        for off, basis, dist_km in ranked[:3]:
+            if off.on_duty and off.notification_enabled:
+                recipient_officers.append(
+                    {
+                        "officer_id": str(off.id),
+                        "name": off.name,
+                        "badge_number": off.badge_number,
+                        "role": off.role,
+                        "forest_range": off.forest_range,
+                        "routing_basis": basis,
+                        "distance_km": round(dist_km, 2) if dist_km is not None else None,
+                        "whatsapp_opt_in": bool(off.whatsapp_opt_in),
+                        "sms_opt_in": bool(off.sms_opt_in),
+                    }
+                )
+
+    loc_label = zone_name or affected_village
+    cat_readable = event_category.replace("_", " ").title()
+    title = f"Night Watch {norm_sev}: {cat_readable} — {loc_label}"[:240]
+    message = (
+        f"Night Watch alert triggered during restricted monitoring hours for {cat_readable}"
+        f"{f' ({display_species})' if species else ''} at {loc_label} "
+        f"({district}{f', {forest_range}' if forest_range else ''}). "
+        f"Occurred at {ev_ts_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}. "
+        f"{decision_explanation}"
+    )
+
+    notification_payload: dict[str, Any] = {
+        "schema_version": "night_watch_notification_v1",
+        "night_watch_event_id": str(night_watch_event_id),
+        "severity": norm_sev,
+        "priority": SEVERITY_RANK.get(norm_sev, 2),
+        "event_category": event_category,
+        "species": display_species,
+        "risk_score": round(float(risk_score), 2),
+        "scoring_version": scoring_version,
+        "is_heuristic_score": True,
+        "event_timestamp_utc": ev_ts_utc.isoformat(),
+        "event_local_iso": schedule_context.get("event_local_iso"),
+        "timezone": schedule_context.get("timezone_name"),
+        "location": {
+            "zone_id": str(risk_zone_id) if risk_zone_id else None,
+            "zone_name": zone_name,
+            "affected_village": affected_village,
+            "district": district,
+            "forest_range": forest_range,
+            "latitude": round(float(latitude), 6),
+            "longitude": round(float(longitude), 6),
+        },
+        "evidence_ref": evidence_ref,
+        "summary": title,
+        "explanation": decision_explanation,
+        "recipients": recipient_officers,
+        "channels_eligible": ["in_app", "whatsapp", "sms"],
+        "dispatch_status": "notification_ready_part2_pending",
+        "advisory_only": True,
+    }
+
+    evidence_payload: dict[str, Any] = {
+        **supporting_evidence,
+        "night_watch_event_id": str(night_watch_event_id),
+        "event_category": event_category,
+        "event_fingerprint": event_fingerprint,
+        "schedule_context": schedule_context,
+        "risk_factors": risk_factors,
+        "notification_ready": True,
+        "notification_payload": notification_payload,
+        "is_heuristic_score": True,
+        "calibrated_probability": None,
+    }
+
+    recommendations = build_alert_recommendations(
+        severity=norm_sev,
+        species=display_species,
+        affected_village=affected_village,
+        district=district,
+        forest_range=forest_range,
+        risk_score=risk_score,
+        supporting_evidence=evidence_payload,
+    )
+
+    use_postgis = is_postgres_backend(db)
+    alert = Alert(
+        title=title,
+        message=message,
+        severity=norm_sev,
+        species=display_species[:64],
+        affected_village=affected_village[:160],
+        village_id=resolved_village_id,
+        district=district[:120],
+        forest_range=forest_range[:120] if forest_range else None,
+        latitude=float(latitude),
+        longitude=float(longitude),
+        geom=make_point_geom(float(latitude), float(longitude), use_postgis),
+        alert_time=ev_ts_utc.strftime("%Y-%m-%d %H:%M UTC"),
+        triggered_at=ev_ts_utc,
+        acknowledged=False,
+        response_status="Pending Dispatch",
+        lifecycle_status="New",
+        source_type="night_watch",
+        risk_zone_id=risk_zone_id,
+        animal_identity_id=animal_identity_id,
+        animal_detection_id=animal_detection_id,
+        image_url=evidence_ref[:512] if evidence_ref and evidence_ref.startswith(("/", "http")) else None,
+        risk_score=round(float(risk_score), 2),
+        is_heuristic_score=True,
+        scoring_version=scoring_version,
+        supporting_evidence_json=evidence_payload,
+        recommended_actions_json=recommendations,
+        dedup_key=dedup_key,
+        external_ref_key=ext_key,
+        risk_reason=decision_explanation,
+        updated_by=principal.audit_label if principal else "WICPS Night Watch Engine",
+        is_demo=False,
+    )
+    db.add(alert)
+    db.flush()
+
+    notification_payload["alert_id"] = str(alert.id)
+
+    record_alert_audit(
+        db,
+        alert=alert,
+        action="generated_from_night_watch",
+        principal=principal,
+        actor_fallback="WICPS Night Watch Engine",
+        from_status=None,
+        to_status="New",
+        note=(
+            f"Night Watch created {norm_sev} alert for {event_category} "
+            f"(heuristic score {risk_score:.1f}/100, schedule='{schedule_context.get('matched_schedule_name')}')."
+        ),
+        metadata={
+            "night_watch_event_id": str(night_watch_event_id),
+            "event_category": event_category,
+            "event_fingerprint": event_fingerprint,
+            "risk_score": round(float(risk_score), 2),
+            "scoring_version": scoring_version,
+            "notification_ready": True,
+        },
+    )
+
+    # Update active alert counter on RiskZone if linked
+    if risk_zone_id is not None:
+        rz = db.get(RiskZone, risk_zone_id)
+        if rz is not None:
+            rz.active_alert_count = int(rz.active_alert_count or 0) + 1
+
+    # Record in-app inbox entry ONLY (no WhatsApp/SMS dispatch in Part 1)
+    dispatch_alert_notifications(
+        db,
+        alert=alert,
+        channels=["in_app"],
+        principal=principal,
+        settings=settings,
+    )
+
+    db.flush()
+    return alert, True, notification_payload
+

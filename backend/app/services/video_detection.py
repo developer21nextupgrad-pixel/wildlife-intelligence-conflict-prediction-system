@@ -1462,6 +1462,38 @@ def process_video_detection_job(
             # Output keys are now durably owned by the completed job
             uploaded_temp_keys.clear()
 
+        # Non-blocking Night Watch per-track submission (NEVER per frame; requires real coordinates)
+        if (
+            cfg.night_watch_enabled
+            and (cfg.environment or "").strip().lower() != "test"
+            and tracks_summary
+            and job_latitude is not None
+            and job_longitude is not None
+        ):
+            try:
+                from app.services.night_watch_service import build_event_dict_from_video_track
+                from app.services.night_watch_tasks import get_night_watch_worker_manager
+
+                nw_mgr = get_night_watch_worker_manager(cfg)
+                for track_item in tracks_summary:
+                    first_sec = float(track_item.get("first_seen_seconds") or 0.0)
+                    track_ts = base_observed_at + timedelta(seconds=max(0.0, first_sec))
+                    nw_payload = build_event_dict_from_video_track(
+                        job_id=job_id,
+                        track_summary=track_item,
+                        event_timestamp=track_ts,
+                        latitude=float(job_latitude),
+                        longitude=float(job_longitude),
+                        evidence_ref=thumb_key or processed_key,
+                    )
+                    nw_mgr.submit_payload_nonblocking(
+                        nw_payload,
+                        session_factory=session_factory,
+                        settings=cfg,
+                    )
+            except Exception as nw_exc:
+                logger.warning("Night Watch video track hook skipped for job=%s: %s", job_id, nw_exc)
+
         logger.info(
             "Completed video detection job=%s attempt=%d worker=%s frames=%d events=%d unique_animals=%d reid_resolved=%d primary=%s duration_ms=%d",
             job_id,
