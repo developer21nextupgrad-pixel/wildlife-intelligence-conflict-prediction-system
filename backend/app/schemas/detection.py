@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class BoundingBoxResponse(BaseModel):
@@ -21,6 +21,10 @@ class ClassificationCandidateResponse(BaseModel):
     common_name: str | None = None
     scientific_name: str | None = None
     confidence: float = Field(..., ge=0.0, le=1.0)
+    taxonomy_id: str | None = None
+    taxonomic_rank: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
+    regional_boost_applied: float | None = None
 
 
 class ReidCandidateResponse(BaseModel):
@@ -32,11 +36,20 @@ class ReidCandidateResponse(BaseModel):
 
 
 class CropQualitySummaryResponse(BaseModel):
-    passed: bool
+    model_config = ConfigDict(extra="allow")
+
+    passed: bool | None = None
     reason: str | None = None
-    width: int = 0
-    height: int = 0
-    blur_score: float = 0.0
+    width: int | None = None
+    height: int | None = None
+    blur_score: float | None = None
+    quality_score: float | None = None
+    area_ratio: float | None = None
+    edge_clipped: bool | None = None
+    is_blurry: bool | None = None
+    is_low_light: bool | None = None
+    is_low_resolution: bool | None = None
+    reasons: list[str] = Field(default_factory=list)
 
 
 class DetectionItemResponse(BaseModel):
@@ -48,7 +61,16 @@ class DetectionItemResponse(BaseModel):
     common_name: str | None = None
     scientific_name: str | None = None
     taxonomic_level: str | None = None
+    taxonomic_rank: str | None = None
+    classification_status: str | None = None
+    classification_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     taxonomy_raw: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
+    original_prediction: str | None = None
+    original_prediction_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    uncertainty_reason: str | None = None
+    regional_context: dict[str, Any] | None = None
     species_confidence: float = Field(..., ge=0.0, le=1.0)
     prediction_source: str | None = None
     needs_review: bool = False
@@ -113,6 +135,10 @@ class AnimalDetectionResponse(BaseModel):
     primary_common_name: str | None = None
     primary_scientific_name: str | None = None
     primary_confidence: float | None = None
+    primary_taxonomic_rank: str | None = None
+    primary_classification_status: str | None = None
+    primary_taxonomy_id: str | None = None
+    primary_hierarchy: dict[str, Any] | None = None
     country_code: str | None = None
     admin1_region: str | None = None
     camera_id: uuid.UUID | None = None

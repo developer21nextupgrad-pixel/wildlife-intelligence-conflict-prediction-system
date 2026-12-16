@@ -70,7 +70,12 @@ test('getEligibleMergeTargets and validateMergeSelection enforce same-species & 
   const tiger1 = makeAnimal({ id: 't1', animalCode: 'TIG-001', species: 'Bengal Tiger' });
   const tiger2 = makeAnimal({ id: 't2', animalCode: 'TIG-002', species: 'Panthera tigris' });
   const tigerMerged = makeAnimal({ id: 't3', animalCode: 'TIG-003', status: 'merged' });
-  const leopard1 = makeAnimal({ id: 'l1', animalCode: 'LEO-001', species: 'Indian Leopard' });
+  const leopard1 = makeAnimal({
+    id: 'l1',
+    animalCode: 'LEO-001',
+    species: 'Indian Leopard',
+    scientificName: 'Panthera pardus',
+  });
 
   const targets = getEligibleMergeTargets(tiger1, [tiger1, tiger2, tigerMerged, leopard1]);
   assert.deepEqual(
@@ -82,6 +87,34 @@ test('getEligibleMergeTargets and validateMergeSelection enforce same-species & 
   assert.equal(validateMergeSelection(tiger1, tiger1).valid, false);
   assert.equal(validateMergeSelection(tiger1, leopard1).valid, false);
   assert.equal(validateMergeSelection(tiger1, tigerMerged).valid, false);
+
+  const grayWolf = makeAnimal({
+    id: 'w1',
+    animalCode: 'WLF-001',
+    species: 'Gray Wolf',
+    scientificName: 'Canis lupus',
+  });
+  const domesticDog = makeAnimal({
+    id: 'd1',
+    animalCode: 'DOG-001',
+    species: 'Domestic Dog',
+    scientificName: 'Canis lupus familiaris',
+  });
+  const asianElephant = makeAnimal({
+    id: 'e1',
+    animalCode: 'ELP-001',
+    species: 'Asian Elephant',
+    scientificName: 'Elephas maximus',
+  });
+  const africanElephant = makeAnimal({
+    id: 'e2',
+    animalCode: 'AEL-001',
+    species: 'African Savanna Elephant',
+    scientificName: 'Loxodonta africana',
+  });
+  assert.equal(validateMergeSelection(grayWolf, domesticDog).valid, false);
+  assert.equal(validateMergeSelection(asianElephant, africanElephant).valid, false);
+  assert.deepEqual(getEligibleMergeTargets(grayWolf, [grayWolf, domesticDog]), []);
 });
 
 test('buildAnimalRegistryQueryParams encodes source, location, and inclusive date_to', () => {

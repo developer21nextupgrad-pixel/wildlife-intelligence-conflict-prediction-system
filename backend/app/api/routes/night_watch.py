@@ -12,10 +12,12 @@ created inside WICPS's unified ``alerts`` table with ``notification_ready=true``
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+import json
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,9 @@ from app.core.database import get_db
 from app.core.security import AuthenticatedPrincipal, require_roles
 from app.models import (
     Alert,
+    AlertDeliveryAttempt,
+    ForestOfficer,
+    NightWatchEscalationEvent,
     NightWatchEventRecord,
     NightWatchSchedule,
     NightWatchScheduleAuditLog,
@@ -37,12 +42,22 @@ from app.schemas.alert import (
     AlertResponse,
     NotificationChannelStatusItem,
 )
+from app.schemas.animal_intelligence import ForestOfficerResponse
 from app.schemas.common import PaginatedResponse
 from app.schemas.night_watch import (
+    NightWatchAlertActionRequest,
     NightWatchDashboardResponse,
+    NightWatchEscalationEventResponse,
+    NightWatchEscalationPolicyCreate,
+    NightWatchEscalationPolicyResponse,
+    NightWatchEscalationPolicyUpdate,
+    NightWatchEscalationSweepResponse,
     NightWatchEventIngestRequest,
     NightWatchEventResponse,
+    NightWatchNotificationStatusResponse,
+    NightWatchOfficerContactUpdate,
     NightWatchRecoveryResponse,
+    NightWatchRetrySweepResponse,
     NightWatchScheduleAuditLogResponse,
     NightWatchScheduleCreate,
     NightWatchScheduleResponse,
@@ -50,9 +65,23 @@ from app.schemas.night_watch import (
     NightWatchStatusResponse,
     NightWatchZoneConfigUpdate,
     NightWatchZoneItem,
+    WhatsAppWebhookResultResponse,
 )
-from app.services.alert_decision_engine import get_alert_detail_bundle
+from app.services.alert_decision_engine import (
+    get_alert_detail_bundle,
+    get_notification_channel_status,
+)
 from app.services.filters import apply_date_window, paginate_select
+from app.services.night_watch_delivery_core import mask_phone_number, normalize_e164_phone
+from app.services.night_watch_escalation_service import (
+    create_escalation_policy,
+    evaluate_pending_escalations,
+    list_escalation_policies,
+    manual_retry_delivery_attempt,
+    perform_night_watch_alert_action,
+    process_due_notification_retries,
+    update_escalation_policy,
+)
 from app.services.night_watch_service import (
     assert_night_watch_range_access,
     build_night_watch_dashboard,
@@ -68,6 +97,11 @@ from app.services.night_watch_service import (
 from app.services.night_watch_tasks import (
     get_night_watch_worker_manager,
     recover_failed_night_watch_events,
+)
+from app.services.whatsapp_cloud_service import (
+    get_whatsapp_provider_status,
+    process_meta_whatsapp_webhook,
+    verify_meta_webhook_challenge,
 )
 
 router = APIRouter(prefix="/night-watch", tags=["Night Watch"])
@@ -577,3 +611,484 @@ def recover_night_watch_tasks_endpoint(
     _ = principal
     summary = recover_failed_night_watch_events(settings=settings, limit=limit)
     return NightWatchRecoveryResponse(**summary)
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Officer Alert Lifecycle Actions & Escalation Timeline
+# ---------------------------------------------------------------------------
+
+
+def _load_night_watch_alert_or_404(db: Session, alert_id: uuid.UUID) -> Alert:
+    alert = db.get(Alert, alert_id)
+    if alert is None or alert.source_type != "night_watch":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Night Watch alert not found.",
+        )
+    return alert
+
+
+@router.post(
+    "/alerts/{alert_id}/acknowledge",
+    response_model=AlertResponse,
+    summary="Acknowledge a Night Watch alert and stop automatic escalation",
+)
+def acknowledge_night_watch_alert(
+    alert_id: uuid.UUID,
+    payload: NightWatchAlertActionRequest | None = None,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> AlertResponse:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    res = perform_night_watch_alert_action(
+        db,
+        alert=alert,
+        action="acknowledge",
+        principal=principal,
+        remarks=payload.remarks if payload else None,
+        settings=settings,
+    )
+    return AlertResponse.model_validate(res["alert"])
+
+
+@router.post(
+    "/alerts/{alert_id}/investigate",
+    response_model=AlertResponse,
+    summary="Mark a Night Watch alert as Investigating (In Progress)",
+)
+def investigate_night_watch_alert(
+    alert_id: uuid.UUID,
+    payload: NightWatchAlertActionRequest | None = None,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> AlertResponse:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    res = perform_night_watch_alert_action(
+        db,
+        alert=alert,
+        action="investigate",
+        principal=principal,
+        remarks=payload.remarks if payload else None,
+        settings=settings,
+    )
+    return AlertResponse.model_validate(res["alert"])
+
+
+@router.post(
+    "/alerts/{alert_id}/action-taken",
+    response_model=AlertResponse,
+    summary="Record field mitigation action taken for a Night Watch alert",
+)
+def action_taken_night_watch_alert(
+    alert_id: uuid.UUID,
+    payload: NightWatchAlertActionRequest | None = None,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> AlertResponse:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    res = perform_night_watch_alert_action(
+        db,
+        alert=alert,
+        action="action_taken",
+        principal=principal,
+        remarks=payload.remarks if payload else None,
+        settings=settings,
+    )
+    return AlertResponse.model_validate(res["alert"])
+
+
+@router.post(
+    "/alerts/{alert_id}/resolve",
+    response_model=AlertResponse,
+    summary="Resolve a Night Watch alert, stop escalation, and cancel pending retries",
+)
+def resolve_night_watch_alert(
+    alert_id: uuid.UUID,
+    payload: NightWatchAlertActionRequest | None = None,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> AlertResponse:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    res = perform_night_watch_alert_action(
+        db,
+        alert=alert,
+        action="resolve",
+        principal=principal,
+        remarks=payload.remarks if payload else None,
+        settings=settings,
+    )
+    return AlertResponse.model_validate(res["alert"])
+
+
+@router.post(
+    "/alerts/{alert_id}/escalate",
+    response_model=AlertResponse,
+    summary="Manually escalate a Night Watch alert to backup or supervisor officer",
+)
+def manual_escalate_night_watch_alert(
+    alert_id: uuid.UUID,
+    payload: NightWatchAlertActionRequest | None = None,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> AlertResponse:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    res = perform_night_watch_alert_action(
+        db,
+        alert=alert,
+        action="escalate",
+        principal=principal,
+        remarks=payload.remarks if payload else None,
+        target_officer_id=payload.target_officer_id if payload else None,
+        notify_channels=list(payload.notify_channels) if payload and payload.notify_channels else None,
+        settings=settings,
+    )
+    return AlertResponse.model_validate(res["alert"])
+
+
+@router.get(
+    "/alerts/{alert_id}/escalations",
+    response_model=list[NightWatchEscalationEventResponse],
+    summary="Get immutable escalation and officer-response timeline for a Night Watch alert",
+)
+def list_night_watch_alert_escalations(
+    alert_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+) -> list[NightWatchEscalationEventResponse]:
+    alert = _load_night_watch_alert_or_404(db, alert_id)
+    assert_night_watch_range_access(db, principal, alert.forest_range, action="escalation history")
+    rows = list(
+        db.scalars(
+            select(NightWatchEscalationEvent)
+            .where(NightWatchEscalationEvent.alert_id == alert_id)
+            .order_by(desc(NightWatchEscalationEvent.created_at))
+        ).all()
+    )
+    return [NightWatchEscalationEventResponse.model_validate(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Escalation Policy CRUD & Manual Sweep Trigger
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/escalation-policies",
+    response_model=list[NightWatchEscalationPolicyResponse],
+    summary="List configurable Night Watch escalation policies (global, range, zone)",
+)
+def list_escalation_policies_endpoint(
+    scope_type: str | None = Query(default=None),
+    forest_range: str | None = Query(default=None),
+    enabled: bool | None = Query(default=None),
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+) -> list[NightWatchEscalationPolicyResponse]:
+    rows = list_escalation_policies(
+        db,
+        principal=principal,
+        scope_type=scope_type,
+        forest_range=forest_range,
+        enabled=enabled,
+    )
+    return [NightWatchEscalationPolicyResponse.model_validate(r) for r in rows]
+
+
+@router.post(
+    "/escalation-policies",
+    response_model=NightWatchEscalationPolicyResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a Night Watch escalation policy (reviewer/admin only)",
+)
+def create_escalation_policy_endpoint(
+    payload: NightWatchEscalationPolicyCreate,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("reviewer")),
+) -> NightWatchEscalationPolicyResponse:
+    row = create_escalation_policy(db, payload=payload.model_dump(), principal=principal)
+    return NightWatchEscalationPolicyResponse.model_validate(row)
+
+
+@router.patch(
+    "/escalation-policies/{policy_id}",
+    response_model=NightWatchEscalationPolicyResponse,
+    summary="Update a Night Watch escalation policy (reviewer/admin only)",
+)
+def update_escalation_policy_endpoint(
+    policy_id: uuid.UUID,
+    payload: NightWatchEscalationPolicyUpdate,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("reviewer")),
+) -> NightWatchEscalationPolicyResponse:
+    row = update_escalation_policy(
+        db,
+        policy_id=policy_id,
+        updates=payload.model_dump(exclude_unset=True),
+        principal=principal,
+    )
+    return NightWatchEscalationPolicyResponse.model_validate(row)
+
+
+@router.post(
+    "/escalations/evaluate",
+    response_model=NightWatchEscalationSweepResponse,
+    summary="Evaluate unacknowledged Night Watch alerts for timeout escalation (reviewer/admin)",
+)
+def evaluate_escalations_endpoint(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("reviewer")),
+    settings: Settings = Depends(get_settings),
+) -> NightWatchEscalationSweepResponse:
+    _ = principal
+    summary = evaluate_pending_escalations(db, limit=limit, settings=settings)
+    return NightWatchEscalationSweepResponse(**summary)
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Notification Monitoring, Status & Retry Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/notifications/status",
+    response_model=NightWatchNotificationStatusResponse,
+    summary="Get honest Meta WhatsApp Cloud API & notification channel readiness and queue counts",
+)
+def get_night_watch_notification_status(
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+    settings: Settings = Depends(get_settings),
+) -> NightWatchNotificationStatusResponse:
+    allowed_ranges = resolve_principal_allowed_ranges(db, principal)
+    nw_alert_ids = select(Alert.id).where(Alert.source_type == "night_watch")
+    if allowed_ranges is not None:
+        nw_alert_ids = nw_alert_ids.where(func.lower(Alert.forest_range).in_(list(allowed_ranges)))
+
+    rows = list(
+        db.scalars(
+            select(AlertDeliveryAttempt).where(AlertDeliveryAttempt.alert_id.in_(nw_alert_ids))
+        ).all()
+    )
+    totals: dict[str, int] = {}
+    retrying = 0
+    dead_letter = 0
+    for r in rows:
+        st = (r.status or "UNKNOWN").upper()
+        totals[st] = totals.get(st, 0) + 1
+        if st == "RETRYING":
+            retrying += 1
+        if r.dead_lettered_at is not None:
+            dead_letter += 1
+
+    return NightWatchNotificationStatusResponse(
+        generated_at_utc=datetime.now(timezone.utc),
+        whatsapp=get_whatsapp_provider_status(settings),
+        channels=get_notification_channel_status(settings),
+        totals_by_status=totals,
+        retrying_queue_count=retrying,
+        dead_letter_count=dead_letter,
+    )
+
+
+@router.get(
+    "/notifications",
+    response_model=PaginatedResponse[AlertDeliveryResponse],
+    summary="List Night Watch notification delivery attempts with provider status & retry metadata",
+)
+def list_night_watch_notifications(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    channel: str | None = Query(default=None),
+    delivery_status: str | None = Query(default=None, alias="status"),
+    alert_id: uuid.UUID | None = Query(default=None),
+    forest_range: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("operator")),
+) -> PaginatedResponse[AlertDeliveryResponse]:
+    allowed_ranges = resolve_principal_allowed_ranges(db, principal)
+    alert_filter = select(Alert.id).where(Alert.source_type == "night_watch")
+    if forest_range and forest_range != "All":
+        assert_night_watch_range_access(db, principal, forest_range, action="notification listing")
+        alert_filter = alert_filter.where(func.lower(Alert.forest_range) == forest_range.strip().lower())
+    elif allowed_ranges is not None:
+        alert_filter = alert_filter.where(func.lower(Alert.forest_range).in_(list(allowed_ranges)))
+
+    stmt = select(AlertDeliveryAttempt).where(AlertDeliveryAttempt.alert_id.in_(alert_filter))
+    if alert_id is not None:
+        stmt = stmt.where(AlertDeliveryAttempt.alert_id == alert_id)
+    if channel and channel != "All":
+        stmt = stmt.where(func.lower(AlertDeliveryAttempt.channel) == channel.strip().lower())
+    if delivery_status and delivery_status != "All":
+        stmt = stmt.where(func.upper(AlertDeliveryAttempt.status) == delivery_status.strip().upper())
+
+    stmt = stmt.order_by(desc(AlertDeliveryAttempt.attempted_at))
+    items, total, current_page, current_size, total_pages = paginate_select(
+        db, stmt, page, page_size
+    )
+    return PaginatedResponse[AlertDeliveryResponse](
+        items=[AlertDeliveryResponse.model_validate(item) for item in items],
+        total=total,
+        page=current_page,
+        page_size=current_size,
+        total_pages=total_pages,
+    )
+
+
+@router.post(
+    "/notifications/{delivery_id}/retry",
+    response_model=AlertDeliveryResponse,
+    summary="Manually retry a failed or retrying Night Watch notification (reviewer/admin)",
+)
+def retry_night_watch_notification_endpoint(
+    delivery_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("reviewer")),
+    settings: Settings = Depends(get_settings),
+) -> AlertDeliveryResponse:
+    row = manual_retry_delivery_attempt(
+        db,
+        delivery_id=delivery_id,
+        principal=principal,
+        settings=settings,
+    )
+    return AlertDeliveryResponse.model_validate(row)
+
+
+@router.post(
+    "/notifications/process-retries",
+    response_model=NightWatchRetrySweepResponse,
+    summary="Process due Night Watch notification retries (admin only)",
+)
+def process_night_watch_retries_endpoint(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("admin")),
+    settings: Settings = Depends(get_settings),
+) -> NightWatchRetrySweepResponse:
+    _ = principal
+    summary = process_due_notification_retries(db, limit=limit, settings=settings)
+    return NightWatchRetrySweepResponse(**summary)
+
+
+@router.patch(
+    "/officers/{officer_id}/contact",
+    response_model=ForestOfficerResponse,
+    summary="Update an authorized officer's WhatsApp E.164 phone, opt-in, and duty flags (reviewer/admin)",
+)
+def update_officer_contact_endpoint(
+    officer_id: uuid.UUID,
+    payload: NightWatchOfficerContactUpdate,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_roles("reviewer")),
+) -> ForestOfficerResponse:
+    officer = db.get(ForestOfficer, officer_id)
+    if officer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Forest officer not found.",
+        )
+    assert_night_watch_range_access(db, principal, officer.forest_range, action="officer contact update")
+    updates = payload.model_dump(exclude_unset=True)
+    if "whatsapp_phone" in updates:
+        raw_phone = updates["whatsapp_phone"]
+        if raw_phone is None or str(raw_phone).strip() == "":
+            officer.whatsapp_phone = None
+        else:
+            ok, digits, err = normalize_e164_phone(raw_phone)
+            if not ok or not digits:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=err or "Invalid E.164 WhatsApp phone number.",
+                )
+            officer.whatsapp_phone = f"+{digits}"
+    for field in ("whatsapp_opt_in", "sms_opt_in", "notification_enabled", "on_duty", "is_active"):
+        if field in updates and updates[field] is not None:
+            setattr(officer, field, bool(updates[field]))
+    db.commit()
+    db.refresh(officer)
+    resp = ForestOfficerResponse.model_validate(officer)
+    resp.has_whatsapp_phone = bool(officer.whatsapp_phone)
+    resp.whatsapp_phone_masked = mask_phone_number(officer.whatsapp_phone)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Official Meta WhatsApp Cloud API Webhook (Verification & Delivery Receipts)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/webhooks/whatsapp",
+    response_class=PlainTextResponse,
+    summary="Meta WhatsApp Cloud API webhook verification challenge",
+)
+def verify_whatsapp_webhook(
+    hub_mode: str | None = Query(default=None, alias="hub.mode"),
+    hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    ok, challenge, err = verify_meta_webhook_challenge(
+        hub_mode=hub_mode,
+        hub_verify_token=hub_verify_token,
+        hub_challenge=hub_challenge,
+        expected_verify_token=settings.whatsapp_webhook_verify_token,
+    )
+    if not ok or challenge is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=err or "WhatsApp webhook verification failed.",
+        )
+    return PlainTextResponse(content=challenge, status_code=status.HTTP_200_OK)
+
+
+@router.post(
+    "/webhooks/whatsapp",
+    response_model=WhatsAppWebhookResultResponse,
+    summary="Meta WhatsApp Cloud API signed delivery status callback (SENT/DELIVERED/READ/FAILED)",
+)
+async def receive_whatsapp_webhook(
+    request: Request,
+    x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> WhatsAppWebhookResultResponse:
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON webhook payload.",
+        )
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload must be a JSON object.",
+        )
+
+    result = process_meta_whatsapp_webhook(
+        db,
+        raw_body=raw_body,
+        payload=payload,
+        signature_header=x_hub_signature_256,
+        settings=settings,
+    )
+    if not result["signature_verified"]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=result.get("error") or "Invalid WhatsApp webhook signature.",
+        )
+    return WhatsAppWebhookResultResponse(
+        signature_verified=True,
+        processed_count=result["processed_count"],
+        applied_count=result["applied_count"],
+        duplicate_count=result["duplicate_count"],
+        ignored_count=result["ignored_count"],
+    )

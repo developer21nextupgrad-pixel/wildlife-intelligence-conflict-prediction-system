@@ -47,6 +47,7 @@ import { SettingsView } from './components/SettingsView';
 import { ThermalIngestionView } from './components/ThermalIngestionView';
 import { AnimalDetectionView } from './components/AnimalDetectionView';
 import { DataReadinessView, DataReadinessSubTab } from './components/DataReadinessView';
+import { NightWatchView } from './components/NightWatchView';
 import { WildlifeAiAssistant } from './components/WildlifeAiAssistant';
 import { AssistantMapLocation } from './utils/assistantHelpers';
 import { Menu, X, TreePine, Users, Server, AlertTriangle, RefreshCw } from 'lucide-react';
@@ -623,6 +624,9 @@ export default function App() {
     if (activeTab === 'alerts') return 'alert-management';
     if (activeTab === 'patrols') return 'patrol-operations';
     if (activeTab === 'analytics') return 'analytics-reports';
+    if (activeTab === 'nightwatch' || activeTab === 'night_watch' || activeTab === 'night-watch') {
+      return 'night-watch';
+    }
     if (activeTab === 'detection' || activeTab === 'detections' || activeTab === 'species-id') {
       return 'animal-detection';
     }
@@ -975,6 +979,15 @@ export default function App() {
               isApiLoading={isSyncingApi}
               apiError={apiError}
               onRetrySync={handleManualRetrySync}
+            />
+          )}
+
+          {/* 7.5. Night Watch & Smart Emergency Escalation */}
+          {resolvedTab === 'night-watch' && (
+            <NightWatchView
+              currentUser={currentUser}
+              selectedDistrict={selectedDistrict}
+              onAlertsMutated={() => void refreshAllData({ forceRefresh: true })}
             />
           )}
 

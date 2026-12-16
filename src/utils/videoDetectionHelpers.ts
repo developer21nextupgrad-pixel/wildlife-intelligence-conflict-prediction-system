@@ -22,6 +22,10 @@ export interface ApiVideoSpeciesSummaryDto {
   species_label: string;
   common_name?: string | null;
   scientific_name?: string | null;
+  taxonomic_rank?: string | null;
+  classification_status?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
   unique_count: number;
   total_appearances: number;
   avg_confidence: number;
@@ -37,6 +41,14 @@ export interface ApiVideoTrackSummaryDto {
   species_label: string;
   common_name?: string | null;
   scientific_name?: string | null;
+  taxonomic_rank?: string | null;
+  classification_status?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
+  original_prediction?: string | null;
+  uncertainty_reason?: string | null;
+  detector_confidence?: number | null;
+  classification_confidence?: number | null;
   first_seen_seconds: number;
   last_seen_seconds: number;
   duration_seconds: number;
@@ -68,6 +80,13 @@ export interface ApiVideoDetectionEventDto {
   scientific_name?: string | null;
   detector_confidence: number;
   species_confidence: number;
+  classification_confidence?: number | null;
+  taxonomic_rank?: string | null;
+  classification_status?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
+  original_prediction?: string | null;
+  uncertainty_reason?: string | null;
   needs_review?: boolean;
   bbox: {
     xmin: number;
@@ -172,6 +191,10 @@ export interface ApiVideoDetectionJobDto {
   unique_animals_count: number;
   primary_species?: string | null;
   primary_confidence?: number | null;
+  primary_taxonomic_rank?: string | null;
+  primary_classification_status?: string | null;
+  primary_taxonomy_id?: string | null;
+  primary_hierarchy?: Record<string, string | null> | null;
   species_summary?: ApiVideoSpeciesSummaryDto[];
   tracks_summary?: ApiVideoTrackSummaryDto[];
   events?: ApiVideoDetectionEventDto[];
@@ -393,6 +416,10 @@ export function mapVideoSpeciesSummaryFromApi(dto: ApiVideoSpeciesSummaryDto): V
     speciesLabel: dto.species_label,
     commonName: dto.common_name ?? null,
     scientificName: dto.scientific_name ?? null,
+    taxonomicRank: dto.taxonomic_rank ?? null,
+    classificationStatus: dto.classification_status ?? null,
+    taxonomyId: dto.taxonomy_id ?? null,
+    taxonomicHierarchy: dto.taxonomic_hierarchy ?? null,
     uniqueCount: Number(dto.unique_count ?? 0),
     totalAppearances: Number(dto.total_appearances ?? 0),
     avgConfidence: Number(dto.avg_confidence ?? 0),
@@ -413,6 +440,18 @@ export function mapVideoTrackSummaryFromApi(
     speciesLabel: dto.species_label,
     commonName: dto.common_name ?? null,
     scientificName: dto.scientific_name ?? null,
+    taxonomicRank: dto.taxonomic_rank ?? null,
+    classificationStatus: dto.classification_status ?? null,
+    taxonomyId: dto.taxonomy_id ?? null,
+    taxonomicHierarchy: dto.taxonomic_hierarchy ?? null,
+    originalPrediction: dto.original_prediction ?? null,
+    uncertaintyReason: dto.uncertainty_reason ?? null,
+    detectorConfidence:
+      dto.detector_confidence !== undefined && dto.detector_confidence !== null
+        ? Number(dto.detector_confidence)
+        : null,
+    classificationConfidence:
+      dto.classification_confidence !== undefined ? dto.classification_confidence : undefined,
     firstSeenSeconds: Number(dto.first_seen_seconds ?? 0),
     lastSeenSeconds: Number(dto.last_seen_seconds ?? 0),
     durationSeconds: Number(dto.duration_seconds ?? 0),
@@ -451,6 +490,14 @@ export function mapVideoEventFromApi(dto: ApiVideoDetectionEventDto): VideoDetec
     scientificName: dto.scientific_name ?? null,
     detectorConfidence: Number(dto.detector_confidence),
     speciesConfidence: Number(dto.species_confidence),
+    classificationConfidence:
+      dto.classification_confidence !== undefined ? dto.classification_confidence : undefined,
+    taxonomicRank: dto.taxonomic_rank ?? null,
+    classificationStatus: dto.classification_status ?? null,
+    taxonomyId: dto.taxonomy_id ?? null,
+    taxonomicHierarchy: dto.taxonomic_hierarchy ?? null,
+    originalPrediction: dto.original_prediction ?? null,
+    uncertaintyReason: dto.uncertainty_reason ?? null,
     needsReview: Boolean(dto.needs_review),
     bbox: {
       xmin: Number(dto.bbox?.xmin ?? 0),
@@ -571,6 +618,10 @@ export function mapVideoJobFromApi(
       dto.primary_confidence !== undefined && dto.primary_confidence !== null
         ? Number(dto.primary_confidence)
         : null,
+    primaryTaxonomicRank: dto.primary_taxonomic_rank ?? null,
+    primaryClassificationStatus: dto.primary_classification_status ?? null,
+    primaryTaxonomyId: dto.primary_taxonomy_id ?? null,
+    primaryHierarchy: dto.primary_hierarchy ?? null,
     speciesSummary: Array.isArray(dto.species_summary)
       ? dto.species_summary.map(mapVideoSpeciesSummaryFromApi)
       : [],

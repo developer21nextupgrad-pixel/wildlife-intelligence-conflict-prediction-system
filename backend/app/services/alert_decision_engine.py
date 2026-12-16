@@ -345,18 +345,10 @@ def build_alert_recommendations(
 
 
 def get_notification_channel_status(settings: Settings | None = None) -> list[dict[str, Any]]:
-    cfg = settings or get_settings()
+    from app.services.whatsapp_cloud_service import get_whatsapp_provider_status
 
-    whatsapp_has_creds = bool(cfg.whatsapp_api_url and cfg.whatsapp_api_token)
-    if not cfg.whatsapp_provider_enabled:
-        wa_status = "disabled"
-        wa_detail = "WhatsApp gateway is disabled (set WHATSAPP_PROVIDER_ENABLED=true and provider credentials to activate)."
-    elif not whatsapp_has_creds:
-        wa_status = "configuration_required"
-        wa_detail = "WhatsApp is enabled but WHATSAPP_API_URL / WHATSAPP_API_TOKEN are not configured."
-    else:
-        wa_status = "ready"
-        wa_detail = "External WhatsApp webhook provider configured."
+    cfg = settings or get_settings()
+    wa_info = get_whatsapp_provider_status(cfg)
 
     sms_has_creds = bool(cfg.sms_api_url and cfg.sms_api_token)
     if not cfg.sms_provider_enabled:
@@ -380,11 +372,11 @@ def get_notification_channel_status(settings: Settings | None = None) -> list[di
         },
         {
             "channel": "whatsapp",
-            "enabled": bool(cfg.whatsapp_provider_enabled),
-            "configured": whatsapp_has_creds,
-            "status": wa_status,
-            "provider_name": "whatsapp_webhook" if whatsapp_has_creds else "unconfigured",
-            "detail": wa_detail,
+            "enabled": bool(wa_info["enabled"]),
+            "configured": bool(wa_info["configured"]),
+            "status": str(wa_info["status"]),
+            "provider_name": str(wa_info["provider_name"]),
+            "detail": str(wa_info["detail"]),
         },
         {
             "channel": "sms",

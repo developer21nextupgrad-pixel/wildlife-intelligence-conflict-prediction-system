@@ -34,11 +34,30 @@ class UnifiedDetectionHistoryItem(BaseModel):
     thumbnail_url: str | None = None
 
 
+class TaxonReferenceItem(BaseModel):
+    taxonomy_id: str
+    scientific_name: str
+    common_name: str
+    taxonomic_rank: str
+    hierarchy: dict[str, str] = Field(default_factory=dict)
+    species_family: str
+    aliases: list[str] = Field(default_factory=list)
+
+
+class TaxonReferenceListResponse(BaseModel):
+    items: list[TaxonReferenceItem]
+    total: int
+
+
 class AnimalIdentitySummaryResponse(BaseModel):
     id: uuid.UUID
     animal_code: str
     species: str
+    species_family: str | None = None
     scientific_name: str | None = None
+    taxonomic_rank: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
     species_prefix: str
     status: str
     verification_status: str
@@ -228,6 +247,9 @@ class ForestOfficerResponse(BaseModel):
     duty_status: str
     on_duty: bool
     notification_enabled: bool
+    is_active: bool = True
+    has_whatsapp_phone: bool = False
+    whatsapp_phone_masked: str | None = None
     created_at: datetime
     updated_at: datetime
 

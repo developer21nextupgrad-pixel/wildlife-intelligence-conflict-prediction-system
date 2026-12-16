@@ -34,6 +34,7 @@ from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescrip
 from app.services.reid_service import canonical_species_display, resolve_animal_identity
 from app.services.spatial import haversine_km, make_point_geom
 from app.services.storage import ObjectStorageBackend
+from app.services.taxonomy_service import resolve_taxonomy
 from app.services.wildlife_intelligence import (
     ResolvedLocationContext,
     _count_repeat_sightings,
@@ -107,6 +108,13 @@ def record_cctv_detection_event(
     animal_crop: Image.Image | None = None,
     reid_extractor: MegaDescriptorExtractor | None = None,
     cached_track_identity: dict[str, Any] | None = None,
+    classification_confidence: float | None = None,
+    taxonomic_rank: str | None = None,
+    classification_status: str | None = None,
+    taxonomy_id: str | None = None,
+    taxonomic_hierarchy: dict[str, Any] | None = None,
+    original_prediction: str | None = None,
+    uncertainty_reason: str | None = None,
 ) -> CctvDetectionEvent:
     """Persists a deduplicated CCTV detection event, resolves permanent Animal Identity via the shared
     Re-ID engine, links an automated Sighting, and evaluates AlertRules.
@@ -116,6 +124,18 @@ def record_cctv_detection_event(
         now = now.replace(tzinfo=timezone.utc)
     event_id = uuid.uuid4()
     species_clean = canonical_species_display(common_name or species_label) or species_label
+    parsed_tax = resolve_taxonomy(scientific_name or common_name or species_label)
+    eff_rank = taxonomic_rank or parsed_tax.taxonomic_rank
+    eff_status = classification_status or (
+        "needs_review" if needs_review else ("subspecies_confirmed" if eff_rank == "subspecies" else "species_confirmed")
+    )
+    eff_cls_conf = (
+        round(float(classification_confidence), 4)
+        if classification_confidence is not None
+        else None
+    )
+    eff_taxonomy_id = taxonomy_id or parsed_tax.taxonomy_id
+    eff_hierarchy = taxonomic_hierarchy or parsed_tax.to_hierarchy_dict()
     date_prefix = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
     effective_dedup_key = (dedup_key or f"{camera.id}:{track_id}:{int(now.timestamp())}")[:160]
@@ -150,6 +170,13 @@ def record_cctv_detection_event(
         scientific_name=scientific_name[:160] if scientific_name else None,
         detector_confidence=round(float(detector_confidence), 4),
         species_confidence=round(float(species_confidence), 4),
+        classification_confidence=eff_cls_conf,
+        taxonomic_rank=eff_rank[:32] if eff_rank else None,
+        classification_status=eff_status[:48] if eff_status else None,
+        taxonomy_id=eff_taxonomy_id[:80] if eff_taxonomy_id else None,
+        taxonomic_hierarchy=eff_hierarchy,
+        original_prediction=(original_prediction or species_clean)[:160] if (original_prediction or species_clean) else None,
+        uncertainty_reason=uncertainty_reason[:120] if uncertainty_reason else None,
         needs_review=bool(needs_review),
         bbox=bbox or {},
         detected_at=now,

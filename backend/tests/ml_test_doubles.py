@@ -19,9 +19,13 @@ from PIL import Image
 from app.services.animal_detection import (
     AnimalDetectionPipeline,
     clamp_normalized_bbox,
-    parse_speciesnet_taxonomy,
+)
+from app.services.classification_confidence import (
+    classify_with_hierarchy,
+    evaluate_crop_quality,
 )
 from app.services.megadescriptor import MegaDescriptorExtractor
+from app.services.regional_biodiversity import apply_bounded_regional_context
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "animal_detection"
 
@@ -252,45 +256,66 @@ class FakeAnimalDetectionPipeline(AnimalDetectionPipeline):
 
         for idx, spec in enumerate(specs, start=1):
             bbox_dict = clamp_normalized_bbox(list(spec.bbox), width, height)
-            parsed = parse_speciesnet_taxonomy(spec.taxonomy_raw)
-            needs_review = (
-                parsed.is_generic_or_unknown
-                or spec.species_confidence < self.min_species_confidence
-            )
-            species_label = (
-                "Unknown / Needs Review"
-                if needs_review
-                else (parsed.common_name or "Unknown / Needs Review")
-            )
             x0, y0 = bbox_dict["pixel_xmin"], bbox_dict["pixel_ymin"]
             x1 = min(width, x0 + max(1, bbox_dict["pixel_width"]))
             y1 = min(height, y0 + max(1, bbox_dict["pixel_height"]))
             crop_img = pil_image.crop((x0, y0, x1, y1)) if x1 > x0 and y1 > y0 else pil_image
-            reid_status = self.reid_hook.extract_status(crop_img, species_label)
+
+            crop_q = evaluate_crop_quality(
+                xmin=float(bbox_dict["xmin"]),
+                ymin=float(bbox_dict["ymin"]),
+                width=float(bbox_dict["width"]),
+                height=float(bbox_dict["height"]),
+                image_width=width,
+                image_height=height,
+            )
+            if self.geofence_enabled:
+                regional_res = apply_bounded_regional_context(
+                    [(spec.taxonomy_raw, spec.species_confidence)],
+                    country_code=clean_country,
+                    admin1_region=clean_admin1,
+                )
+                adjusted_cands = regional_res.candidates
+                reg_meta = regional_res.regional_context
+            else:
+                adjusted_cands = [(spec.taxonomy_raw, spec.species_confidence)]
+                reg_meta = None
+            decision = classify_with_hierarchy(
+                detector_confidence=spec.detector_confidence,
+                ensemble_raw_label=spec.taxonomy_raw,
+                ensemble_score=spec.species_confidence,
+                prediction_source="classifier+geofence_rollup" if self.geofence_enabled else "classifier",
+                raw_candidates=adjusted_cands,
+                min_species_confidence=self.min_species_confidence,
+                crop_quality=crop_q,
+                regional_context=reg_meta,
+            )
+            reid_status = self.reid_hook.extract_status(crop_img, decision.species_label)
 
             item = {
                 "index": idx,
                 "category": "animal",
-                "detector_confidence": round(spec.detector_confidence, 4),
+                "detector_confidence": decision.detector_confidence,
                 "bbox": bbox_dict,
-                "species_label": species_label,
-                "common_name": parsed.common_name,
-                "scientific_name": parsed.scientific_name,
-                "taxonomic_level": parsed.taxonomic_level,
+                "species_label": decision.species_label,
+                "common_name": decision.common_name,
+                "scientific_name": decision.scientific_name,
+                "taxonomic_level": decision.taxonomic_level,
+                "taxonomic_rank": decision.taxonomic_rank,
+                "classification_status": decision.classification_status,
                 "taxonomy_raw": spec.taxonomy_raw,
-                "species_confidence": round(spec.species_confidence, 4),
-                "prediction_source": "classifier+geofence_rollup" if self.geofence_enabled else "classifier",
-                "needs_review": needs_review,
-                "top_candidates": [
-                    {
-                        "species_label": parsed.common_name,
-                        "common_name": parsed.common_name,
-                        "scientific_name": parsed.scientific_name,
-                        "confidence": round(spec.species_confidence, 4),
-                    }
-                ]
-                if parsed.common_name
-                else [],
+                "taxonomy_id": decision.taxonomy_id,
+                "taxonomic_hierarchy": decision.taxonomic_hierarchy,
+                "species_confidence": decision.species_confidence,
+                "classification_confidence": decision.classification_confidence,
+                "prediction_source": decision.prediction_source,
+                "needs_review": decision.needs_review,
+                "uncertainty_reason": decision.uncertainty_reason,
+                "original_prediction": decision.original_prediction,
+                "original_prediction_confidence": decision.original_prediction_confidence,
+                "top_candidates": decision.top_candidates,
+                "crop_quality": crop_q.to_dict(),
+                "regional_context": reg_meta,
                 "individual_reid_status": reid_status,
             }
             parsed_items.append(item)
@@ -303,6 +328,10 @@ class FakeAnimalDetectionPipeline(AnimalDetectionPipeline):
             primary_common = None
             primary_scientific = None
             primary_conf = None
+            primary_rank = None
+            primary_status = None
+            primary_taxonomy_id = None
+            primary_hierarchy = None
         else:
             ranked_animals = sorted(
                 animal_items,
@@ -321,6 +350,10 @@ class FakeAnimalDetectionPipeline(AnimalDetectionPipeline):
             primary_common = lead["common_name"]
             primary_scientific = lead["scientific_name"]
             primary_conf = lead["species_confidence"]
+            primary_rank = lead["taxonomic_rank"]
+            primary_status = lead["classification_status"]
+            primary_taxonomy_id = lead["taxonomy_id"]
+            primary_hierarchy = lead["taxonomic_hierarchy"]
 
         duration_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
         return {
@@ -331,6 +364,10 @@ class FakeAnimalDetectionPipeline(AnimalDetectionPipeline):
             "primary_common_name": primary_common,
             "primary_scientific_name": primary_scientific,
             "primary_confidence": primary_conf,
+            "primary_taxonomic_rank": primary_rank,
+            "primary_classification_status": primary_status,
+            "primary_taxonomy_id": primary_taxonomy_id,
+            "primary_hierarchy": primary_hierarchy,
             "country_code": clean_country,
             "admin1_region": clean_admin1,
             "detector_model": self._detector_model_name,

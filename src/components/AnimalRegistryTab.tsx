@@ -4,6 +4,7 @@ import {
   AnimalIdentitySummary,
   AnimalSighting,
   DetectionSourceType,
+  TaxonReferenceItem,
   UnifiedDetectionHistoryItem,
 } from '../types';
 import { ApiBridgeError, apiBridge } from '../services/apiBridge';
@@ -16,6 +17,10 @@ import {
   getEligibleMergeTargets,
   validateMergeSelection,
 } from '../utils/unifiedIdentityHelpers';
+import {
+  formatTaxonomicBreadcrumb,
+  formatTaxonomicRankLabel,
+} from '../utils/taxonomyHelpers';
 import {
   canDeleteAnimalIdentityCard,
   formatAnimalHistoryClearMessage,
@@ -95,6 +100,7 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
   const [sightings, setSightings] = useState<AnimalSighting[]>([]);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [historySourceFilter, setHistorySourceFilter] = useState<'all' | DetectionSourceType>('all');
+  const [referenceTaxa, setReferenceTaxa] = useState<TaxonReferenceItem[]>([]);
 
   // Merge duplicate identity modal state
   const [isMergeOpen, setIsMergeOpen] = useState<boolean>(false);
@@ -210,6 +216,41 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
   useEffect(() => {
     void loadAnimals();
   }, [loadAnimals]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiBridge
+      .getReferenceTaxa()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.items)) {
+          setReferenceTaxa(res.items);
+        }
+      })
+      .catch(() => {
+        // Fallback gracefully to observed animal species if reference endpoint is unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const dynamicSpeciesOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const t of referenceTaxa) {
+      if (t.commonName && t.commonName.trim()) {
+        names.add(t.commonName.trim());
+      }
+    }
+    for (const a of animals) {
+      if (a.species && a.species.trim()) {
+        names.add(a.species.trim());
+      }
+    }
+    if (speciesFilter && speciesFilter !== 'All') {
+      names.add(speciesFilter);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [referenceTaxa, animals, speciesFilter]);
 
   const loadSelectedDetail = useCallback(async (id: string) => {
     setLoadingDetail(true);
@@ -520,13 +561,12 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
               aria-label="Filter registry by species"
               className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
             >
-              <option value="All">All Species</option>
-              <option value="Asian Elephant">Asian Elephant</option>
-              <option value="Bengal Tiger">Bengal Tiger</option>
-              <option value="Indian Leopard">Indian Leopard</option>
-              <option value="Sloth Bear">Sloth Bear</option>
-              <option value="Wild Boar">Wild Boar</option>
-              <option value="Gaur">Gaur</option>
+              <option value="All">All Species ({dynamicSpeciesOptions.length})</option>
+              {dynamicSpeciesOptions.map((sp) => (
+                <option key={sp} value={sp}>
+                  {sp}
+                </option>
+              ))}
             </select>
             <select
               value={sourceFilter}
@@ -754,7 +794,20 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                             {a.verificationStatus}
                           </span>
                         </div>
-                        <div className="text-xs font-semibold text-white truncate">{a.species}</div>
+                        <div className="text-xs font-semibold text-white truncate">
+                          {a.species}
+                          {a.scientificName && (
+                            <span className="ml-1.5 font-normal italic text-slate-400 text-[11px]">
+                              ({a.scientificName})
+                            </span>
+                          )}
+                        </div>
+                        {(a.taxonomicRank || a.speciesFamily) && (
+                          <div className="text-[10px] font-mono text-slate-400 truncate">
+                            {a.taxonomicRank ? formatTaxonomicRankLabel(a.taxonomicRank) : 'Taxon'}
+                            {a.speciesFamily ? ` · family ${a.speciesFamily}` : ''}
+                          </div>
+                        )}
                         {a.detectionSources.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1">
                             {a.detectionSources.map((src) => {
@@ -863,6 +916,25 @@ export const AnimalRegistryTab: React.FC<AnimalRegistryTabProps> = ({
                       </span>
                     ) : null}
                   </div>
+                  {(detail.taxonomicRank || detail.taxonomicHierarchy || detail.speciesFamily) && (
+                    <div className="text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-x-1.5">
+                      {detail.taxonomicRank && <span>{formatTaxonomicRankLabel(detail.taxonomicRank)}</span>}
+                      {detail.speciesFamily && (
+                        <>
+                          {detail.taxonomicRank && <span className="text-slate-600">·</span>}
+                          <span>Re-ID clade: {detail.speciesFamily}</span>
+                        </>
+                      )}
+                      {formatTaxonomicBreadcrumb(detail.taxonomicHierarchy, detail.taxonomicRank) && (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-slate-500">
+                            {formatTaxonomicBreadcrumb(detail.taxonomicHierarchy, detail.taxonomicRank)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     {detail.detectionSources.map((src) => {
                       const meta = getDetectionSourceMeta(src);

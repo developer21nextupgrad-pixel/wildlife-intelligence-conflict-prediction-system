@@ -14,6 +14,13 @@ import {
 } from '../utils/requestCoordinator';
 import { AuthenticatedUserProfile } from '../utils/authStorage';
 import { getCctvConnectionBadge } from '../utils/cctvHelpers';
+import {
+  formatSeparatedConfidences,
+  formatTaxonomicBreadcrumb,
+  formatTaxonomicRankLabel,
+  formatUncertaintyReason,
+  getClassificationStatusMeta,
+} from '../utils/taxonomyHelpers';
 import { AuthCctvPreview } from './AuthCctvPreview';
 import { AuthImage } from './AuthImage';
 import { CctvCameraModal } from './CctvCameraModal';
@@ -743,7 +750,16 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {events.map((ev) => (
+            {events.map((ev) => {
+              const evConf = formatSeparatedConfidences(
+                ev.detectorConfidence,
+                ev.classificationConfidence,
+                ev.speciesConfidence
+              );
+              const statusMeta = ev.classificationStatus
+                ? getClassificationStatusMeta(ev.classificationStatus)
+                : null;
+              return (
               <div
                 key={ev.id}
                 onClick={() => setSelectedEvent(ev)}
@@ -768,10 +784,30 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                     <span className="text-xs font-bold text-white truncate">
                       {ev.speciesLabel}
                     </span>
-                    <span className="text-[10px] font-mono font-bold text-emerald-300 shrink-0">
-                      {Math.round(ev.speciesConfidence * 100)}%
+                    <span
+                      className={`text-[10px] font-mono font-bold shrink-0 tabular-nums ${
+                        evConf.hasClassifierScore ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {evConf.hasClassifierScore ? evConf.speciesText : `Det ${evConf.detectorText}`}
                     </span>
                   </div>
+
+                  {(ev.scientificName || ev.taxonomicRank || statusMeta) && (
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {ev.scientificName && <span className="italic">{ev.scientificName}</span>}
+                      {ev.scientificName && (ev.taxonomicRank || statusMeta) ? ' · ' : ''}
+                      {ev.taxonomicRank && (
+                        <span className="font-mono">{formatTaxonomicRankLabel(ev.taxonomicRank)}</span>
+                      )}
+                      {statusMeta && (
+                        <span className={`font-mono ${statusMeta.textClass}`}>
+                          {ev.taxonomicRank ? ' · ' : ''}
+                          {statusMeta.label}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
                     <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
@@ -786,7 +822,7 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                     <span className="truncate">{ev.cameraCode || ev.locationName}</span>
                   </div>
 
-                  <div className="flex items-center gap-1 text-[10px] text-slate-400">
+                  <div className="flex items-center gap-1 text-[10px] text-slate-400 tabular-nums">
                     <Clock className="w-3 h-3 shrink-0" />
                     <span className="truncate">{formatDateTime(ev.detectedAt)}</span>
                   </div>
@@ -820,7 +856,8 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -985,22 +1022,73 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                   />
                 </div>
               )}
+              <div className="space-y-1.5">
+                {(selectedEvent.scientificName || selectedEvent.taxonomicHierarchy || selectedEvent.classificationStatus) && (
+                  <div className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-slate-300">
+                      {selectedEvent.scientificName && (
+                        <span className="italic font-semibold text-white">{selectedEvent.scientificName}</span>
+                      )}
+                      {selectedEvent.taxonomicRank && (
+                        <span className="font-mono text-slate-400">
+                          {selectedEvent.scientificName ? ' · ' : ''}
+                          {formatTaxonomicRankLabel(selectedEvent.taxonomicRank)}
+                        </span>
+                      )}
+                      {selectedEvent.classificationStatus && (
+                        <span className={`font-mono ${getClassificationStatusMeta(selectedEvent.classificationStatus).textClass}`}>
+                          {' · '}
+                          {getClassificationStatusMeta(selectedEvent.classificationStatus).label}
+                        </span>
+                      )}
+                    </div>
+                    {formatTaxonomicBreadcrumb(selectedEvent.taxonomicHierarchy, selectedEvent.taxonomicRank) && (
+                      <div className="font-mono text-[10px] text-slate-500">
+                        {formatTaxonomicBreadcrumb(selectedEvent.taxonomicHierarchy, selectedEvent.taxonomicRank)}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {formatUncertaintyReason(selectedEvent.uncertaintyReason, selectedEvent.originalPrediction, null) && (
+                  <div className="bg-amber-950/35 border border-amber-800/50 rounded-xl px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {formatUncertaintyReason(
+                        selectedEvent.uncertaintyReason,
+                        selectedEvent.originalPrediction,
+                        null
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+              {(() => {
+                const modalConf = formatSeparatedConfidences(
+                  selectedEvent.detectorConfidence,
+                  selectedEvent.classificationConfidence,
+                  selectedEvent.speciesConfidence
+                );
+                return (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
-                  <div className="text-[10px] text-slate-500">Species Confidence</div>
-                  <div className="font-mono font-bold text-emerald-300 mt-0.5">
-                    {(selectedEvent.speciesConfidence * 100).toFixed(1)}%
+                  <div className="text-[10px] text-slate-500">Species Classifier</div>
+                  <div
+                    className={`font-mono font-bold mt-0.5 tabular-nums ${
+                      modalConf.hasClassifierScore ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {modalConf.speciesText}
                   </div>
                 </div>
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
-                  <div className="text-[10px] text-slate-500">Detector Confidence</div>
-                  <div className="font-mono font-bold text-sky-300 mt-0.5">
-                    {(selectedEvent.detectorConfidence * 100).toFixed(1)}%
+                  <div className="text-[10px] text-slate-500">Detector Localization</div>
+                  <div className="font-mono font-bold text-sky-300 mt-0.5 tabular-nums">
+                    {modalConf.detectorText}
                   </div>
                 </div>
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
                   <div className="text-[10px] text-slate-500">GPS Coordinates</div>
-                  <div className="font-mono text-slate-200 mt-0.5">
+                  <div className="font-mono text-slate-200 mt-0.5 tabular-nums">
                     {selectedEvent.latitude.toFixed(4)}, {selectedEvent.longitude.toFixed(4)}
                   </div>
                 </div>
@@ -1015,6 +1103,8 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                   </div>
                 </div>
               </div>
+                );
+              })()}
             </div>
           </div>
         </div>

@@ -273,7 +273,7 @@ class NightWatchEventResponse(BaseModel):
 
 
 class NightWatchStatusResponse(BaseModel):
-    module: str = "WICPS Night Watch & Smart Emergency Alert System (Part 1)"
+    module: str = "WICPS Night Watch & Smart Emergency Alert System (Part 1 & Part 2)"
     enabled: bool
     currently_active: bool
     evaluated_at_utc: datetime
@@ -285,7 +285,8 @@ class NightWatchStatusResponse(BaseModel):
     monitored_zones_count: int
     background_executor_mode: str
     celery_broker_configured: bool
-    whatsapp_delivery_phase: str = "Deferred to Part 2 (alerts marked notification_ready=true)"
+    whatsapp_delivery_phase: str = "Part 2 Active"
+    whatsapp_provider_status: dict[str, Any] | None = None
     detection_capabilities: dict[str, dict[str, Any]]
 
 
@@ -305,6 +306,11 @@ class NightWatchDashboardResponse(BaseModel):
     events_by_risk_category: dict[str, int]
     events_by_category: dict[str, int]
     active_night_watch_alerts_count: int
+    unacknowledged_alerts_count: int = 0
+    escalated_alerts_count: int = 0
+    failed_deliveries_count: int = 0
+    sent_whatsapp_count: int = 0
+    whatsapp_provider_status: dict[str, Any] | None = None
     monitored_zones_count: int
     recent_events: list[NightWatchEventResponse] = Field(default_factory=list)
 
@@ -314,3 +320,144 @@ class NightWatchRecoveryResponse(BaseModel):
     retried: int
     dead_lettered: int
     succeeded: int
+
+
+# ---------------------------------------------------------------------------
+# Night Watch Part 2 — Escalation Policies, Officer Actions & Notifications
+# ---------------------------------------------------------------------------
+
+NightWatchChannelLiteral = Literal["in_app", "whatsapp", "sms"]
+
+
+class NightWatchEscalationPolicyCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=160)
+    scope_type: NightWatchScopeLiteral = "global"
+    forest_range: str | None = Field(default=None, max_length=120)
+    risk_zone_id: UUID | None = None
+    min_severity: NightWatchRiskCategoryLiteral = "Medium"
+    enabled: bool = True
+    ack_timeout_minutes: int = Field(default=10, ge=1, le=240)
+    max_escalation_levels: int = Field(default=2, ge=1, le=3)
+    retry_interval_minutes: int = Field(default=5, ge=1, le=120)
+    max_notification_retries: int = Field(default=3, ge=0, le=10)
+    critical_immediate_dispatch: bool = True
+    critical_notify_supervisor: bool = False
+    channels: list[NightWatchChannelLiteral] = Field(default_factory=lambda: ["in_app", "whatsapp"])
+    primary_officer_id: UUID | None = None
+    backup_officer_id: UUID | None = None
+    supervisor_officer_id: UUID | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class NightWatchEscalationPolicyUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=160)
+    min_severity: NightWatchRiskCategoryLiteral | None = None
+    enabled: bool | None = None
+    ack_timeout_minutes: int | None = Field(default=None, ge=1, le=240)
+    max_escalation_levels: int | None = Field(default=None, ge=1, le=3)
+    retry_interval_minutes: int | None = Field(default=None, ge=1, le=120)
+    max_notification_retries: int | None = Field(default=None, ge=0, le=10)
+    critical_immediate_dispatch: bool | None = None
+    critical_notify_supervisor: bool | None = None
+    channels: list[NightWatchChannelLiteral] | None = None
+    primary_officer_id: UUID | None = None
+    backup_officer_id: UUID | None = None
+    supervisor_officer_id: UUID | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class NightWatchEscalationPolicyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    scope_type: str
+    forest_range: str | None = None
+    risk_zone_id: UUID | None = None
+    min_severity: str
+    enabled: bool
+    ack_timeout_minutes: int
+    max_escalation_levels: int
+    retry_interval_minutes: int
+    max_notification_retries: int
+    critical_immediate_dispatch: bool
+    critical_notify_supervisor: bool
+    channels_json: list[str] = Field(default_factory=list)
+    primary_officer_id: UUID | None = None
+    backup_officer_id: UUID | None = None
+    supervisor_officer_id: UUID | None = None
+    notes: str | None = None
+    created_by: str | None = None
+    updated_by: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class NightWatchEscalationEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    alert_id: UUID
+    policy_id: UUID | None = None
+    escalation_level: int
+    event_type: str
+    target_officer_id: UUID | None = None
+    target_officer_name: str | None = None
+    previous_officer_id: UUID | None = None
+    previous_status: str | None = None
+    new_status: str | None = None
+    actor_name: str
+    actor_role: str | None = None
+    acted_by_user_id: UUID | None = None
+    reason: str | None = None
+    idempotency_key: str | None = None
+    metadata_json: dict[str, Any] | None = None
+    created_at: datetime
+
+
+class NightWatchAlertActionRequest(BaseModel):
+    remarks: str | None = Field(default=None, max_length=1500)
+    target_officer_id: UUID | None = None
+    notify_channels: list[NightWatchChannelLiteral] | None = None
+
+
+class NightWatchOfficerContactUpdate(BaseModel):
+    whatsapp_phone: str | None = Field(default=None, max_length=32)
+    whatsapp_opt_in: bool | None = None
+    sms_opt_in: bool | None = None
+    notification_enabled: bool | None = None
+    on_duty: bool | None = None
+    is_active: bool | None = None
+
+
+class NightWatchNotificationStatusResponse(BaseModel):
+    generated_at_utc: datetime
+    whatsapp: dict[str, Any]
+    channels: list[dict[str, Any]]
+    totals_by_status: dict[str, int] = Field(default_factory=dict)
+    retrying_queue_count: int = 0
+    dead_letter_count: int = 0
+
+
+class NightWatchRetrySweepResponse(BaseModel):
+    scanned: int
+    sent: int
+    retrying: int
+    dead_lettered: int
+    cancelled: int
+
+
+class NightWatchEscalationSweepResponse(BaseModel):
+    scanned: int
+    escalated: int
+    waiting: int
+    max_level_reached: int
+    skipped_inactive_officers: int
+
+
+class WhatsAppWebhookResultResponse(BaseModel):
+    signature_verified: bool
+    processed_count: int
+    applied_count: int
+    duplicate_count: int
+    ignored_count: int

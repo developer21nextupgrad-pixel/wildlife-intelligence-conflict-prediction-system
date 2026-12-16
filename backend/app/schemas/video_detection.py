@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, Field
@@ -11,6 +11,10 @@ class VideoSpeciesSummaryItem(BaseModel):
     species_label: str
     common_name: str | None = None
     scientific_name: str | None = None
+    taxonomic_rank: str | None = None
+    classification_status: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
     unique_count: int = Field(..., ge=0)
     total_appearances: int = Field(..., ge=0)
     avg_confidence: float = Field(..., ge=0.0, le=1.0)
@@ -26,6 +30,14 @@ class VideoTrackSummaryItem(BaseModel):
     species_label: str
     common_name: str | None = None
     scientific_name: str | None = None
+    taxonomic_rank: str | None = None
+    classification_status: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
+    original_prediction: str | None = None
+    uncertainty_reason: str | None = None
+    detector_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    classification_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     first_seen_seconds: float = Field(..., ge=0.0)
     last_seen_seconds: float = Field(..., ge=0.0)
     duration_seconds: float = Field(..., ge=0.0)
@@ -57,6 +69,13 @@ class VideoDetectionEventResponse(BaseModel):
     scientific_name: str | None = None
     detector_confidence: float = Field(..., ge=0.0, le=1.0)
     species_confidence: float = Field(..., ge=0.0, le=1.0)
+    classification_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    taxonomic_rank: str | None = None
+    classification_status: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
+    original_prediction: str | None = None
+    uncertainty_reason: str | None = None
     needs_review: bool = False
     bbox: BoundingBoxResponse
     is_track_first_seen: bool = False
@@ -149,6 +168,10 @@ class VideoDetectionJobResponse(BaseModel):
     unique_animals_count: int
     primary_species: str | None = None
     primary_confidence: float | None = None
+    primary_taxonomic_rank: str | None = None
+    primary_classification_status: str | None = None
+    primary_taxonomy_id: str | None = None
+    primary_hierarchy: dict[str, Any] | None = None
     species_summary: list[VideoSpeciesSummaryItem] = Field(default_factory=list)
     tracks_summary: list[VideoTrackSummaryItem] = Field(default_factory=list)
     events: list[VideoDetectionEventResponse] = Field(default_factory=list)

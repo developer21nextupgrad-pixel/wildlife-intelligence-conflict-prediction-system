@@ -57,6 +57,13 @@ export interface ApiCctvDetectionEventDto {
   scientific_name?: string | null;
   detector_confidence: number;
   species_confidence: number;
+  classification_confidence?: number | null;
+  taxonomic_rank?: string | null;
+  classification_status?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
+  original_prediction?: string | null;
+  uncertainty_reason?: string | null;
   needs_review?: boolean;
   bbox?: Record<string, number>;
   detected_at: string;
@@ -271,6 +278,14 @@ export function mapCctvEventFromApi(
     scientificName: dto.scientific_name ?? null,
     detectorConfidence: Number(dto.detector_confidence),
     speciesConfidence: Number(dto.species_confidence),
+    classificationConfidence:
+      dto.classification_confidence !== undefined ? dto.classification_confidence : undefined,
+    taxonomicRank: dto.taxonomic_rank ?? null,
+    classificationStatus: dto.classification_status ?? null,
+    taxonomyId: dto.taxonomy_id ?? null,
+    taxonomicHierarchy: dto.taxonomic_hierarchy ?? null,
+    originalPrediction: dto.original_prediction ?? null,
+    uncertaintyReason: dto.uncertainty_reason ?? null,
     needsReview: Boolean(dto.needs_review),
     bbox: dto.bbox || {},
     detectedAt: dto.detected_at,

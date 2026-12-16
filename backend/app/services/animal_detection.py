@@ -22,10 +22,17 @@ import threading
 import time
 from typing import Any
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 import torch
 
 from app.core.config import Settings, get_settings
+from app.services.classification_confidence import (
+    CropQualityMetrics,
+    classify_with_hierarchy,
+    evaluate_crop_quality,
+)
+from app.services.regional_biodiversity import apply_bounded_regional_context
+from app.services.taxonomy_service import TAXONOMIC_RANK_DEPTH, resolve_taxonomy
 
 logger = logging.getLogger("wicps.animal_detection")
 
@@ -43,14 +50,6 @@ THERMAL_IMAGERY_NOTICE = (
     "re-identification uses BVRA/MegaDescriptor-T-224 (CC-BY-NC-4.0) cosine similarity as a "
     "probabilistic aid — human verification is recommended for ambiguous or low-quality crops."
 )
-
-_UNKNOWN_COMMON_NAMES = {
-    "",
-    "blank",
-    "no cv result",
-    "unknown",
-    "animal",
-}
 
 
 class UnsupportedAnimalImageError(ValueError):
@@ -77,66 +76,73 @@ class ParsedTaxonomy:
     scientific_name: str | None
     taxonomic_level: str
     is_generic_or_unknown: bool
-
-
-def _format_common_name(raw_name: str) -> str:
-    words = raw_name.strip().split()
-    if not words:
-        return ""
-    return " ".join(w if w.isupper() and len(w) <= 4 else w.capitalize() for w in words)
+    taxonomy_id: str | None = None
+    taxonomic_rank: str = "unknown"
+    taxonomic_hierarchy: dict[str, Any] | None = None
 
 
 def parse_speciesnet_taxonomy(raw_label: str | None) -> ParsedTaxonomy:
     """Parses a 7-part SpeciesNet taxonomy label:
-    ``uuid;class;order;family;genus;species;common_name``.
+    ``uuid;class;order;family;genus;species;common_name`` via universal taxonomy service.
     """
-    if not raw_label or not raw_label.strip():
+    resolved = resolve_taxonomy(raw_label)
+    if resolved.is_generic_or_unknown:
+        common = None
+        lvl = "animal" if (raw_label or "").strip().lower().endswith(";animal") else resolved.taxonomic_level
         return ParsedTaxonomy(
-            common_name=None,
-            scientific_name=None,
-            taxonomic_level="unknown",
+            common_name=common,
+            scientific_name=resolved.scientific_name,
+            taxonomic_level=lvl,
             is_generic_or_unknown=True,
+            taxonomy_id=resolved.taxonomy_id,
+            taxonomic_rank=resolved.taxonomic_rank,
+            taxonomic_hierarchy=resolved.to_hierarchy_dict(),
         )
-
-    parts = [p.strip() for p in raw_label.split(";")]
-    while len(parts) < 7:
-        parts.append("")
-    _uid, cls_name, order_name, family_name, genus_name, species_name, common_raw = parts[:7]
-
-    common_lower = common_raw.lower()
-    if common_lower in _UNKNOWN_COMMON_NAMES:
-        return ParsedTaxonomy(
-            common_name=None,
-            scientific_name=None,
-            taxonomic_level="animal" if common_lower == "animal" else "unknown",
-            is_generic_or_unknown=True,
-        )
-
-    common_formatted = _format_common_name(common_raw)
-    if genus_name and species_name:
-        scientific = f"{genus_name.capitalize()} {species_name.lower()}"
-        level = "species"
-    elif genus_name:
-        scientific = genus_name.capitalize()
-        level = "genus"
-    elif family_name:
-        scientific = family_name.capitalize()
-        level = "family"
-    elif order_name:
-        scientific = order_name.capitalize()
-        level = "order"
-    elif cls_name:
-        scientific = cls_name.capitalize()
-        level = "class"
-    else:
-        scientific = None
-        level = "unknown"
-
     return ParsedTaxonomy(
-        common_name=common_formatted or scientific,
-        scientific_name=scientific,
-        taxonomic_level=level,
+        common_name=resolved.common_name,
+        scientific_name=resolved.scientific_name,
+        taxonomic_level=resolved.taxonomic_level,
         is_generic_or_unknown=False,
+        taxonomy_id=resolved.taxonomy_id,
+        taxonomic_rank=resolved.taxonomic_rank,
+        taxonomic_hierarchy=resolved.to_hierarchy_dict(),
+    )
+
+
+def _measure_crop_quality_pil(
+    pil_image: Image.Image,
+    bbox_dict: dict[str, Any],
+) -> CropQualityMetrics:
+    """Fast CPU-only crop quality and blur estimation from PIL image pixels."""
+    img_w, img_h = pil_image.size
+    x0 = max(0, int(bbox_dict.get("pixel_xmin", 0)))
+    y0 = max(0, int(bbox_dict.get("pixel_ymin", 0)))
+    x1 = min(img_w, x0 + max(1, int(bbox_dict.get("pixel_width", 1))))
+    y1 = min(img_h, y0 + max(1, int(bbox_dict.get("pixel_height", 1))))
+    blur_score: float | None = None
+    brightness_mean: float | None = None
+    contrast_std: float | None = None
+    if x1 > x0 and y1 > y0:
+        crop = pil_image.crop((x0, y0, x1, y1)).convert("L")
+        sample = crop.resize((96, 96)) if (crop.width > 96 or crop.height > 96) else crop
+        stat = ImageStat.Stat(sample)
+        brightness_mean = float(stat.mean[0]) if stat.mean else None
+        contrast_std = float(stat.stddev[0]) if stat.stddev else None
+        edges = sample.filter(ImageFilter.FIND_EDGES)
+        edge_stat = ImageStat.Stat(edges)
+        # Edge variance correlates strongly with optical focus without OpenCV dependency
+        edge_std = float(edge_stat.stddev[0]) if edge_stat.stddev else 0.0
+        blur_score = float(edge_std * edge_std * 0.28)
+    return evaluate_crop_quality(
+        xmin=float(bbox_dict.get("xmin", 0.0)),
+        ymin=float(bbox_dict.get("ymin", 0.0)),
+        width=float(bbox_dict.get("width", 0.0)),
+        height=float(bbox_dict.get("height", 0.0)),
+        image_width=img_w,
+        image_height=img_h,
+        blur_score=blur_score,
+        brightness_mean=brightness_mean,
+        contrast_std=contrast_std,
     )
 
 
@@ -343,6 +349,10 @@ class AnimalDetectionPipeline:
                         "primary_common_name": None,
                         "primary_scientific_name": None,
                         "primary_confidence": None,
+                        "primary_taxonomy_id": None,
+                        "primary_taxonomic_rank": None,
+                        "primary_classification_status": None,
+                        "primary_hierarchy": None,
                         "country_code": clean_country,
                         "admin1_region": clean_admin1,
                         "detector_model": self._detector_model_name,
@@ -391,7 +401,7 @@ class AnimalDetectionPipeline:
                             "admin1_region": resolved_admin1,
                         }
                     },
-                    max_classifications_per_detection=3,
+                    max_classifications_per_detection=5,
                 )
 
         ensembled = ensembled_list[0] if ensembled_list else {"detections": accepted_raw}
@@ -418,8 +428,14 @@ class AnimalDetectionPipeline:
                         "species_label": display if not needs_review else "Unknown / Needs Review",
                         "common_name": display,
                         "scientific_name": "Homo sapiens" if category == "human" else None,
-                        "taxonomic_level": "species" if category == "human" else "non_wildlife",
+                        "taxonomic_level": "non_wildlife",
+                        "taxonomic_rank": "non_wildlife",
+                        "classification_status": "non_wildlife",
+                        "classification_confidence": None,
                         "taxonomy_raw": None,
+                        "taxonomy_id": None,
+                        "taxonomic_hierarchy": None,
+                        "original_prediction": display,
                         "species_confidence": round(det_conf, 4),
                         "prediction_source": "detector",
                         "needs_review": needs_review,
@@ -431,62 +447,64 @@ class AnimalDetectionPipeline:
 
             proc = det.get("processed_classification") or {}
             raw_cls_label = proc.get("class")
-            species_conf = float(proc.get("score") if proc.get("score") is not None else det_conf)
+            # Strict confidence separation: NEVER fall back to det_conf when classifier score is missing
+            raw_proc_score = float(proc["score"]) if proc.get("score") is not None else None
             pred_source = proc.get("source") or "detector"
-            parsed = parse_speciesnet_taxonomy(raw_cls_label)
 
-            # Parse top raw candidates cleanly for operator transparency
-            top_candidates: list[dict[str, Any]] = []
             raw_cls = det.get("raw_classifications") or {}
-            for cand_label, cand_score in zip(
-                raw_cls.get("classes") or [],
-                raw_cls.get("scores") or [],
-            ):
-                score_val = float(cand_score)
-                if score_val < 0.001:
-                    continue
-                cand_parsed = parse_speciesnet_taxonomy(cand_label)
-                if not cand_parsed.is_generic_or_unknown and cand_parsed.common_name:
-                    top_candidates.append(
-                        {
-                            "species_label": cand_parsed.common_name,
-                            "common_name": cand_parsed.common_name,
-                            "scientific_name": cand_parsed.scientific_name,
-                            "confidence": round(score_val, 4),
-                        }
-                    )
-
-            needs_review = (
-                parsed.is_generic_or_unknown
-                or species_conf < self.min_species_confidence
+            raw_cand_pairs = [
+                (str(c_lbl), float(c_sc))
+                for c_lbl, c_sc in zip(raw_cls.get("classes") or [], raw_cls.get("scores") or [])
+                if float(c_sc) >= 0.001
+            ]
+            regional_res = apply_bounded_regional_context(
+                raw_cand_pairs,
+                country_code=clean_country,
+                admin1_region=resolved_admin1,
             )
-            species_label = (
-                "Unknown / Needs Review"
-                if needs_review
-                else (parsed.common_name or "Unknown / Needs Review")
+            crop_quality = _measure_crop_quality_pil(pil_image, bbox_dict)
+            decision = classify_with_hierarchy(
+                detector_confidence=det_conf,
+                ensemble_raw_label=raw_cls_label,
+                ensemble_score=raw_proc_score,
+                prediction_source=pred_source,
+                raw_candidates=regional_res.candidates,
+                min_species_confidence=self.min_species_confidence,
+                crop_quality=crop_quality,
+                regional_context=regional_res.regional_context,
             )
 
-            # Crop region cleanly passed to Phase 2 hook (currently a no-op marker)
+            # Crop region passed to Phase 2 hook
             x0, y0 = bbox_dict["pixel_xmin"], bbox_dict["pixel_ymin"]
             x1 = min(width, x0 + max(1, bbox_dict["pixel_width"]))
             y1 = min(height, y0 + max(1, bbox_dict["pixel_height"]))
             crop_img = pil_image.crop((x0, y0, x1, y1)) if x1 > x0 and y1 > y0 else pil_image
-            reid_status = self.reid_hook.extract_status(crop_img, species_label)
+            reid_status = self.reid_hook.extract_status(crop_img, decision.species_label)
 
             item = {
                 "index": idx,
                 "category": "animal",
-                "detector_confidence": round(det_conf, 4),
+                "detector_confidence": decision.detector_confidence,
                 "bbox": bbox_dict,
-                "species_label": species_label,
-                "common_name": parsed.common_name,
-                "scientific_name": parsed.scientific_name,
-                "taxonomic_level": parsed.taxonomic_level,
+                "species_label": decision.species_label,
+                "common_name": decision.common_name,
+                "scientific_name": decision.scientific_name,
+                "taxonomic_level": decision.taxonomic_level,
+                "taxonomic_rank": decision.taxonomic_rank,
+                "classification_status": decision.classification_status,
+                "classification_confidence": decision.classification_confidence,
                 "taxonomy_raw": raw_cls_label,
-                "species_confidence": round(species_conf, 4),
-                "prediction_source": pred_source,
-                "needs_review": needs_review,
-                "top_candidates": top_candidates,
+                "taxonomy_id": decision.taxonomy_id,
+                "taxonomic_hierarchy": decision.taxonomic_hierarchy,
+                "original_prediction": decision.original_prediction,
+                "original_prediction_confidence": decision.original_prediction_confidence,
+                "uncertainty_reason": decision.uncertainty_reason,
+                "crop_quality": decision.crop_quality.to_dict() if decision.crop_quality else None,
+                "regional_context": decision.regional_context,
+                "species_confidence": decision.species_confidence,
+                "prediction_source": decision.prediction_source,
+                "needs_review": decision.needs_review,
+                "top_candidates": decision.top_candidates,
                 "individual_reid_status": reid_status,
             }
             parsed_items.append(item)
@@ -499,15 +517,19 @@ class AnimalDetectionPipeline:
             primary_common = None
             primary_scientific = None
             primary_conf = None
+            primary_tax_id = None
+            primary_rank = None
+            primary_cls_status = None
+            primary_hier = None
         else:
-            # Prefer non-review species-level detections over coarser family/genus rollups
+            # Prefer confirmed, finer-grained taxonomic detections over coarser family/genus rollups
             ranked_animals = sorted(
                 animal_items,
                 key=lambda x: (
                     not x["needs_review"],
-                    x.get("taxonomic_level") == "species",
-                    x["species_confidence"],
-                    x["detector_confidence"],
+                    TAXONOMIC_RANK_DEPTH.get(str(x.get("taxonomic_rank") or "unknown"), 0),
+                    float(x.get("classification_confidence") or x.get("species_confidence") or 0.0),
+                    float(x.get("detector_confidence") or 0.0),
                 ),
                 reverse=True,
             )
@@ -517,7 +539,13 @@ class AnimalDetectionPipeline:
             primary_species = lead["species_label"]
             primary_common = lead["common_name"]
             primary_scientific = lead["scientific_name"]
-            primary_conf = lead["species_confidence"]
+            primary_conf = lead.get("classification_confidence")
+            if primary_conf is None:
+                primary_conf = lead.get("species_confidence")
+            primary_tax_id = lead.get("taxonomy_id")
+            primary_rank = lead.get("taxonomic_rank")
+            primary_cls_status = lead.get("classification_status")
+            primary_hier = lead.get("taxonomic_hierarchy")
 
         duration_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
         return {
@@ -528,6 +556,10 @@ class AnimalDetectionPipeline:
             "primary_common_name": primary_common,
             "primary_scientific_name": primary_scientific,
             "primary_confidence": primary_conf,
+            "primary_taxonomy_id": primary_tax_id,
+            "primary_taxonomic_rank": primary_rank,
+            "primary_classification_status": primary_cls_status,
+            "primary_hierarchy": primary_hier,
             "country_code": clean_country,
             "admin1_region": resolved_admin1 if animal_items else clean_admin1,
             "detector_model": self._detector_model_name,

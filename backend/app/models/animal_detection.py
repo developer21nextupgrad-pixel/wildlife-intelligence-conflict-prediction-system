@@ -54,6 +54,10 @@ class AnimalDetection(TimestampMixin, Base):
     primary_common_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     primary_scientific_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     primary_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    primary_taxonomic_rank: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    primary_classification_status: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    primary_taxonomy_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    primary_hierarchy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     country_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
     admin1_region: Mapped[str | None] = mapped_column(String(64), nullable=True)

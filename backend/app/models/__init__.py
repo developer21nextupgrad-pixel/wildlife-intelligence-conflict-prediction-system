@@ -23,10 +23,13 @@ from app.models.data_readiness import (
 from app.models.hotspot import HotspotAnalysisRun, HotspotZone
 from app.models.incident import Incident
 from app.models.night_watch import (
+    NightWatchEscalationEvent,
+    NightWatchEscalationPolicy,
     NightWatchEventRecord,
     NightWatchSchedule,
     NightWatchScheduleAuditLog,
     NightWatchZoneConfig,
+    WhatsAppWebhookEvent,
 )
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
@@ -75,6 +78,9 @@ __all__ = [
     "NightWatchScheduleAuditLog",
     "NightWatchZoneConfig",
     "NightWatchEventRecord",
+    "NightWatchEscalationPolicy",
+    "NightWatchEscalationEvent",
+    "WhatsAppWebhookEvent",
 ]
 
 

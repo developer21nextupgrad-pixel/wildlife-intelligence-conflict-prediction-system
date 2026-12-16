@@ -1,5 +1,6 @@
 import {
   AlertDeliveryAttemptRecord,
+  AlertDeliveryRecord,
   AlertDetailBundle,
   AlertGenerateResult,
   AlertLifecycleStatus,
@@ -11,6 +12,16 @@ import {
   AlertSummary,
   AnimalDetectionRecord,
   InAppNotification,
+  NightWatchDashboard,
+  NightWatchEscalationEvent,
+  NightWatchEscalationPolicy,
+  NightWatchEscalationSweepResult,
+  NightWatchEventSummary,
+  NightWatchNotificationStatus,
+  NightWatchRetrySweepResult,
+  NightWatchSchedule,
+  NightWatchStatus,
+  NightWatchZoneConfig,
   NotificationChannelStatus,
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
@@ -47,6 +58,7 @@ import {
   CctvCameraListResult,
   CctvCameraRecord,
   CctvCameraUpdateInput,
+  TaxonReferenceItem,
   CctvConnectionTestResult,
   CctvDetectionEventListResult,
   CctvWorkerHealth,
@@ -103,6 +115,7 @@ import { generateDemoPrediction, DemoPredictionOptions } from '../utils/conflict
 import {
   AlertUpsertInput,
   ApiAlertDeliveryAttemptDto,
+  ApiAlertDeliveryDto,
   ApiAlertDetailDto,
   ApiAlertDto,
   ApiAlertGenerateDto,
@@ -133,6 +146,7 @@ import {
   extractApiErrorMessage,
   IncidentUpsertInput,
   mapAlertDeliveryAttemptFromApi,
+  mapAlertDeliveryFromApi,
   mapAlertDetailFromApi,
   mapAlertFromApi,
   mapAlertGenerateFromApi,
@@ -1934,6 +1948,34 @@ export const apiBridge = {
     };
   },
 
+  async getReferenceTaxa(): Promise<{ items: TaxonReferenceItem[]; total: number }> {
+    const res = await apiRequest<{
+      items?: Array<{
+        taxonomy_id: string;
+        scientific_name: string;
+        common_name: string;
+        taxonomic_rank: string;
+        hierarchy?: Record<string, string | null>;
+        species_family?: string | null;
+        aliases?: string[];
+      }>;
+      total?: number;
+    }>('/animal-intelligence/taxonomy/taxa');
+    const items: TaxonReferenceItem[] = (res.items || []).map((t) => ({
+      taxonomyId: t.taxonomy_id,
+      scientificName: t.scientific_name,
+      commonName: t.common_name,
+      taxonomicRank: t.taxonomic_rank,
+      hierarchy: t.hierarchy || {},
+      speciesFamily: t.species_family ?? null,
+      aliases: Array.isArray(t.aliases) ? t.aliases : [],
+    }));
+    return {
+      items,
+      total: Number(res.total ?? items.length),
+    };
+  },
+
   async mergeAnimalIdentities(payload: {
     sourceAnimalId: string;
     targetAnimalId: string;
@@ -3701,6 +3743,545 @@ export const apiBridge = {
         metadata: a.metadata ?? null,
         createdAt: String(a.created_at),
       })),
+    };
+  },
+
+  // -------------------------------------------------------------------------
+  // Night Watch & Smart Emergency Alert System (Part 1 + Part 2)
+  // -------------------------------------------------------------------------
+
+  async getNightWatchStatus(forestRange?: string): Promise<NightWatchStatus> {
+    const qs = forestRange && forestRange !== 'all' ? `?forest_range=${encodeURIComponent(forestRange)}` : '';
+    const dto = await apiRequest<Record<string, any>>(`/night-watch/status${qs}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    return {
+      active: Boolean(dto.active),
+      mode: (dto.mode || 'automatic') as NightWatchStatus['mode'],
+      reason: String(dto.reason || ''),
+      evaluatedAt: String(dto.evaluated_at || new Date().toISOString()),
+      localTime: String(dto.local_time || ''),
+      timezone: String(dto.timezone || 'Asia/Kolkata'),
+      activeScheduleId: dto.active_schedule_id ?? null,
+      activeScheduleName: dto.active_schedule_name ?? null,
+      windowStartTime: dto.window_start_time ?? null,
+      windowEndTime: dto.window_end_time ?? null,
+      whatsappReady: Boolean(dto.whatsapp_ready),
+      whatsappStatus: (dto.whatsapp_status || 'disabled') as NightWatchStatus['whatsappStatus'],
+      whatsappDetail: String(dto.whatsapp_detail || ''),
+      unacknowledgedAlerts: Number(dto.unacknowledged_alerts ?? 0),
+      escalatedAlerts: Number(dto.escalated_alerts ?? 0),
+      failedDeliveries: Number(dto.failed_deliveries ?? 0),
+    };
+  },
+
+  async getNightWatchDashboard(forestRange?: string): Promise<NightWatchDashboard> {
+    const qs = forestRange && forestRange !== 'all' ? `?forest_range=${encodeURIComponent(forestRange)}` : '';
+    const dto = await apiRequest<Record<string, any>>(`/night-watch/dashboard${qs}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const st = dto.status || {};
+    const wp = dto.whatsapp_provider || {
+      channel: 'whatsapp',
+      enabled: false,
+      configured: false,
+      status: 'disabled',
+      provider_name: 'meta_whatsapp_cloud',
+      detail: 'WhatsApp provider disabled.',
+    };
+    return {
+      status: {
+        active: Boolean(st.active),
+        mode: (st.mode || 'automatic') as NightWatchStatus['mode'],
+        reason: String(st.reason || ''),
+        evaluatedAt: String(st.evaluated_at || new Date().toISOString()),
+        localTime: String(st.local_time || ''),
+        timezone: String(st.timezone || 'Asia/Kolkata'),
+        activeScheduleId: st.active_schedule_id ?? null,
+        activeScheduleName: st.active_schedule_name ?? null,
+        windowStartTime: st.window_start_time ?? null,
+        windowEndTime: st.window_end_time ?? null,
+        whatsappReady: Boolean(st.whatsapp_ready),
+        whatsappStatus: (st.whatsapp_status || 'disabled') as NightWatchStatus['whatsappStatus'],
+        whatsappDetail: String(st.whatsapp_detail || ''),
+        unacknowledgedAlerts: Number(st.unacknowledged_alerts ?? 0),
+        escalatedAlerts: Number(st.escalated_alerts ?? 0),
+        failedDeliveries: Number(st.failed_deliveries ?? 0),
+      },
+      activeSchedulesCount: Number(dto.active_schedules_count ?? 0),
+      monitoredZonesCount: Number(dto.monitored_zones_count ?? 0),
+      activeNightAlertsCount: Number(dto.active_night_alerts_count ?? 0),
+      criticalNightAlertsCount: Number(dto.critical_night_alerts_count ?? 0),
+      unacknowledgedNightAlertsCount: Number(dto.unacknowledged_night_alerts_count ?? 0),
+      escalatedNightAlertsCount: Number(dto.escalated_night_alerts_count ?? 0),
+      failedDeliveriesCount: Number(dto.failed_deliveries_count ?? 0),
+      sentWhatsappCount: Number(dto.sent_whatsapp_count ?? 0),
+      last24hEventsCount: Number(dto.last_24h_events_count ?? 0),
+      whatsappProvider: mapNotificationChannelStatusFromApi(wp),
+      recentAlerts: (dto.recent_alerts || []).map(mapAlertFromApi),
+      recentEvents: (dto.recent_events || []).map((ev: Record<string, any>): NightWatchEventSummary => ({
+        id: String(ev.id),
+        sourceType: String(ev.source_type),
+        species: String(ev.species),
+        confidence: Number(ev.confidence ?? 0),
+        eventTimestamp: String(ev.event_timestamp),
+        ingestedAt: String(ev.ingested_at),
+        latitude: ev.latitude ?? null,
+        longitude: ev.longitude ?? null,
+        forestRange: ev.forest_range ?? null,
+        riskZoneId: ev.risk_zone_id ?? null,
+        zoneName: ev.zone_name ?? null,
+        processingStatus: String(ev.processing_status),
+        decisionReason: String(ev.decision_reason || ''),
+        riskScore: Number(ev.risk_score ?? 0),
+        severity: ev.severity ?? null,
+        alertId: ev.alert_id ?? null,
+        isHeuristicScore: Boolean(ev.is_heuristic_score ?? true),
+        scoringVersion: String(ev.scoring_version || 'nw-heuristic-v1'),
+        scoringBreakdown: ev.scoring_breakdown ?? null,
+      })),
+    };
+  },
+
+  async getNightWatchAlerts(params?: {
+    severity?: string;
+    lifecycleStatus?: string;
+    forestRange?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ total: number; items: AlertNotification[] }> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params?.page ?? 1));
+    qs.set('page_size', String(params?.pageSize ?? 50));
+    if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
+    if (
+      params?.lifecycleStatus &&
+      params.lifecycleStatus !== 'all' &&
+      params.lifecycleStatus !== 'active' &&
+      params.lifecycleStatus !== 'unacknowledged'
+    ) {
+      qs.set('lifecycle_status', params.lifecycleStatus);
+    }
+    if (params?.forestRange && params.forestRange !== 'all') {
+      qs.set('forest_range', params.forestRange);
+    }
+    const dto = await apiRequest<PaginatedApiResponse<ApiAlertDto>>(
+      `/night-watch/alerts?${qs.toString()}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map(mapAlertFromApi),
+    };
+  },
+
+  async getNightWatchAlertDetail(alertId: string): Promise<AlertDetailBundle> {
+    const dto = await apiRequest<ApiAlertDetailDto>(`/night-watch/alerts/${alertId}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    return mapAlertDetailFromApi(dto);
+  },
+
+  async getNightWatchAlertEscalations(alertId: string): Promise<NightWatchEscalationEvent[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      `/night-watch/alerts/${alertId}/escalations`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return (dto.items || []).map((e) => ({
+      id: String(e.id),
+      alertId: String(e.alert_id),
+      policyId: e.policy_id ?? null,
+      fromLevel: Number(e.from_level ?? 0),
+      toLevel: Number(e.to_level ?? 0),
+      fromOfficerId: e.from_officer_id ?? null,
+      fromOfficerName: e.from_officer_name ?? null,
+      toOfficerId: e.to_officer_id ?? null,
+      toOfficerName: e.to_officer_name ?? null,
+      triggerType: (e.trigger_type || 'timeout') as NightWatchEscalationEvent['triggerType'],
+      reason: String(e.reason || ''),
+      triggeredBy: e.triggered_by ?? null,
+      deliveryAttemptId: e.delivery_attempt_id ?? null,
+      idempotencyKey: e.idempotency_key ?? null,
+      createdAt: String(e.created_at),
+    }));
+  },
+
+  async performNightWatchAlertAction(
+    alertId: string,
+    action: 'acknowledge' | 'investigate' | 'action-taken' | 'resolve' | 'escalate',
+    input?: { remarks?: string; targetOfficerId?: string }
+  ): Promise<AlertNotification> {
+    const dto = await apiRequest<ApiAlertDto>(`/night-watch/alerts/${alertId}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        remarks: input?.remarks?.trim() || null,
+        target_officer_id: input?.targetOfficerId || null,
+      }),
+    });
+    return mapAlertFromApi(dto);
+  },
+
+  async getNightWatchSchedules(): Promise<NightWatchSchedule[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/night-watch/schedules?page=1&page_size=100',
+      { method: 'GET', cache: 'no-store' }
+    );
+    return (dto.items || []).map((s) => ({
+      id: String(s.id),
+      name: String(s.name),
+      forestRange: s.forest_range ?? null,
+      division: s.division ?? null,
+      startTime: String(s.start_time),
+      endTime: String(s.end_time),
+      timezone: String(s.timezone || 'Asia/Kolkata'),
+      daysOfWeek: Array.isArray(s.days_of_week) ? s.days_of_week.map(Number) : [0, 1, 2, 3, 4, 5, 6],
+      isEnabled: Boolean(s.is_enabled),
+      overrideMode: (s.override_mode || 'automatic') as NightWatchSchedule['overrideMode'],
+      overrideReason: s.override_reason ?? null,
+      overrideUntil: s.override_until ?? null,
+      updatedBy: s.updated_by ?? null,
+      createdAt: String(s.created_at),
+      updatedAt: String(s.updated_at),
+    }));
+  },
+
+  async createNightWatchSchedule(input: {
+    name: string;
+    forestRange?: string | null;
+    startTime: string;
+    endTime: string;
+    timezone: string;
+    daysOfWeek: number[];
+    isEnabled: boolean;
+    overrideMode?: 'automatic' | 'force_on' | 'force_off';
+    overrideReason?: string | null;
+  }): Promise<NightWatchSchedule> {
+    const s = await apiRequest<Record<string, any>>('/night-watch/schedules', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name.trim(),
+        forest_range: input.forestRange?.trim() || null,
+        start_time: input.startTime.trim(),
+        end_time: input.endTime.trim(),
+        timezone: input.timezone.trim() || 'Asia/Kolkata',
+        days_of_week: input.daysOfWeek,
+        is_enabled: input.isEnabled,
+        override_mode: input.overrideMode || 'automatic',
+        override_reason: input.overrideReason?.trim() || null,
+      }),
+    });
+    return {
+      id: String(s.id),
+      name: String(s.name),
+      forestRange: s.forest_range ?? null,
+      division: s.division ?? null,
+      startTime: String(s.start_time),
+      endTime: String(s.end_time),
+      timezone: String(s.timezone || 'Asia/Kolkata'),
+      daysOfWeek: Array.isArray(s.days_of_week) ? s.days_of_week.map(Number) : [0, 1, 2, 3, 4, 5, 6],
+      isEnabled: Boolean(s.is_enabled),
+      overrideMode: (s.override_mode || 'automatic') as NightWatchSchedule['overrideMode'],
+      overrideReason: s.override_reason ?? null,
+      overrideUntil: s.override_until ?? null,
+      updatedBy: s.updated_by ?? null,
+      createdAt: String(s.created_at),
+      updatedAt: String(s.updated_at),
+    };
+  },
+
+  async updateNightWatchSchedule(
+    scheduleId: string,
+    updates: Partial<{
+      name: string;
+      startTime: string;
+      endTime: string;
+      isEnabled: boolean;
+      overrideMode: 'automatic' | 'force_on' | 'force_off';
+      overrideReason: string | null;
+    }>
+  ): Promise<NightWatchSchedule> {
+    const payload: Record<string, unknown> = {};
+    if (updates.name !== undefined) payload.name = updates.name;
+    if (updates.startTime !== undefined) payload.start_time = updates.startTime;
+    if (updates.endTime !== undefined) payload.end_time = updates.endTime;
+    if (updates.isEnabled !== undefined) payload.is_enabled = updates.isEnabled;
+    if (updates.overrideMode !== undefined) payload.override_mode = updates.overrideMode;
+    if (updates.overrideReason !== undefined) payload.override_reason = updates.overrideReason;
+    const s = await apiRequest<Record<string, any>>(`/night-watch/schedules/${scheduleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    return {
+      id: String(s.id),
+      name: String(s.name),
+      forestRange: s.forest_range ?? null,
+      division: s.division ?? null,
+      startTime: String(s.start_time),
+      endTime: String(s.end_time),
+      timezone: String(s.timezone || 'Asia/Kolkata'),
+      daysOfWeek: Array.isArray(s.days_of_week) ? s.days_of_week.map(Number) : [0, 1, 2, 3, 4, 5, 6],
+      isEnabled: Boolean(s.is_enabled),
+      overrideMode: (s.override_mode || 'automatic') as NightWatchSchedule['overrideMode'],
+      overrideReason: s.override_reason ?? null,
+      overrideUntil: s.override_until ?? null,
+      updatedBy: s.updated_by ?? null,
+      createdAt: String(s.created_at),
+      updatedAt: String(s.updated_at),
+    };
+  },
+
+  async getNightWatchZones(): Promise<NightWatchZoneConfig[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/night-watch/zones?page=1&page_size=100',
+      { method: 'GET', cache: 'no-store' }
+    );
+    return (dto.items || []).map((z) => ({
+      id: String(z.id),
+      riskZoneId: String(z.risk_zone_id),
+      zoneName: z.zone_name ?? null,
+      forestRange: z.forest_range ?? null,
+      district: z.district ?? null,
+      isMonitored: Boolean(z.is_monitored),
+      sensitivityLevel: (z.sensitivity_level || 'high') as NightWatchZoneConfig['sensitivityLevel'],
+      restrictedHoursOnly: Boolean(z.restricted_hours_only ?? true),
+      dangerSpeciesList: Array.isArray(z.danger_species_list) ? z.danger_species_list : [],
+      minConfidence: Number(z.min_confidence ?? 0.6),
+      cooldownMinutes: Number(z.cooldown_minutes ?? 15),
+      priorityMultiplier: Number(z.priority_multiplier ?? 1.0),
+      notes: z.notes ?? null,
+      updatedBy: z.updated_by ?? null,
+      createdAt: String(z.created_at),
+      updatedAt: String(z.updated_at),
+    }));
+  },
+
+  async getNightWatchEscalationPolicies(): Promise<NightWatchEscalationPolicy[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/night-watch/escalation-policies?page=1&page_size=100',
+      { method: 'GET', cache: 'no-store' }
+    );
+    return (dto.items || []).map((p) => ({
+      id: String(p.id),
+      name: String(p.name),
+      forestRange: p.forest_range ?? null,
+      riskZoneId: p.risk_zone_id ?? null,
+      minSeverity: (p.min_severity || 'High') as NightWatchEscalationPolicy['minSeverity'],
+      ackTimeoutMinutes: Number(p.ack_timeout_minutes ?? 10),
+      maxEscalationLevels: Number(p.max_escalation_levels ?? 3),
+      primaryOfficerId: p.primary_officer_id ?? null,
+      backupOfficerId: p.backup_officer_id ?? null,
+      supervisorOfficerId: p.supervisor_officer_id ?? null,
+      channels: Array.isArray(p.channels) ? p.channels : ['in_app'],
+      criticalImmediateSupervisor: Boolean(p.critical_immediate_supervisor),
+      isEnabled: Boolean(p.is_enabled),
+      notes: p.notes ?? null,
+      updatedBy: p.updated_by ?? null,
+      createdAt: String(p.created_at),
+      updatedAt: String(p.updated_at),
+    }));
+  },
+
+  async createNightWatchEscalationPolicy(input: {
+    name: string;
+    forestRange?: string | null;
+    minSeverity: 'Low' | 'Medium' | 'High' | 'Critical';
+    ackTimeoutMinutes: number;
+    maxEscalationLevels: number;
+    primaryOfficerId?: string | null;
+    backupOfficerId?: string | null;
+    supervisorOfficerId?: string | null;
+    channels: string[];
+    criticalImmediateSupervisor: boolean;
+    isEnabled: boolean;
+    notes?: string | null;
+  }): Promise<NightWatchEscalationPolicy> {
+    const p = await apiRequest<Record<string, any>>('/night-watch/escalation-policies', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name.trim(),
+        forest_range: input.forestRange?.trim() || null,
+        min_severity: input.minSeverity,
+        ack_timeout_minutes: input.ackTimeoutMinutes,
+        max_escalation_levels: input.maxEscalationLevels,
+        primary_officer_id: input.primaryOfficerId || null,
+        backup_officer_id: input.backupOfficerId || null,
+        supervisor_officer_id: input.supervisorOfficerId || null,
+        channels: input.channels,
+        critical_immediate_supervisor: input.criticalImmediateSupervisor,
+        is_enabled: input.isEnabled,
+        notes: input.notes?.trim() || null,
+      }),
+    });
+    return {
+      id: String(p.id),
+      name: String(p.name),
+      forestRange: p.forest_range ?? null,
+      riskZoneId: p.risk_zone_id ?? null,
+      minSeverity: (p.min_severity || 'High') as NightWatchEscalationPolicy['minSeverity'],
+      ackTimeoutMinutes: Number(p.ack_timeout_minutes ?? 10),
+      maxEscalationLevels: Number(p.max_escalation_levels ?? 3),
+      primaryOfficerId: p.primary_officer_id ?? null,
+      backupOfficerId: p.backup_officer_id ?? null,
+      supervisorOfficerId: p.supervisor_officer_id ?? null,
+      channels: Array.isArray(p.channels) ? p.channels : ['in_app'],
+      criticalImmediateSupervisor: Boolean(p.critical_immediate_supervisor),
+      isEnabled: Boolean(p.is_enabled),
+      notes: p.notes ?? null,
+      updatedBy: p.updated_by ?? null,
+      createdAt: String(p.created_at),
+      updatedAt: String(p.updated_at),
+    };
+  },
+
+  async updateNightWatchEscalationPolicy(
+    policyId: string,
+    updates: Partial<{
+      name: string;
+      ackTimeoutMinutes: number;
+      maxEscalationLevels: number;
+      primaryOfficerId: string | null;
+      backupOfficerId: string | null;
+      supervisorOfficerId: string | null;
+      channels: string[];
+      criticalImmediateSupervisor: boolean;
+      isEnabled: boolean;
+    }>
+  ): Promise<NightWatchEscalationPolicy> {
+    const payload: Record<string, unknown> = {};
+    if (updates.name !== undefined) payload.name = updates.name;
+    if (updates.ackTimeoutMinutes !== undefined) payload.ack_timeout_minutes = updates.ackTimeoutMinutes;
+    if (updates.maxEscalationLevels !== undefined) payload.max_escalation_levels = updates.maxEscalationLevels;
+    if (updates.primaryOfficerId !== undefined) payload.primary_officer_id = updates.primaryOfficerId;
+    if (updates.backupOfficerId !== undefined) payload.backup_officer_id = updates.backupOfficerId;
+    if (updates.supervisorOfficerId !== undefined) payload.supervisor_officer_id = updates.supervisorOfficerId;
+    if (updates.channels !== undefined) payload.channels = updates.channels;
+    if (updates.criticalImmediateSupervisor !== undefined) {
+      payload.critical_immediate_supervisor = updates.criticalImmediateSupervisor;
+    }
+    if (updates.isEnabled !== undefined) payload.is_enabled = updates.isEnabled;
+    const p = await apiRequest<Record<string, any>>(`/night-watch/escalation-policies/${policyId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    return {
+      id: String(p.id),
+      name: String(p.name),
+      forestRange: p.forest_range ?? null,
+      riskZoneId: p.risk_zone_id ?? null,
+      minSeverity: (p.min_severity || 'High') as NightWatchEscalationPolicy['minSeverity'],
+      ackTimeoutMinutes: Number(p.ack_timeout_minutes ?? 10),
+      maxEscalationLevels: Number(p.max_escalation_levels ?? 3),
+      primaryOfficerId: p.primary_officer_id ?? null,
+      backupOfficerId: p.backup_officer_id ?? null,
+      supervisorOfficerId: p.supervisor_officer_id ?? null,
+      channels: Array.isArray(p.channels) ? p.channels : ['in_app'],
+      criticalImmediateSupervisor: Boolean(p.critical_immediate_supervisor),
+      isEnabled: Boolean(p.is_enabled),
+      notes: p.notes ?? null,
+      updatedBy: p.updated_by ?? null,
+      createdAt: String(p.created_at),
+      updatedAt: String(p.updated_at),
+    };
+  },
+
+  async evaluateNightWatchEscalations(): Promise<NightWatchEscalationSweepResult> {
+    const dto = await apiRequest<Record<string, any>>('/night-watch/escalations/evaluate', {
+      method: 'POST',
+    });
+    return {
+      evaluatedAlerts: Number(dto.evaluated_alerts ?? 0),
+      escalatedCount: Number(dto.escalated_count ?? 0),
+      skippedCount: Number(dto.skipped_count ?? 0),
+      events: (dto.events || []).map((e: Record<string, any>) => ({
+        id: String(e.id),
+        alertId: String(e.alert_id),
+        policyId: e.policy_id ?? null,
+        fromLevel: Number(e.from_level ?? 0),
+        toLevel: Number(e.to_level ?? 0),
+        fromOfficerId: e.from_officer_id ?? null,
+        fromOfficerName: e.from_officer_name ?? null,
+        toOfficerId: e.to_officer_id ?? null,
+        toOfficerName: e.to_officer_name ?? null,
+        triggerType: (e.trigger_type || 'timeout') as NightWatchEscalationEvent['triggerType'],
+        reason: String(e.reason || ''),
+        triggeredBy: e.triggered_by ?? null,
+        deliveryAttemptId: e.delivery_attempt_id ?? null,
+        idempotencyKey: e.idempotency_key ?? null,
+        createdAt: String(e.created_at),
+      })),
+    };
+  },
+
+  async getNightWatchNotificationStatus(): Promise<NightWatchNotificationStatus> {
+    const dto = await apiRequest<Record<string, any>>('/night-watch/notifications/status', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    return {
+      whatsapp: mapNotificationChannelStatusFromApi(dto.whatsapp),
+      inApp: mapNotificationChannelStatusFromApi(dto.in_app),
+      sms: mapNotificationChannelStatusFromApi(dto.sms),
+      autoDispatchEnabled: Boolean(dto.auto_dispatch_enabled),
+      sweeperEnabled: Boolean(dto.sweeper_enabled),
+      sweeperIntervalSeconds: Number(dto.sweeper_interval_seconds ?? 60),
+      pendingRetries: Number(dto.pending_retries ?? 0),
+      failedDeliveries: Number(dto.failed_deliveries ?? 0),
+      sentWhatsappCount: Number(dto.sent_whatsapp_count ?? 0),
+      deliveredWhatsappCount: Number(dto.delivered_whatsapp_count ?? 0),
+      readWhatsappCount: Number(dto.read_whatsapp_count ?? 0),
+      webhookVerificationConfigured: Boolean(dto.webhook_verification_configured),
+      webhookSignatureEnforced: Boolean(dto.webhook_signature_enforced),
+      templateName: String(dto.template_name || 'wicps_night_watch_alert'),
+      apiVersion: String(dto.api_version || 'v21.0'),
+    };
+  },
+
+  async getNightWatchNotifications(params?: {
+    alertId?: string;
+    status?: string;
+    channel?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{ total: number; items: AlertDeliveryRecord[] }> {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params?.page ?? 1));
+    qs.set('page_size', String(params?.pageSize ?? 50));
+    if (params?.alertId) qs.set('alert_id', params.alertId);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.channel && params.channel !== 'all') qs.set('channel', params.channel);
+    const dto = await apiRequest<{ total: number; items: ApiAlertDeliveryDto[] }>(
+      `/night-watch/notifications?${qs.toString()}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map(mapAlertDeliveryFromApi),
+    };
+  },
+
+  async retryNightWatchNotification(deliveryId: string): Promise<AlertDeliveryRecord> {
+    const dto = await apiRequest<ApiAlertDeliveryDto>(
+      `/night-watch/notifications/${deliveryId}/retry`,
+      { method: 'POST' }
+    );
+    return mapAlertDeliveryFromApi(dto);
+  },
+
+  async processDueNightWatchRetries(): Promise<NightWatchRetrySweepResult> {
+    const dto = await apiRequest<Record<string, any>>(
+      '/night-watch/notifications/process-retries',
+      { method: 'POST' }
+    );
+    return {
+      processedCount: Number(dto.processed_count ?? 0),
+      sentCount: Number(dto.sent_count ?? 0),
+      rescheduledCount: Number(dto.rescheduled_count ?? 0),
+      deadLetteredCount: Number(dto.dead_lettered_count ?? 0),
+      cancelledCount: Number(dto.cancelled_count ?? 0),
+      skippedCount: Number(dto.skipped_count ?? 0),
     };
   },
 

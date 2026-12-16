@@ -8,6 +8,8 @@ import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { createDataReadinessPreviewRouter } from './serverDataReadiness';
+import { createNightWatchPreviewRouter } from './serverNightWatch';
+import { createWildlifePreviewRouter } from './serverWildlifePreview';
 import { validateGpsCoordinates } from './src/utils/dataReadinessHelpers';
 
 dotenv.config();
@@ -1422,7 +1424,23 @@ app.use(
     `${API_PREFIX}/animal-intelligence`,
     `${API_PREFIX}/iot`,
   ],
-  (req: Request, res: Response) => forwardToFastApiSidecar(req, res)
+  (req: Request, res: Response, next) => {
+    if (
+      fastApiProcess === null &&
+      !HAS_EXTERNAL_FASTAPI_SIDECAR &&
+      process.env.NODE_ENV !== 'production' &&
+      (req.originalUrl.startsWith(`${API_PREFIX}/animal-intelligence/officers`) ||
+        (req.method === 'GET' &&
+          (req.originalUrl.startsWith(`${API_PREFIX}/detections`) ||
+            req.originalUrl.startsWith(`${API_PREFIX}/cctv`) ||
+            req.originalUrl.startsWith(`${API_PREFIX}/cameras`) ||
+            req.originalUrl.startsWith(`${API_PREFIX}/animal-intelligence`) ||
+            req.originalUrl.startsWith(`${API_PREFIX}/iot`))))
+    ) {
+      return next();
+    }
+    return forwardToFastApiSidecar(req, res);
+  }
 );
 
 // When FastAPI sidecar is running locally (or FASTAPI_SIDECAR_URL is configured), also route core
@@ -1439,6 +1457,8 @@ app.use(
     `${API_PREFIX}/health`,
     `${API_PREFIX}/conflict-prediction`,
     `${API_PREFIX}/data-readiness`,
+    `${API_PREFIX}/night-watch`,
+    `${API_PREFIX}/animal-intelligence`,
   ],
   (req: Request, res: Response, next) => {
     if (fastApiProcess !== null || HAS_EXTERNAL_FASTAPI_SIDECAR) {
@@ -1453,6 +1473,10 @@ app.use(express.json({ limit: '2mb' }));
 const api = express.Router();
 const dataReadinessPreview = createDataReadinessPreviewRouter(store);
 api.use(dataReadinessPreview.router);
+const nightWatchPreview = createNightWatchPreviewRouter();
+api.use(nightWatchPreview.router);
+const wildlifePreview = createWildlifePreviewRouter();
+api.use(wildlifePreview);
 
 // Local non-production preview-only auth fallback when Python FastAPI sidecar is not running
 const previewAuthSessions = new Map<

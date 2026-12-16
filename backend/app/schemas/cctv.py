@@ -120,6 +120,13 @@ class CctvDetectionEventResponse(BaseModel):
     scientific_name: str | None = None
     detector_confidence: float
     species_confidence: float
+    classification_confidence: float | None = None
+    taxonomic_rank: str | None = None
+    classification_status: str | None = None
+    taxonomy_id: str | None = None
+    taxonomic_hierarchy: dict[str, Any] | None = None
+    original_prediction: str | None = None
+    uncertainty_reason: str | None = None
     needs_review: bool = False
     bbox: dict[str, Any] = Field(default_factory=dict)
     detected_at: datetime

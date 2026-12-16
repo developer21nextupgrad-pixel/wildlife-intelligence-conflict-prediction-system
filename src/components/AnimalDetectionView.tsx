@@ -13,6 +13,13 @@ import {
   validateAnimalDetectionFile,
 } from '../utils/apiMappers';
 import {
+  formatSeparatedConfidences,
+  formatTaxonomicBreadcrumb,
+  formatTaxonomicRankLabel,
+  formatUncertaintyReason,
+  getClassificationStatusMeta,
+} from '../utils/taxonomyHelpers';
+import {
   buildDeterministicUploadKey,
   formatReidDecisionBadge,
   formatSightingLinkBanner,
@@ -1368,9 +1375,19 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                       const palette = BOX_PALETTE[(det.index - 1) % BOX_PALETTE.length];
                       const coords = clampBoundingBoxPercent(det.bbox);
                       const display = formatDetectionSpeciesDisplay(det);
+                      const confDisplay = formatSeparatedConfidences(
+                        det.detectorConfidence,
+                        det.classificationConfidence,
+                        det.speciesConfidence
+                      );
                       const isHighlighted = highlightedBoxIndex === det.index;
                       const labelInsideBottom = coords.topPct < 7;
+                      const boxTitle =
+                        det.taxonomicRank === 'genus' || det.taxonomicRank === 'family'
+                          ? `${display.label} (${formatTaxonomicRankLabel(det.taxonomicRank).toLowerCase()})`
+                          : display.label;
 
+                      const anchorRight = coords.leftPct > 45;
                       return (
                         <button
                           key={det.index}
@@ -1391,14 +1408,19 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                           } ${isHighlighted ? `${palette.bg} ring-2 ring-white/80` : ''}`}
                         >
                           <div
-                            className={`absolute left-0 ${
+                            className={`absolute ${
+                              anchorRight ? 'right-0' : 'left-0'
+                            } ${
                               labelInsideBottom ? 'top-1' : '-top-6'
-                            } px-1.5 py-0.5 rounded text-[10px] font-bold font-mono border shadow whitespace-nowrap max-w-[260px] truncate ${
+                            } px-1.5 py-0.5 rounded text-[10px] font-bold font-mono border shadow whitespace-nowrap max-w-[250px] truncate tabular-nums ${
                               palette.badge
                             }`}
                           >
-                            #{det.index} {display.label} {Math.round(det.speciesConfidence * 100)}%
-                            {det.animalCode ? ` • ${det.animalCode}` : ''}
+                            #{det.index} {boxTitle}{' '}
+                            {confDisplay.hasClassifierScore && confDisplay.speciesValue !== null
+                              ? `${Math.round(confDisplay.speciesValue * 100)}%`
+                              : `Det ${Math.round(det.detectorConfidence * 100)}%`}
+                            {det.animalCode ? ` · ${det.animalCode}` : ''}
                           </div>
                         </button>
                       );
@@ -1435,7 +1457,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                     </div>
                     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
                       <div className="text-[10px] font-mono uppercase text-slate-400">
-                        Primary Species
+                        Primary Taxon
                       </div>
                       <div
                         className="text-xs sm:text-sm font-bold text-emerald-300 break-words leading-snug mt-1"
@@ -1444,6 +1466,37 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                       >
                         {activeRecord.primarySpecies || 'None'}
                       </div>
+                      {(() => {
+                        const rankLabel = activeRecord.primaryTaxonomicRank
+                          ? formatTaxonomicRankLabel(activeRecord.primaryTaxonomicRank)
+                          : null;
+                        const statusMeta = activeRecord.primaryClassificationStatus
+                          ? getClassificationStatusMeta(activeRecord.primaryClassificationStatus)
+                          : null;
+                        const crumb = formatTaxonomicBreadcrumb(
+                          activeRecord.primaryHierarchy,
+                          activeRecord.primaryTaxonomicRank
+                        );
+                        if (!rankLabel && !statusMeta && !crumb) return null;
+                        return (
+                          <div className="mt-1 space-y-0.5 text-[10px] font-mono">
+                            {(rankLabel || statusMeta) && (
+                              <div className="text-slate-400">
+                                {rankLabel}
+                                {rankLabel && statusMeta ? ' · ' : ''}
+                                {statusMeta && (
+                                  <span className={statusMeta.textClass}>{statusMeta.label}</span>
+                                )}
+                              </div>
+                            )}
+                            {crumb && (
+                              <div className="text-slate-500 truncate" title={crumb}>
+                                {crumb}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
                       <div className="text-[10px] font-mono uppercase text-slate-400">
@@ -1538,6 +1591,27 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                         {activeRecord.detections.map((det) => {
                           const palette = BOX_PALETTE[(det.index - 1) % BOX_PALETTE.length];
                           const display = formatDetectionSpeciesDisplay(det);
+                          const confDisplay = formatSeparatedConfidences(
+                            det.detectorConfidence,
+                            det.classificationConfidence,
+                            det.speciesConfidence
+                          );
+                          const rankLabel = formatTaxonomicRankLabel(
+                            det.taxonomicRank || det.taxonomicLevel
+                          );
+                          const statusMeta = getClassificationStatusMeta(
+                            det.classificationStatus || (det.needsReview ? 'needs_review' : 'species_confirmed')
+                          );
+                          const hierarchyCrumb = formatTaxonomicBreadcrumb(
+                            det.taxonomicHierarchy,
+                            det.taxonomicRank || det.taxonomicLevel
+                          );
+                          const uncertaintyMsg = formatUncertaintyReason(
+                            det.uncertaintyReason,
+                            det.originalPrediction,
+                            det.originalPredictionConfidence
+                          );
+
                           return (
                             <div
                               key={det.index}
@@ -1546,47 +1620,57 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                               className="bg-slate-950/80 border border-slate-800 hover:border-slate-700 rounded-xl p-4 space-y-3 transition"
                             >
                               <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div className="flex items-center gap-2.5">
+                                <div className="flex items-start gap-2.5 min-w-0">
                                   <span
-                                    className={`px-2 py-0.5 rounded text-xs font-bold font-mono border ${palette.badge}`}
+                                    className={`px-2 py-0.5 rounded text-xs font-bold font-mono border shrink-0 ${palette.badge}`}
                                   >
                                     #{det.index}
                                   </span>
-                                  <div>
-                                    <div className="text-sm font-bold text-white flex items-center gap-2">
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
                                       <span>{display.label}</span>
                                       {det.needsReview && (
-                                        <ShieldAlert className="w-4 h-4 text-amber-400" />
+                                        <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
                                       )}
                                     </div>
-                                    {display.subtitle && (
-                                      <div className="text-xs text-slate-400 italic">
-                                        {display.subtitle}
-                                        {det.taxonomicLevel ? ` • ${det.taxonomicLevel}` : ''}
+                                    <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                      {det.scientificName && (
+                                        <span className="italic text-slate-300">{det.scientificName}</span>
+                                      )}
+                                      {det.scientificName && <span className="text-slate-600">·</span>}
+                                      <span className="font-mono text-[11px] text-slate-300">{rankLabel}</span>
+                                      <span className="text-slate-600">·</span>
+                                      <span className={`font-mono text-[11px] font-semibold ${statusMeta.textClass}`}>
+                                        {statusMeta.label}
+                                      </span>
+                                    </div>
+                                    {hierarchyCrumb && (
+                                      <div className="text-[11px] font-mono text-slate-500 truncate">
+                                        {hierarchyCrumb}
                                       </div>
                                     )}
                                   </div>
                                 </div>
 
-                                <div className="text-right font-mono text-[11px] text-slate-400">
+                                <div className="text-right font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
                                   <div>
-                                    Box: ({det.bbox.pixelXmin}, {det.bbox.pixelYmin}) •{' '}
+                                    Box: ({det.bbox.pixelXmin}, {det.bbox.pixelYmin}) ·{' '}
                                     {det.bbox.pixelWidth}×{det.bbox.pixelHeight}px
                                   </div>
                                   <div className="text-[10px] text-slate-500">
-                                    Source: {det.predictionSource || 'speciesnet'} • Country:{' '}
+                                    Source: {det.predictionSource || 'speciesnet'} · Country:{' '}
                                     {activeRecord.countryCode || 'Global'}
                                   </div>
                                 </div>
                               </div>
 
-                              {/* Separate Detector vs Species Confidence Bars */}
+                              {/* Separate Detector vs Species Confidence Bars (strictly isolated) */}
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                                 <div className="space-y-1">
-                                  <div className="flex justify-between font-mono text-[11px]">
-                                    <span className="text-slate-400">Detector (MegaDetector)</span>
+                                  <div className="flex justify-between font-mono text-[11px] tabular-nums">
+                                    <span className="text-slate-400">Detector (Localization)</span>
                                     <span className="text-sky-300 font-bold">
-                                      {(det.detectorConfidence * 100).toFixed(1)}%
+                                      {confDisplay.detectorText}
                                     </span>
                                   </div>
                                   <div className="h-1.5 bg-slate-900 rounded-full overflow-hidden">
@@ -1600,28 +1684,46 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                                 </div>
 
                                 <div className="space-y-1">
-                                  <div className="flex justify-between font-mono text-[11px]">
-                                    <span className="text-slate-400">Species (SpeciesNet)</span>
+                                  <div className="flex justify-between font-mono text-[11px] tabular-nums">
+                                    <span className="text-slate-400">Species Classifier</span>
                                     <span
                                       className={`font-bold ${
-                                        det.needsReview ? 'text-amber-300' : 'text-emerald-300'
+                                        !confDisplay.hasClassifierScore || det.needsReview
+                                          ? 'text-amber-300'
+                                          : 'text-emerald-300'
                                       }`}
                                     >
-                                      {(det.speciesConfidence * 100).toFixed(1)}%
+                                      {confDisplay.speciesText}
                                     </span>
                                   </div>
                                   <div className="h-1.5 bg-slate-900 rounded-full overflow-hidden">
                                     <div
                                       className={`h-full rounded-full ${
-                                        det.needsReview ? 'bg-amber-500' : 'bg-emerald-500'
+                                        !confDisplay.hasClassifierScore
+                                          ? 'bg-slate-700'
+                                          : det.needsReview
+                                          ? 'bg-amber-500'
+                                          : 'bg-emerald-500'
                                       }`}
                                       style={{
-                                        width: `${Math.min(100, Math.round(det.speciesConfidence * 100))}%`,
+                                        width: `${
+                                          confDisplay.hasClassifierScore && confDisplay.speciesValue !== null
+                                            ? Math.min(100, Math.round(confDisplay.speciesValue * 100))
+                                            : 0
+                                        }%`,
                                       }}
                                     />
                                   </div>
                                 </div>
                               </div>
+
+                              {/* Honest Uncertainty / Taxonomic Rollup Notice */}
+                              {uncertaintyMsg && (
+                                <div className="bg-amber-950/35 border border-amber-800/50 rounded-lg px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                  <div className="leading-relaxed">{uncertaintyMsg}</div>
+                                </div>
+                              )}
 
                               {/* Phase 2 MegaDescriptor Re-ID & Crop Quality + Candidates */}
                               <div className="pt-2 border-t border-slate-800/80 space-y-2.5 text-[11px]">
@@ -1652,7 +1754,7 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                                               {reidBadge.label}
                                             </span>
                                             {reidBadge.similarityText && (
-                                              <span className="font-mono text-sky-300 text-[10px]">
+                                              <span className="font-mono text-sky-300 text-[10px] tabular-nums">
                                                 {reidBadge.similarityText}
                                               </span>
                                             )}
@@ -1675,12 +1777,26 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                                       </div>
 
                                       {det.cropQuality && (
-                                        <div className="text-right font-mono text-[10px] text-slate-400 shrink-0">
+                                        <div className="text-right font-mono text-[10px] text-slate-400 tabular-nums shrink-0 space-y-0.5">
                                           <div>
-                                            Crop: {det.cropQuality.width}×{det.cropQuality.height}px • Blur {det.cropQuality.blurScore.toFixed(1)}
+                                            Crop: {det.cropQuality.width}×{det.cropQuality.height}px · Blur{' '}
+                                            {det.cropQuality.blurScore.toFixed(1)}
+                                            {det.cropQuality.qualityScore !== null &&
+                                            det.cropQuality.qualityScore !== undefined
+                                              ? ` · Q ${Math.round(det.cropQuality.qualityScore * 100)}%`
+                                              : ''}
                                           </div>
                                           <div className={det.cropQuality.passed ? 'text-emerald-400' : 'text-amber-400'}>
-                                            {det.cropQuality.passed ? 'QC Passed (Ref Stored)' : 'Low QC -> Manual Review'}
+                                            {det.cropQuality.passed
+                                              ? 'QC Passed (Ref Stored)'
+                                              : [
+                                                  det.cropQuality.isBlurry ? 'Blurry' : null,
+                                                  det.cropQuality.isLowLight ? 'Low Light' : null,
+                                                  det.cropQuality.isLowResolution ? 'Low Res' : null,
+                                                  det.cropQuality.edgeClipped ? 'Edge Clipped' : null,
+                                                ]
+                                                  .filter(Boolean)
+                                                  .join(' · ') || 'Low QC -> Manual Review'}
                                           </div>
                                         </div>
                                       )}
@@ -1689,25 +1805,30 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
                                 })()}
 
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex flex-wrap items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] text-slate-300 tabular-nums">
+                                    <span className="text-[10px] uppercase tracking-wider text-slate-500">
+                                      Candidates:
+                                    </span>
                                     {det.topCandidates.slice(0, 3).map((cand, idx) => (
-                                      <span
-                                        key={`${cand.speciesLabel}-${idx}`}
-                                        className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono"
-                                      >
-                                        {cand.speciesLabel} {(cand.confidence * 100).toFixed(1)}%
+                                      <span key={`${cand.speciesLabel}-${idx}`}>
+                                        {idx > 0 && <span className="text-slate-600 mr-2.5">·</span>}
+                                        <span className="text-slate-200">{cand.commonName || cand.speciesLabel}</span>{' '}
+                                        <span className="text-slate-400">
+                                          {(cand.confidence * 100).toFixed(1)}%
+                                        </span>
+                                        {cand.taxonomicRank && cand.taxonomicRank !== 'species' && (
+                                          <span className="text-slate-500"> ({cand.taxonomicRank})</span>
+                                        )}
                                       </span>
                                     ))}
                                   </div>
 
                                   {det.reidTopCandidates && det.reidTopCandidates.length > 0 && (
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="text-[10px] font-mono text-slate-500">Re-ID Candidates:</span>
-                                      {det.reidTopCandidates.slice(0, 3).map((rc) => (
-                                        <span
-                                          key={rc.animalIdentityId}
-                                          className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-800/60 text-sky-300 font-mono text-[10px]"
-                                        >
+                                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] tabular-nums">
+                                      <span className="text-slate-500">Re-ID:</span>
+                                      {det.reidTopCandidates.slice(0, 3).map((rc, idx) => (
+                                        <span key={rc.animalIdentityId} className="text-sky-300">
+                                          {idx > 0 && <span className="text-slate-600 mr-1.5">·</span>}
                                           {rc.animalCode} {(rc.similarityScore * 100).toFixed(1)}%
                                         </span>
                                       ))}

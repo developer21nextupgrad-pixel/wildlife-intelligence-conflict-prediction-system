@@ -47,6 +47,9 @@ class AnimalIdentity(TimestampMixin, Base):
         String(64), nullable=False, default="unknown", index=True
     )
     scientific_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    taxonomic_rank: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    taxonomy_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    taxonomic_hierarchy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     species_prefix: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     verification_status: Mapped[str] = mapped_column(
@@ -245,6 +248,7 @@ class ForestOfficer(TimestampMixin, Base):
     __tablename__ = "forest_officers"
     __table_args__ = (
         Index("ix_forest_officers_range_duty", "forest_range", "on_duty"),
+        Index("ix_forest_officers_user_id", "user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -265,6 +269,28 @@ class ForestOfficer(TimestampMixin, Base):
     duty_status: Mapped[str] = mapped_column(String(48), nullable=False, default="On Duty")
     on_duty: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     notification_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Night Watch Part 2 additive fields (never expose unmasked phone publicly)
+    whatsapp_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    @property
+    def has_whatsapp_phone(self) -> bool:
+        return bool(self.whatsapp_phone and self.whatsapp_phone.strip())
+
+    @property
+    def whatsapp_phone_masked(self) -> str | None:
+        raw = (self.whatsapp_phone or "").strip()
+        if not raw:
+            return None
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if len(digits) <= 4:
+            return "****"
+        prefix = f"+{digits[:2]}" if raw.startswith("+") and len(digits) > 6 else ""
+        return f"{prefix}*****{digits[-4:]}"
+
 
 
 class AlertDeliveryAttempt(Base):
@@ -274,6 +300,8 @@ class AlertDeliveryAttempt(Base):
         Index("ix_alert_delivery_attempts_officer_id", "officer_id"),
         Index("ix_alert_delivery_attempts_attempted_at", "attempted_at"),
         Index("ix_alert_delivery_attempts_dedup_key", "dedup_key"),
+        Index("ix_alert_delivery_attempts_provider_msg", "provider_message_id"),
+        Index("ix_alert_delivery_attempts_retry_queue", "status", "next_retry_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
@@ -299,6 +327,24 @@ class AlertDeliveryAttempt(Base):
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    # Night Watch Part 2 additive delivery tracking, webhook correlation & retry metadata
+    provider_message_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    provider_status: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    provider_response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    failure_category: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    escalation_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    template_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=utc_now, onupdate=utc_now
     )
 
 

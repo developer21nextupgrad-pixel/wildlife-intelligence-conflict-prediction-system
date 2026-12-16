@@ -15,7 +15,8 @@ import {
   ChevronRight,
   Thermometer,
   ScanSearch,
-  Database
+  Database,
+  Moon
 } from 'lucide-react';
 
 export interface NavItem {
@@ -115,6 +116,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       tooltipText: 'Alert Management (Urgent Triage)',
     },
     {
+      id: 'night-watch',
+      name: 'Night Watch',
+      icon: Moon,
+      badge: '23:00–06:00',
+      badgeColor: 'bg-slate-800 text-emerald-300 border border-emerald-800/60 font-mono',
+      tooltipText: 'Night Watch & Smart Emergency Escalation',
+    },
+    {
       id: 'patrol-operations',
       name: 'Patrol Operations',
       icon: ShieldCheck,
@@ -161,6 +170,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (tab === 'incidents') return 'incident-management';
     if (tab === 'sightings') return 'animal-sightings';
     if (tab === 'alerts') return 'alert-management';
+    if (tab === 'nightwatch' || tab === 'night_watch' || tab === 'night-watch') return 'night-watch';
     if (tab === 'patrols') return 'patrol-operations';
     if (tab === 'analytics') return 'analytics-reports';
     if (tab === 'detection' || tab === 'detections' || tab === 'species-id') {

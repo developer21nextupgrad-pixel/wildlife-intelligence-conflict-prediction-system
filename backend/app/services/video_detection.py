@@ -655,6 +655,35 @@ def _crop_pil_from_bbox(pil_img: Image.Image, bbox: dict[str, Any]) -> Image.Ima
     return pil_img.crop((x0, y0, x1, y1)).copy()
 
 
+def _score_and_crop_track_candidate(
+    pil_img: Image.Image,
+    bbox: dict[str, Any],
+    *,
+    detector_confidence: float,
+    classification_confidence: float | None,
+    species_confidence: float,
+) -> tuple[float, Image.Image]:
+    """Score a detected animal crop using classification certainty, detector score, area, and Laplacian sharpness."""
+    crop_pil = _crop_pil_from_bbox(pil_img, bbox)
+    area_ratio = max(0.0, min(1.0, float(bbox.get("width", 0.0)) * float(bbox.get("height", 0.0))))
+    sharpness_norm = 0.5
+    try:
+        gray = cv2.cvtColor(np.asarray(crop_pil.convert("RGB")), cv2.COLOR_RGB2GRAY)
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        sharpness_norm = max(0.0, min(1.0, lap_var / 180.0))
+    except Exception:
+        sharpness_norm = 0.5
+
+    cls_val = float(classification_confidence) if classification_confidence is not None else float(species_confidence or 0.0)
+    score = (
+        cls_val * 0.52
+        + float(detector_confidence or 0.0) * 0.23
+        + sharpness_norm * 0.15
+        + min(0.10, area_ratio * 0.40)
+    )
+    return (score, crop_pil)
+
+
 def _default_worker_id() -> str:
     host = socket.gethostname()[:24]
     return f"wicps-vid-{host}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -1081,21 +1110,26 @@ def process_video_detection_job(
                         if ev.category != "animal":
                             continue
                         bbox = ev.bbox or {}
-                        area_ratio = float(bbox.get("width", 0.0)) * float(bbox.get("height", 0.0))
-                        crop_score = (
-                            float(ev.species_confidence or 0.0) * 0.60
-                            + float(ev.detector_confidence or 0.0) * 0.30
-                            + min(0.10, area_ratio * 0.40)
+                        crop_score, crop_pil = _score_and_crop_track_candidate(
+                            pil_img,
+                            bbox,
+                            detector_confidence=float(ev.detector_confidence or 0.0),
+                            classification_confidence=ev.classification_confidence,
+                            species_confidence=float(ev.species_confidence or 0.0),
                         )
                         prev_entry = best_track_crops.get(ev.track_id)
                         if prev_entry is None or crop_score > prev_entry[0]:
-                            crop_pil = _crop_pil_from_bbox(pil_img, bbox)
                             if prev_entry is not None:
                                 try:
                                     prev_entry[1].close()
                                 except Exception:
                                     pass
                             best_track_crops[ev.track_id] = (crop_score, crop_pil, f_idx, ts)
+                        else:
+                            try:
+                                crop_pil.close()
+                            except Exception:
+                                pass
 
                     processed_count += 1
                 finally:
@@ -1267,6 +1301,13 @@ def process_video_detection_job(
                     needs_review=bool(summary_t.get("needs_review", ev.needs_review)),
                     bbox=ev.bbox,
                     is_track_first_seen=ev.is_track_first_seen,
+                    classification_confidence=ev.classification_confidence,
+                    taxonomic_rank=summary_t.get("taxonomic_rank") or ev.taxonomic_rank,
+                    classification_status=summary_t.get("classification_status") or ev.classification_status,
+                    taxonomy_id=summary_t.get("taxonomy_id") or ev.taxonomy_id,
+                    taxonomic_hierarchy=summary_t.get("taxonomic_hierarchy") or ev.taxonomic_hierarchy,
+                    original_prediction=summary_t.get("original_prediction") or ev.original_prediction,
+                    uncertainty_reason=summary_t.get("uncertainty_reason") or ev.uncertainty_reason,
                 )
             else:
                 updated_ev = ev
@@ -1342,8 +1383,13 @@ def process_video_detection_job(
         _update_job_progress(stage="uploading_output", fraction=0.95)
 
         unique_animals_count = sum(1 for t in tracks_summary if t["category"] == "animal")
-        primary_species = species_summary[0]["species_label"] if species_summary else None
-        primary_confidence = species_summary[0]["max_confidence"] if species_summary else None
+        lead_species = species_summary[0] if species_summary else None
+        primary_species = lead_species["species_label"] if lead_species else None
+        primary_confidence = lead_species["max_confidence"] if lead_species else None
+        primary_taxonomic_rank = lead_species.get("taxonomic_rank") if lead_species else None
+        primary_classification_status = lead_species.get("classification_status") if lead_species else None
+        primary_taxonomy_id = lead_species.get("taxonomy_id") if lead_species else None
+        primary_hierarchy = lead_species.get("taxonomic_hierarchy") if lead_species else None
         duration_ms = max(1, int(round((time.perf_counter() - started_perf) * 1000)))
 
         # Step 9: Atomic guarded completion commit — NEVER mark a cancelled job completed!
@@ -1382,6 +1428,19 @@ def process_video_detection_job(
                         ),
                         detector_confidence=ev.detector_confidence,
                         species_confidence=ev.species_confidence,
+                        classification_confidence=ev.classification_confidence,
+                        taxonomic_rank=ev.taxonomic_rank[:32] if ev.taxonomic_rank else None,
+                        classification_status=(
+                            ev.classification_status[:48] if ev.classification_status else None
+                        ),
+                        taxonomy_id=ev.taxonomy_id[:80] if ev.taxonomy_id else None,
+                        taxonomic_hierarchy=ev.taxonomic_hierarchy,
+                        original_prediction=(
+                            ev.original_prediction[:160] if ev.original_prediction else None
+                        ),
+                        uncertainty_reason=(
+                            ev.uncertainty_reason[:120] if ev.uncertainty_reason else None
+                        ),
                         needs_review=ev.needs_review,
                         bbox=ev.bbox,
                         is_track_first_seen=ev.is_track_first_seen,
@@ -1437,6 +1496,16 @@ def process_video_detection_job(
                     unique_animals_count=unique_animals_count,
                     primary_species=primary_species,
                     primary_confidence=primary_confidence,
+                    primary_taxonomic_rank=(
+                        primary_taxonomic_rank[:32] if primary_taxonomic_rank else None
+                    ),
+                    primary_classification_status=(
+                        primary_classification_status[:48] if primary_classification_status else None
+                    ),
+                    primary_taxonomy_id=(
+                        primary_taxonomy_id[:80] if primary_taxonomy_id else None
+                    ),
+                    primary_hierarchy=primary_hierarchy,
                     species_summary=species_summary,
                     tracks_summary=tracks_summary,
                     detector_model=detector_model_name[:160],

@@ -494,14 +494,13 @@ class CctvCameraWorker:
                     country_code=self.config.country_code,
                 )
 
-                # Filter detections by camera confidence threshold (animals only for tracking/events)
+                # Filter detections strictly by detector confidence threshold (animals only for tracking/events)
                 raw_dets: list[dict[str, Any]] = []
                 for det in outcome.get("detections") or []:
                     if det.get("category") != "animal":
                         continue
                     det_conf = float(det.get("detector_confidence") or 0.0)
-                    sp_conf = float(det.get("species_confidence") or 0.0)
-                    if max(det_conf, sp_conf) < self.config.confidence_threshold:
+                    if det_conf < self.config.confidence_threshold:
                         continue
                     raw_dets.append(det)
 
@@ -560,10 +559,15 @@ class CctvCameraWorker:
                 img_w, img_h = pil_rgb.size
                 for item in tracked_items:
                     tid = int(item.track_id)
-                    sp_label = str(item.species_label or "Wildlife")
+                    sp_label = str(item.species_label or "Unknown / Needs Review")
+                    cls_conf = (
+                        float(item.classification_confidence)
+                        if item.classification_confidence is not None
+                        else None
+                    )
                     sp_conf = float(item.species_confidence or 0.0)
                     det_conf = float(item.detector_confidence or 0.0)
-                    if sp_conf < self.config.confidence_threshold and det_conf < self.config.confidence_threshold:
+                    if det_conf < self.config.confidence_threshold:
                         continue
                     eligible, species_key = self._is_event_eligible(
                         track_id=tid,
@@ -601,6 +605,13 @@ class CctvCameraWorker:
                             scientific_name=item.scientific_name,
                             detector_confidence=det_conf,
                             species_confidence=sp_conf,
+                            classification_confidence=cls_conf,
+                            taxonomic_rank=item.taxonomic_rank,
+                            classification_status=item.classification_status,
+                            taxonomy_id=item.taxonomy_id,
+                            taxonomic_hierarchy=item.taxonomic_hierarchy,
+                            original_prediction=item.original_prediction,
+                            uncertainty_reason=item.uncertainty_reason,
                             needs_review=bool(item.needs_review),
                             bbox=bbox_dict,
                             annotated_jpeg=annotated_jpeg,

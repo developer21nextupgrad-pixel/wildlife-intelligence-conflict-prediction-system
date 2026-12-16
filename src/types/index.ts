@@ -130,7 +130,7 @@ export type AlertLifecycleStatus =
   | 'Resolved'
   | 'Dismissed';
 
-export type AlertSourceType = 'manual' | 'detection_rule' | 'conflict_prediction';
+export type AlertSourceType = 'manual' | 'detection_rule' | 'conflict_prediction' | 'night_watch';
 
 export type AlertNotificationChannel = 'in_app' | 'whatsapp' | 'sms';
 
@@ -176,6 +176,18 @@ export interface AlertDeliveryRecord {
   detail?: string | null;
   readAt?: string | null;
   attemptedAt: string;
+  providerMessageId?: string | null;
+  providerStatus?: string | null;
+  failureCategory?: string | null;
+  escalationLevel?: number;
+  retryCount?: number;
+  maxRetries?: number;
+  nextRetryAt?: string | null;
+  sentAt?: string | null;
+  deliveredAt?: string | null;
+  deadLetteredAt?: string | null;
+  templateName?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface NotificationChannelStatus {
@@ -521,6 +533,10 @@ export interface AnimalClassificationCandidate {
   commonName?: string | null;
   scientificName?: string | null;
   confidence: number;
+  taxonomyId?: string | null;
+  taxonomicRank?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
+  regionalBoostApplied?: boolean;
 }
 
 export interface ReidCandidate {
@@ -537,6 +553,13 @@ export interface CropQualitySummary {
   width: number;
   height: number;
   blurScore: number;
+  qualityScore?: number | null;
+  areaRatio?: number | null;
+  edgeClipped?: boolean;
+  isBlurry?: boolean;
+  isLowLight?: boolean;
+  isLowResolution?: boolean;
+  reasons?: string[];
 }
 
 export interface AnimalDetectionItem {
@@ -548,7 +571,16 @@ export interface AnimalDetectionItem {
   commonName?: string | null;
   scientificName?: string | null;
   taxonomicLevel?: string | null;
+  taxonomicRank?: string | null;
+  classificationStatus?: string | null;
+  classificationConfidence?: number | null;
   taxonomyRaw?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
+  originalPrediction?: string | null;
+  originalPredictionConfidence?: number | null;
+  uncertaintyReason?: string | null;
+  regionalContext?: Record<string, unknown> | null;
   speciesConfidence: number;
   predictionSource?: string | null;
   needsReview: boolean;
@@ -613,6 +645,10 @@ export interface AnimalDetectionRecord {
   primaryCommonName?: string | null;
   primaryScientificName?: string | null;
   primaryConfidence?: number | null;
+  primaryTaxonomicRank?: string | null;
+  primaryClassificationStatus?: string | null;
+  primaryTaxonomyId?: string | null;
+  primaryHierarchy?: Record<string, string | null> | null;
   countryCode?: string | null;
   admin1Region?: string | null;
   cameraId?: string | null;
@@ -675,6 +711,10 @@ export interface AnimalIdentitySummary {
   animalCode: string;
   species: string;
   scientificName?: string | null;
+  speciesFamily?: string | null;
+  taxonomicRank?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
   speciesPrefix: string;
   status: string;
   verificationStatus: string;
@@ -900,6 +940,9 @@ export interface ForestOfficerRecord {
   dutyStatus: string;
   onDuty: boolean;
   notificationEnabled: boolean;
+  isActive?: boolean;
+  hasWhatsappPhone?: boolean;
+  whatsappPhoneMasked?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -951,6 +994,10 @@ export interface VideoSpeciesSummary {
   speciesLabel: string;
   commonName?: string | null;
   scientificName?: string | null;
+  taxonomicRank?: string | null;
+  classificationStatus?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
   uniqueCount: number;
   totalAppearances: number;
   avgConfidence: number;
@@ -966,6 +1013,14 @@ export interface VideoTrackSummary {
   speciesLabel: string;
   commonName?: string | null;
   scientificName?: string | null;
+  taxonomicRank?: string | null;
+  classificationStatus?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
+  originalPrediction?: string | null;
+  uncertaintyReason?: string | null;
+  detectorConfidence?: number | null;
+  classificationConfidence?: number | null;
   firstSeenSeconds: number;
   lastSeenSeconds: number;
   durationSeconds: number;
@@ -997,6 +1052,13 @@ export interface VideoDetectionEvent {
   scientificName?: string | null;
   detectorConfidence: number;
   speciesConfidence: number;
+  classificationConfidence?: number | null;
+  taxonomicRank?: string | null;
+  classificationStatus?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
+  originalPrediction?: string | null;
+  uncertaintyReason?: string | null;
   needsReview: boolean;
   bbox: AnimalBoundingBox;
   isTrackFirstSeen: boolean;
@@ -1092,6 +1154,10 @@ export interface VideoDetectionJob {
   uniqueAnimalsCount: number;
   primarySpecies?: string | null;
   primaryConfidence?: number | null;
+  primaryTaxonomicRank?: string | null;
+  primaryClassificationStatus?: string | null;
+  primaryTaxonomyId?: string | null;
+  primaryHierarchy?: Record<string, string | null> | null;
   speciesSummary: VideoSpeciesSummary[];
   tracksSummary: VideoTrackSummary[];
   events: VideoDetectionEvent[];
@@ -1246,6 +1312,13 @@ export interface CctvDetectionEventRecord {
   scientificName?: string | null;
   detectorConfidence: number;
   speciesConfidence: number;
+  classificationConfidence?: number | null;
+  taxonomicRank?: string | null;
+  classificationStatus?: string | null;
+  taxonomyId?: string | null;
+  taxonomicHierarchy?: Record<string, string | null> | null;
+  originalPrediction?: string | null;
+  uncertaintyReason?: string | null;
   needsReview: boolean;
   bbox: Record<string, number>;
   detectedAt: string;
@@ -1265,6 +1338,16 @@ export interface CctvDetectionEventRecord {
   reidDecision?: string | null;
   reidSimilarityScore?: number | null;
   createdAt: string;
+}
+
+export interface TaxonReferenceItem {
+  taxonomyId: string;
+  scientificName: string;
+  commonName: string;
+  taxonomicRank: string;
+  hierarchy: Record<string, string | null>;
+  speciesFamily?: string | null;
+  aliases: string[];
 }
 
 export interface CctvDetectionEventListResult {
@@ -1821,6 +1904,177 @@ export interface VerificationAuditLogItem {
   metadata?: Record<string, unknown> | null;
   createdAt: string;
 }
+
+// ---------------------------------------------------------------------------
+// Night Watch & Smart Emergency Alert System (Part 1 + Part 2)
+// ---------------------------------------------------------------------------
+
+export interface NightWatchStatus {
+  active: boolean;
+  mode: 'automatic' | 'force_on' | 'force_off';
+  reason: string;
+  evaluatedAt: string;
+  localTime: string;
+  timezone: string;
+  activeScheduleId?: string | null;
+  activeScheduleName?: string | null;
+  windowStartTime?: string | null;
+  windowEndTime?: string | null;
+  whatsappReady: boolean;
+  whatsappStatus: 'ready' | 'disabled' | 'configuration_required';
+  whatsappDetail: string;
+  unacknowledgedAlerts: number;
+  escalatedAlerts: number;
+  failedDeliveries: number;
+}
+
+export interface NightWatchSchedule {
+  id: string;
+  name: string;
+  forestRange?: string | null;
+  division?: string | null;
+  startTime: string;
+  endTime: string;
+  timezone: string;
+  daysOfWeek: number[];
+  isEnabled: boolean;
+  overrideMode: 'automatic' | 'force_on' | 'force_off';
+  overrideReason?: string | null;
+  overrideUntil?: string | null;
+  updatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NightWatchZoneConfig {
+  id: string;
+  riskZoneId: string;
+  zoneName?: string | null;
+  forestRange?: string | null;
+  district?: string | null;
+  isMonitored: boolean;
+  sensitivityLevel: 'low' | 'medium' | 'high' | 'critical';
+  restrictedHoursOnly: boolean;
+  dangerSpeciesList: string[];
+  minConfidence: number;
+  cooldownMinutes: number;
+  priorityMultiplier: number;
+  notes?: string | null;
+  updatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NightWatchEventSummary {
+  id: string;
+  sourceType: string;
+  species: string;
+  confidence: number;
+  eventTimestamp: string;
+  ingestedAt: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  forestRange?: string | null;
+  riskZoneId?: string | null;
+  zoneName?: string | null;
+  processingStatus: string;
+  decisionReason: string;
+  riskScore: number;
+  severity?: string | null;
+  alertId?: string | null;
+  isHeuristicScore: boolean;
+  scoringVersion: string;
+  scoringBreakdown?: Record<string, unknown> | null;
+}
+
+export interface NightWatchDashboard {
+  status: NightWatchStatus;
+  activeSchedulesCount: number;
+  monitoredZonesCount: number;
+  activeNightAlertsCount: number;
+  criticalNightAlertsCount: number;
+  unacknowledgedNightAlertsCount: number;
+  escalatedNightAlertsCount: number;
+  failedDeliveriesCount: number;
+  sentWhatsappCount: number;
+  last24hEventsCount: number;
+  whatsappProvider: NotificationChannelStatus;
+  recentAlerts: AlertNotification[];
+  recentEvents: NightWatchEventSummary[];
+}
+
+export interface NightWatchEscalationPolicy {
+  id: string;
+  name: string;
+  forestRange?: string | null;
+  riskZoneId?: string | null;
+  minSeverity: 'Low' | 'Medium' | 'High' | 'Critical';
+  ackTimeoutMinutes: number;
+  maxEscalationLevels: number;
+  primaryOfficerId?: string | null;
+  backupOfficerId?: string | null;
+  supervisorOfficerId?: string | null;
+  channels: string[];
+  criticalImmediateSupervisor: boolean;
+  isEnabled: boolean;
+  notes?: string | null;
+  updatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NightWatchEscalationEvent {
+  id: string;
+  alertId: string;
+  policyId?: string | null;
+  fromLevel: number;
+  toLevel: number;
+  fromOfficerId?: string | null;
+  fromOfficerName?: string | null;
+  toOfficerId?: string | null;
+  toOfficerName?: string | null;
+  triggerType: 'timeout' | 'manual' | 'critical_immediate' | 'fallback_skip_inactive';
+  reason: string;
+  triggeredBy?: string | null;
+  deliveryAttemptId?: string | null;
+  idempotencyKey?: string | null;
+  createdAt: string;
+}
+
+export interface NightWatchNotificationStatus {
+  whatsapp: NotificationChannelStatus;
+  inApp: NotificationChannelStatus;
+  sms: NotificationChannelStatus;
+  autoDispatchEnabled: boolean;
+  sweeperEnabled: boolean;
+  sweeperIntervalSeconds: number;
+  pendingRetries: number;
+  failedDeliveries: number;
+  sentWhatsappCount: number;
+  deliveredWhatsappCount: number;
+  readWhatsappCount: number;
+  webhookVerificationConfigured: boolean;
+  webhookSignatureEnforced: boolean;
+  templateName: string;
+  apiVersion: string;
+}
+
+export interface NightWatchRetrySweepResult {
+  processedCount: number;
+  sentCount: number;
+  rescheduledCount: number;
+  deadLetteredCount: number;
+  cancelledCount: number;
+  skippedCount: number;
+}
+
+export interface NightWatchEscalationSweepResult {
+  evaluatedAlerts: number;
+  escalatedCount: number;
+  skippedCount: number;
+  events: NightWatchEscalationEvent[];
+}
+
 
 
 

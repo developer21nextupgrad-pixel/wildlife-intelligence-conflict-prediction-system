@@ -195,13 +195,23 @@ class Settings(BaseSettings):
     reid_min_blur_laplacian: float = 25.0
     megadescriptor_preload_on_startup: bool = False
 
-    # Phase 3: Notification provider mode & IoT boundary contract settings
-    notification_provider_mode: str = "stub"  # "stub" | "webhook_disabled"
+    # Phase 3 + Night Watch Part 2: Notification provider & Official Meta WhatsApp Cloud API settings
+    notification_provider_mode: str = "stub"  # "stub" | "webhook_disabled" | "meta_cloud"
     default_sighting_repeat_window_minutes: int = 120
     whatsapp_provider_enabled: bool = False
     whatsapp_api_url: str | None = None
     whatsapp_api_token: str | None = None
     whatsapp_from_number: str | None = None
+    # Official Meta WhatsApp Cloud API configuration (reuses whatsapp_provider_enabled & whatsapp_api_token)
+    whatsapp_phone_number_id: str | None = None
+    whatsapp_business_account_id: str | None = None
+    whatsapp_api_version: str = "v21.0"
+    whatsapp_graph_base_url: str = "https://graph.facebook.com"
+    whatsapp_webhook_verify_token: str | None = None
+    whatsapp_app_secret: str | None = None
+    whatsapp_alert_template_name: str = "wicps_night_watch_alert"
+    whatsapp_template_language: str = "en_US"
+    whatsapp_include_exact_coords_for_officers: bool = False
     sms_provider_enabled: bool = False
     sms_api_url: str | None = None
     sms_api_token: str | None = None
@@ -245,6 +255,14 @@ class Settings(BaseSettings):
     night_watch_celery_broker_url: str | None = None
     night_watch_celery_result_backend: str | None = None
     redis_url: str | None = None
+    # Night Watch Part 2 — Smart Notifications & Intelligent Escalation defaults
+    night_watch_auto_dispatch_enabled: bool = True
+    night_watch_default_ack_timeout_minutes: int = 10
+    night_watch_default_max_escalation_levels: int = 2
+    night_watch_notification_max_retries: int = 3
+    night_watch_notification_retry_base_seconds: int = 30
+    night_watch_sweeper_interval_seconds: int = 30
+    night_watch_sweeper_enabled: bool = True
 
     @model_validator(mode="before")
     @classmethod
@@ -299,6 +317,10 @@ class Settings(BaseSettings):
         "whatsapp_api_url",
         "whatsapp_api_token",
         "whatsapp_from_number",
+        "whatsapp_phone_number_id",
+        "whatsapp_business_account_id",
+        "whatsapp_webhook_verify_token",
+        "whatsapp_app_secret",
         "sms_api_url",
         "sms_api_token",
         "sms_from_number",

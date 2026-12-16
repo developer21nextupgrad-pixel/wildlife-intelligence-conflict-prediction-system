@@ -1149,6 +1149,28 @@ def process_night_watch_event_record(
 
     db.commit()
     db.refresh(record)
+
+    # Night Watch Part 2: Trigger non-blocking initial smart notification & escalation record
+    # ONLY when auto-dispatch is enabled and a new alert was created (never blocks if WhatsApp is off)
+    if created_new and getattr(cfg, "night_watch_auto_dispatch_enabled", False):
+        try:
+            from app.services.night_watch_escalation_service import (
+                trigger_initial_night_watch_dispatch,
+            )
+
+            trigger_initial_night_watch_dispatch(
+                db,
+                alert=alert,
+                principal=principal,
+                settings=cfg,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Night Watch Part 2 initial dispatch failed safely for alert %s: %s",
+                alert.id,
+                exc,
+            )
+
     return record
 
 
@@ -1542,8 +1564,11 @@ def build_night_watch_status(
         )
         or 0
     )
+    from app.services.whatsapp_cloud_service import get_whatsapp_provider_status
+
+    wa_status = get_whatsapp_provider_status(cfg)
     return {
-        "module": "WICPS Night Watch & Smart Emergency Alert System (Part 1)",
+        "module": "WICPS Night Watch & Smart Emergency Alert System (Part 1 & Part 2)",
         "enabled": bool(cfg.night_watch_enabled),
         "currently_active": bool(cfg.night_watch_enabled and eval_res.is_active),
         "evaluated_at_utc": now_utc,
@@ -1555,7 +1580,8 @@ def build_night_watch_status(
         "monitored_zones_count": max(0, monitored_zones - disabled_zones),
         "background_executor_mode": executor_mode,
         "celery_broker_configured": celery_configured,
-        "whatsapp_delivery_phase": "Deferred to Part 2 (alerts marked notification_ready=true)",
+        "whatsapp_delivery_phase": f"Part 2 Active — {wa_status['status']} ({wa_status['provider_name']})",
+        "whatsapp_provider_status": wa_status,
         "detection_capabilities": get_detection_capability_matrix(),
     }
 
@@ -1628,6 +1654,61 @@ def build_night_watch_dashboard(
         default_timezone=cfg.night_watch_default_timezone,
     )
 
+    from app.models import AlertDeliveryAttempt, NightWatchEscalationEvent
+    from app.services.whatsapp_cloud_service import get_whatsapp_provider_status
+
+    unack_stmt = select(func.count(Alert.id)).where(
+        Alert.source_type == "night_watch",
+        Alert.acknowledged.is_(False),
+        Alert.lifecycle_status.notin_(list(TERMINAL_ALERT_STATES)),
+    )
+    if forest_range and forest_range != "All":
+        unack_stmt = unack_stmt.where(func.lower(Alert.forest_range) == forest_range.strip().lower())
+    elif allowed_ranges is not None:
+        unack_stmt = unack_stmt.where(func.lower(Alert.forest_range).in_(list(allowed_ranges)))
+
+    nw_alert_ids_stmt = select(Alert.id).where(Alert.source_type == "night_watch")
+    if forest_range and forest_range != "All":
+        nw_alert_ids_stmt = nw_alert_ids_stmt.where(
+            func.lower(Alert.forest_range) == forest_range.strip().lower()
+        )
+    elif allowed_ranges is not None:
+        nw_alert_ids_stmt = nw_alert_ids_stmt.where(
+            func.lower(Alert.forest_range).in_(list(allowed_ranges))
+        )
+
+    escalated_alerts_count = int(
+        db.scalar(
+            select(func.count(func.distinct(NightWatchEscalationEvent.alert_id))).where(
+                NightWatchEscalationEvent.alert_id.in_(nw_alert_ids_stmt),
+                NightWatchEscalationEvent.event_type.in_(["auto_escalated", "manual_escalated"]),
+                NightWatchEscalationEvent.created_at >= since,
+            )
+        )
+        or 0
+    )
+    failed_deliveries_count = int(
+        db.scalar(
+            select(func.count(AlertDeliveryAttempt.id)).where(
+                AlertDeliveryAttempt.alert_id.in_(nw_alert_ids_stmt),
+                AlertDeliveryAttempt.status.in_(["FAILED", "failed", "RETRYING"]),
+                AlertDeliveryAttempt.attempted_at >= since,
+            )
+        )
+        or 0
+    )
+    sent_whatsapp_count = int(
+        db.scalar(
+            select(func.count(AlertDeliveryAttempt.id)).where(
+                AlertDeliveryAttempt.alert_id.in_(nw_alert_ids_stmt),
+                AlertDeliveryAttempt.channel == "whatsapp",
+                AlertDeliveryAttempt.status.in_(["SENT", "DELIVERED", "READ", "sent", "delivered"]),
+                AlertDeliveryAttempt.attempted_at >= since,
+            )
+        )
+        or 0
+    )
+
     return {
         "generated_at_utc": now_utc,
         "window_hours": window_hours,
@@ -1644,6 +1725,11 @@ def build_night_watch_dashboard(
         "events_by_risk_category": by_risk,
         "events_by_category": by_cat,
         "active_night_watch_alerts_count": int(db.scalar(alert_stmt) or 0),
+        "unacknowledged_alerts_count": int(db.scalar(unack_stmt) or 0),
+        "escalated_alerts_count": escalated_alerts_count,
+        "failed_deliveries_count": failed_deliveries_count,
+        "sent_whatsapp_count": sent_whatsapp_count,
+        "whatsapp_provider_status": get_whatsapp_provider_status(cfg),
         "monitored_zones_count": int(db.scalar(zone_stmt) or 0),
         "recent_events": events[:20],
     }

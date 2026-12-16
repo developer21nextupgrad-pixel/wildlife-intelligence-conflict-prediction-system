@@ -167,6 +167,18 @@ export interface ApiAlertDeliveryDto {
   detail?: string | null;
   read_at?: string | null;
   attempted_at: string;
+  provider_message_id?: string | null;
+  provider_status?: string | null;
+  failure_category?: string | null;
+  escalation_level?: number;
+  retry_count?: number;
+  max_retries?: number;
+  next_retry_at?: string | null;
+  sent_at?: string | null;
+  delivered_at?: string | null;
+  dead_lettered_at?: string | null;
+  template_name?: string | null;
+  updated_at?: string | null;
 }
 
 export interface ApiNotificationChannelStatusDto {
@@ -631,6 +643,18 @@ export function mapAlertDeliveryFromApi(dto: ApiAlertDeliveryDto): AlertDelivery
     detail: dto.detail ?? null,
     readAt: dto.read_at ?? null,
     attemptedAt: dto.attempted_at,
+    providerMessageId: dto.provider_message_id ?? null,
+    providerStatus: dto.provider_status ?? null,
+    failureCategory: dto.failure_category ?? null,
+    escalationLevel: dto.escalation_level ?? 0,
+    retryCount: dto.retry_count ?? 0,
+    maxRetries: dto.max_retries ?? 3,
+    nextRetryAt: dto.next_retry_at ?? null,
+    sentAt: dto.sent_at ?? null,
+    deliveredAt: dto.delivered_at ?? null,
+    deadLetteredAt: dto.dead_lettered_at ?? null,
+    templateName: dto.template_name ?? null,
+    updatedAt: dto.updated_at ?? null,
   };
 }
 
@@ -1304,6 +1328,10 @@ export interface ApiClassificationCandidateDto {
   common_name?: string | null;
   scientific_name?: string | null;
   confidence: number;
+  taxonomy_id?: string | null;
+  taxonomic_rank?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
+  regional_boost_applied?: boolean;
 }
 
 export interface ApiReidCandidateDto {
@@ -1320,6 +1348,13 @@ export interface ApiCropQualityDto {
   width: number;
   height: number;
   blur_score: number;
+  quality_score?: number | null;
+  area_ratio?: number | null;
+  edge_clipped?: boolean;
+  is_blurry?: boolean;
+  is_low_light?: boolean;
+  is_low_resolution?: boolean;
+  reasons?: string[];
 }
 
 export interface ApiAnimalDetectionItemDto {
@@ -1331,7 +1366,16 @@ export interface ApiAnimalDetectionItemDto {
   common_name?: string | null;
   scientific_name?: string | null;
   taxonomic_level?: string | null;
+  taxonomic_rank?: string | null;
+  classification_status?: string | null;
+  classification_confidence?: number | null;
   taxonomy_raw?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
+  original_prediction?: string | null;
+  original_prediction_confidence?: number | null;
+  uncertainty_reason?: string | null;
+  regional_context?: Record<string, unknown> | null;
   species_confidence: number;
   prediction_source?: string | null;
   needs_review: boolean;
@@ -1396,6 +1440,10 @@ export interface ApiAnimalDetectionDto {
   primary_common_name?: string | null;
   primary_scientific_name?: string | null;
   primary_confidence?: number | null;
+  primary_taxonomic_rank?: string | null;
+  primary_classification_status?: string | null;
+  primary_taxonomy_id?: string | null;
+  primary_hierarchy?: Record<string, string | null> | null;
   country_code?: string | null;
   admin1_region?: string | null;
   camera_id?: string | null;
@@ -1457,6 +1505,10 @@ export function mapAnimalDetectionFromApi(
     primaryCommonName: dto.primary_common_name ?? null,
     primaryScientificName: dto.primary_scientific_name ?? null,
     primaryConfidence: dto.primary_confidence ?? null,
+    primaryTaxonomicRank: dto.primary_taxonomic_rank ?? null,
+    primaryClassificationStatus: dto.primary_classification_status ?? null,
+    primaryTaxonomyId: dto.primary_taxonomy_id ?? null,
+    primaryHierarchy: dto.primary_hierarchy ?? null,
     countryCode: dto.country_code ?? null,
     admin1Region: dto.admin1_region ?? null,
     cameraId: dto.camera_id ?? null,
@@ -1499,7 +1551,17 @@ export function mapAnimalDetectionFromApi(
       commonName: item.common_name ?? null,
       scientificName: item.scientific_name ?? null,
       taxonomicLevel: item.taxonomic_level ?? null,
+      taxonomicRank: item.taxonomic_rank ?? item.taxonomic_level ?? null,
+      classificationStatus: item.classification_status ?? null,
+      classificationConfidence:
+        item.classification_confidence !== undefined ? item.classification_confidence : undefined,
       taxonomyRaw: item.taxonomy_raw ?? null,
+      taxonomyId: item.taxonomy_id ?? null,
+      taxonomicHierarchy: item.taxonomic_hierarchy ?? null,
+      originalPrediction: item.original_prediction ?? null,
+      originalPredictionConfidence: item.original_prediction_confidence ?? null,
+      uncertaintyReason: item.uncertainty_reason ?? null,
+      regionalContext: item.regional_context ?? null,
       speciesConfidence: item.species_confidence,
       predictionSource: item.prediction_source ?? null,
       needsReview: Boolean(item.needs_review),
@@ -1508,6 +1570,10 @@ export function mapAnimalDetectionFromApi(
         commonName: cand.common_name ?? null,
         scientificName: cand.scientific_name ?? null,
         confidence: cand.confidence,
+        taxonomyId: cand.taxonomy_id ?? null,
+        taxonomicRank: cand.taxonomic_rank ?? null,
+        taxonomicHierarchy: cand.taxonomic_hierarchy ?? null,
+        regionalBoostApplied: Boolean(cand.regional_boost_applied),
       })),
       individualReIdStatus: item.individual_reid_status || 'phase2_not_enabled',
       reidMatchId: item.reid_match_id ?? null,
@@ -1536,6 +1602,13 @@ export function mapAnimalDetectionFromApi(
             width: item.crop_quality.width,
             height: item.crop_quality.height,
             blurScore: item.crop_quality.blur_score,
+            qualityScore: item.crop_quality.quality_score ?? null,
+            areaRatio: item.crop_quality.area_ratio ?? null,
+            edgeClipped: Boolean(item.crop_quality.edge_clipped),
+            isBlurry: Boolean(item.crop_quality.is_blurry),
+            isLowLight: Boolean(item.crop_quality.is_low_light),
+            isLowResolution: Boolean(item.crop_quality.is_low_resolution),
+            reasons: Array.isArray(item.crop_quality.reasons) ? item.crop_quality.reasons : [],
           }
         : null,
     })),
@@ -1671,6 +1744,10 @@ export interface ApiAnimalIdentitySummaryDto {
   animal_code: string;
   species: string;
   scientific_name?: string | null;
+  species_family?: string | null;
+  taxonomic_rank?: string | null;
+  taxonomy_id?: string | null;
+  taxonomic_hierarchy?: Record<string, string | null> | null;
   species_prefix: string;
   status: string;
   verification_status: string;
@@ -1810,6 +1887,9 @@ export interface ApiForestOfficerDto {
   duty_status: string;
   on_duty: boolean;
   notification_enabled: boolean;
+  is_active?: boolean;
+  has_whatsapp_phone?: boolean;
+  whatsapp_phone_masked?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1900,6 +1980,10 @@ export function mapAnimalIdentitySummaryFromApi(
     animalCode: dto.animal_code,
     species: dto.species,
     scientificName: dto.scientific_name ?? null,
+    speciesFamily: dto.species_family ?? null,
+    taxonomicRank: dto.taxonomic_rank ?? null,
+    taxonomyId: dto.taxonomy_id ?? null,
+    taxonomicHierarchy: dto.taxonomic_hierarchy ?? null,
     speciesPrefix: dto.species_prefix,
     status: dto.status,
     verificationStatus: dto.verification_status,
@@ -2090,6 +2174,9 @@ export function mapForestOfficerFromApi(dto: ApiForestOfficerDto): ForestOfficer
     dutyStatus: dto.duty_status,
     onDuty: Boolean(dto.on_duty),
     notificationEnabled: Boolean(dto.notification_enabled),
+    isActive: dto.is_active !== undefined ? Boolean(dto.is_active) : true,
+    hasWhatsappPhone: Boolean(dto.has_whatsapp_phone),
+    whatsappPhoneMasked: dto.whatsapp_phone_masked ?? null,
     createdAt: dto.created_at,
     updatedAt: dto.updated_at,
   };

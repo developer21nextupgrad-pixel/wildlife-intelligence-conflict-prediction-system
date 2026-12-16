@@ -156,6 +156,19 @@ class AlertDeliveryResponse(BaseModel):
     detail: str | None = None
     read_at: datetime | None = None
     attempted_at: datetime
+    # Night Watch Part 2 additive tracking fields
+    provider_message_id: str | None = None
+    provider_status: str | None = None
+    failure_category: str | None = None
+    escalation_level: int = 0
+    retry_count: int = 0
+    max_retries: int = 3
+    next_retry_at: datetime | None = None
+    sent_at: datetime | None = None
+    delivered_at: datetime | None = None
+    dead_lettered_at: datetime | None = None
+    template_name: str | None = None
+    updated_at: datetime | None = None
 
 
 class NotificationChannelStatusItem(BaseModel):

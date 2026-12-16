@@ -58,6 +58,13 @@ import {
   shouldPollVideoJob,
   validateVideoUploadFile,
 } from '../utils/videoDetectionHelpers';
+import {
+  formatSeparatedConfidences,
+  formatTaxonomicBreadcrumb,
+  formatTaxonomicRankLabel,
+  formatUncertaintyReason,
+  getClassificationStatusMeta,
+} from '../utils/taxonomyHelpers';
 import { AuthImage } from './AuthImage';
 import { AuthVideo, AuthVideoHandle } from './AuthVideo';
 import {
@@ -1272,16 +1279,27 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
 
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3">
                   <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Primary Species
+                    Primary Taxon
                   </div>
                   <div className="text-sm font-black text-white mt-1 truncate">
                     {activeJob.primarySpecies || 'None detected'}
                   </div>
-                  <div className="text-[10px] text-emerald-300 font-mono">
+                  <div className="text-[10px] text-emerald-300 font-mono tabular-nums">
                     {activeJob.primaryConfidence != null
                       ? `${Math.round(activeJob.primaryConfidence * 100)}% peak conf`
                       : '—'}
+                    {activeJob.primaryTaxonomicRank
+                      ? ` · ${formatTaxonomicRankLabel(activeJob.primaryTaxonomicRank)}`
+                      : ''}
                   </div>
+                  {activeJob.primaryHierarchy && (
+                    <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+                      {formatTaxonomicBreadcrumb(
+                        activeJob.primaryHierarchy,
+                        activeJob.primaryTaxonomicRank
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3">
@@ -1324,59 +1342,80 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {activeJob.speciesSummary.map((sp) => (
-                  <div
-                    key={sp.speciesLabel}
-                    className="bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-bold text-white">{sp.speciesLabel}</span>
-                        {sp.scientificName && (
-                          <span className="text-[11px] italic text-slate-400">
-                            ({sp.scientificName})
-                          </span>
+                {activeJob.speciesSummary.map((sp) => {
+                  const statusMeta = sp.classificationStatus
+                    ? getClassificationStatusMeta(sp.classificationStatus)
+                    : null;
+                  const crumb = formatTaxonomicBreadcrumb(sp.taxonomicHierarchy, sp.taxonomicRank);
+                  return (
+                    <div
+                      key={sp.speciesLabel}
+                      className="bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="text-sm font-bold text-white">{sp.speciesLabel}</span>
+                          {sp.scientificName && (
+                            <span className="text-[11px] italic text-slate-400">
+                              ({sp.scientificName})
+                            </span>
+                          )}
+                          {(sp.taxonomicRank || statusMeta) && (
+                            <span className="text-[10px] font-mono text-slate-400">
+                              · {formatTaxonomicRankLabel(sp.taxonomicRank)}
+                              {statusMeta && (
+                                <span className={`ml-1.5 ${statusMeta.textClass}`}>
+                                  · {statusMeta.label}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </div>
+                        {crumb && (
+                          <div className="text-[10px] font-mono text-slate-500 truncate">
+                            {crumb}
+                          </div>
                         )}
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 font-mono tabular-nums">
+                          <span>
+                            Avg conf: <strong className="text-emerald-300">{Math.round(sp.avgConfidence * 100)}%</strong>
+                          </span>
+                          <span>
+                            Peak: <strong className="text-white">{Math.round(sp.maxConfidence * 100)}%</strong>
+                          </span>
+                          <span>
+                            Window: {formatVideoTimestamp(sp.firstSeenSeconds)} – {formatVideoTimestamp(sp.lastSeenSeconds)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 font-mono">
-                        <span>
-                          Avg conf: <strong className="text-emerald-300">{Math.round(sp.avgConfidence * 100)}%</strong>
-                        </span>
-                        <span>
-                          Peak: <strong className="text-white">{Math.round(sp.maxConfidence * 100)}%</strong>
-                        </span>
-                        <span>
-                          Window: {formatVideoTimestamp(sp.firstSeenSeconds)} – {formatVideoTimestamp(sp.lastSeenSeconds)}
-                        </span>
-                      </div>
-                    </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
-                      <div className="text-right">
-                        <div className="text-lg font-black text-emerald-400 leading-none">
-                          {sp.uniqueCount}
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right tabular-nums">
+                          <div className="text-lg font-black text-emerald-400 leading-none">
+                            {sp.uniqueCount}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                            unique ({sp.totalAppearances} frames)
+                          </div>
                         </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          unique ({sp.totalAppearances} frames)
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEventSpeciesFilter(sp.speciesLabel);
+                            setEventTrackFilter('All');
+                            setEventsPage(1);
+                            handleSeekToSeconds(sp.firstSeenSeconds);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-emerald-950 border border-slate-700 hover:border-emerald-600 text-[11px] font-semibold text-slate-200 transition inline-flex items-center gap-1 shrink-0"
+                          title="Seek to first sighting and filter events"
+                        >
+                          <Play className="w-3 h-3 text-emerald-400" />
+                          <span>Inspect</span>
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEventSpeciesFilter(sp.speciesLabel);
-                          setEventTrackFilter('All');
-                          setEventsPage(1);
-                          handleSeekToSeconds(sp.firstSeenSeconds);
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-emerald-950 border border-slate-700 hover:border-emerald-600 text-[11px] font-semibold text-slate-200 transition inline-flex items-center gap-1"
-                        title="Seek to first sighting and filter events"
-                      >
-                        <Play className="w-3 h-3 text-emerald-400" />
-                        <span>Inspect</span>
-                      </button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1409,6 +1448,19 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                         similarityScore: track.reidSimilarityScore,
                       })
                     : null;
+                  const statusMeta = getClassificationStatusMeta(
+                    track.classificationStatus || (track.needsReview ? 'needs_review' : 'species_confirmed')
+                  );
+                  const uncertaintyNote = formatUncertaintyReason(
+                    track.uncertaintyReason,
+                    track.originalPrediction,
+                    null
+                  );
+                  const trackConf = formatSeparatedConfidences(
+                    track.detectorConfidence,
+                    track.classificationConfidence,
+                    track.avgConfidence
+                  );
                   return (
                     <div
                       key={track.trackId}
@@ -1429,26 +1481,30 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                             </span>
                           )}
                           <span className="text-xs font-bold text-white">{track.speciesLabel}</span>
-                          {track.needsReview && (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/60 text-[10px] text-amber-300 font-semibold">
-                              Low conf
-                            </span>
+                          {track.scientificName && (
+                            <span className="text-[11px] italic text-slate-400">{track.scientificName}</span>
                           )}
                         </div>
-                        {reidBadge && (
-                          <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
-                            <span className="text-emerald-300">{reidBadge.label}</span>
-                            {reidBadge.similarityText && (
-                              <span className="text-sky-300">{reidBadge.similarityText}</span>
-                            )}
+                        <div className="text-[10px] font-mono text-slate-400">
+                          {formatTaxonomicRankLabel(track.taxonomicRank)} ·{' '}
+                          <span className={statusMeta.textClass}>{statusMeta.label}</span>
+                          {reidBadge ? ` · ${reidBadge.label}` : ''}
+                          {reidBadge?.similarityText ? ` (${reidBadge.similarityText})` : ''}
+                        </div>
+                        {uncertaintyNote && (
+                          <div className="text-[10px] text-amber-300/90 leading-snug">
+                            {uncertaintyNote}
                           </div>
                         )}
-                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 font-mono">
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 font-mono tabular-nums">
                           <span>
                             Visible: {formatVideoTimestamp(track.firstSeenSeconds)} → {formatVideoTimestamp(track.lastSeenSeconds)}
                           </span>
                           <span>{track.frameCount} frames</span>
-                          <span>Peak {Math.round(track.maxConfidence * 100)}%</span>
+                          <span>
+                            Species {trackConf.speciesText}
+                            {track.detectorConfidence != null ? ` · Det ${trackConf.detectorText}` : ''}
+                          </span>
                         </div>
                       </div>
 
@@ -1582,12 +1638,20 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                 ) : (
                   events.map((ev) => {
                     const colorClass = TRACK_COLORS[(ev.trackId - 1) % TRACK_COLORS.length];
+                    const evConf = formatSeparatedConfidences(
+                      ev.detectorConfidence,
+                      ev.classificationConfidence,
+                      ev.speciesConfidence
+                    );
+                    const evStatus = ev.classificationStatus
+                      ? getClassificationStatusMeta(ev.classificationStatus)
+                      : null;
                     return (
                       <tr
                         key={ev.id}
                         className="hover:bg-slate-800/40 transition"
                       >
-                        <td className="px-3.5 py-2.5 font-mono font-bold text-emerald-300 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 font-mono font-bold text-emerald-300 whitespace-nowrap tabular-nums">
                           <button
                             type="button"
                             onClick={() => handleSeekToSeconds(ev.timestampSeconds)}
@@ -1633,19 +1697,30 @@ export const VideoDetectionTab: React.FC<VideoDetectionTabProps> = ({
                         </td>
                         <td className="px-3.5 py-2.5">
                           <div className="font-semibold text-white">{ev.speciesLabel}</div>
-                          {ev.scientificName && (
-                            <div className="text-[10px] italic text-slate-400">
-                              {ev.scientificName}
-                            </div>
-                          )}
+                          <div className="text-[10px] text-slate-400">
+                            {ev.scientificName && <span className="italic">{ev.scientificName}</span>}
+                            {ev.scientificName && (ev.taxonomicRank || evStatus) ? ' · ' : ''}
+                            {ev.taxonomicRank && (
+                              <span className="font-mono">{formatTaxonomicRankLabel(ev.taxonomicRank)}</span>
+                            )}
+                            {evStatus && (
+                              <span className={`font-mono ml-1 ${evStatus.textClass}`}>
+                                · {evStatus.label}
+                              </span>
+                            )}
+                          </div>
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-200 whitespace-nowrap">
-                          {Math.round(ev.speciesConfidence * 100)}%
+                        <td
+                          className={`px-3.5 py-2.5 font-mono whitespace-nowrap tabular-nums ${
+                            evConf.hasClassifierScore ? 'text-slate-200' : 'text-amber-300'
+                          }`}
+                        >
+                          {evConf.speciesText}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">
-                          {Math.round(ev.detectorConfidence * 100)}%
+                        <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap tabular-nums">
+                          {evConf.detectorText}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap tabular-nums">
                           #{ev.frameIndex}
                         </td>
                         <td className="px-3.5 py-2.5 text-right whitespace-nowrap">

@@ -56,22 +56,15 @@ from app.services.megadescriptor import (
 )
 from app.services.spatial import haversine_km
 from app.services.storage import ObjectStorageBackend
+from app.services.taxonomy_service import (
+    canonical_species_display_universal,
+    normalize_species_family_universal,
+    resolve_taxonomy,
+)
 
 logger = logging.getLogger("wicps.reid")
 
 EMBEDDING_DIM = 768
-
-_SPECIES_FAMILY_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
-    (("elephantidae", "asian elephant", "indian elephant", "elephas", "elephant"), "elephant", "ELE"),
-    (("panthera tigris", "bengal tiger", "tiger"), "tiger", "TIG"),
-    (("panthera pardus", "indian leopard", "leopard"), "leopard", "LEO"),
-    (("melursus ursinus", "sloth bear"), "sloth_bear", "SLB"),
-    (("sus scrofa", "wild boar"), "wild_boar", "WBR"),
-    (("bos gaurus", "gaur", "indian bison"), "gaur", "GAU"),
-    (("cuon alpinus", "dhole", "indian wild dog"), "dhole", "DHL"),
-    (("rusa unicolor", "sambar"), "sambar", "SMB"),
-    (("axis axis", "chital", "spotted deer"), "chital", "CHT"),
-]
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -83,33 +76,13 @@ def _ensure_utc(dt: datetime | None) -> datetime:
 
 
 def normalize_species_family(species: str | None) -> tuple[str, str]:
-    """Maps SpeciesNet labels and WICPS species names to a canonical family key + 3-letter ID prefix."""
-    raw = (species or "").strip().lower()
-    if not raw or raw in {"unknown", "unknown / needs review", "blank", "animal"}:
-        return ("unknown", "ANM")
-
-    for keywords, family_key, prefix in _SPECIES_FAMILY_ALIASES:
-        if any(kw in raw for kw in keywords):
-            return (family_key, prefix)
-
-    cleaned = re.sub(r"[^a-z]", "", raw)
-    prefix = (cleaned[:3] if len(cleaned) >= 3 else (cleaned + "XXX")[:3]).upper()
-    return (re.sub(r"\s+", "_", raw), prefix)
+    """Maps any SpeciesNet or WICPS taxonomy label to a collision-resistant family key + 3-letter ID prefix."""
+    return normalize_species_family_universal(species)
 
 
 def canonical_species_display(species: str | None) -> str:
-    """Normalizes common SpeciesNet outputs into clean WICPS registry species labels when matched."""
-    raw = (species or "").strip()
-    family, _ = normalize_species_family(raw)
-    mapping = {
-        "elephant": "Asian Elephant",
-        "tiger": "Bengal Tiger",
-        "leopard": "Indian Leopard",
-        "sloth_bear": "Sloth Bear",
-        "wild_boar": "Wild Boar",
-        "gaur": "Gaur",
-    }
-    return mapping.get(family, raw or "Unknown Wildlife")
+    """Normalizes common taxonomy outputs cleanly without collapsing distinct wildlife species."""
+    return canonical_species_display_universal(species)
 
 
 def _encode_crop_jpeg(crop: Image.Image) -> bytes:
@@ -599,11 +572,15 @@ def resolve_animal_identity(
             )
         else:
             animal_code, prefix = allocate_animal_code(db, species_norm)
+            tax_info = resolve_taxonomy(scientific_name or raw_species)
             matched_identity = AnimalIdentity(
                 animal_code=animal_code,
                 species=species_norm,
                 species_family=species_family_val,
-                scientific_name=scientific_name,
+                scientific_name=scientific_name or tax_info.scientific_name,
+                taxonomic_rank=tax_info.taxonomic_rank,
+                taxonomy_id=tax_info.taxonomy_id,
+                taxonomic_hierarchy=tax_info.hierarchy or None,
                 species_prefix=prefix,
                 status="active",
                 verification_status="provisional",
@@ -790,7 +767,8 @@ def run_reid_for_detection(
         item["reid_top_candidates"] = outcome.top_candidates
         item["crop_object_key"] = outcome.crop_object_key
         item["crop_image_url"] = outcome.crop_image_url
-        item["crop_quality"] = outcome.crop_quality
+        existing_cq = item.get("crop_quality") if isinstance(item.get("crop_quality"), dict) else {}
+        item["crop_quality"] = {**existing_cq, **outcome.crop_quality}
         updated_items.append(item)
 
     detection.detections = updated_items
@@ -848,10 +826,15 @@ def apply_manual_review(
             new_family, _ = normalize_species_family(match.species)
             crop_key = embedding.crop_object_key if embedding else None
             obs_ts = _ensure_utc(match.observed_at or (embedding.observed_at if embedding else None) or now)
+            created_tax = resolve_taxonomy(match.species)
             created_identity = AnimalIdentity(
                 animal_code=new_code,
                 species=canonical_species_display(match.species),
                 species_family=new_family,
+                scientific_name=created_tax.scientific_name,
+                taxonomic_rank=created_tax.taxonomic_rank,
+                taxonomy_id=created_tax.taxonomy_id,
+                taxonomic_hierarchy=created_tax.hierarchy or None,
                 species_prefix=prefix,
                 status="active",
                 verification_status="confirmed",

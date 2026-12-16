@@ -135,6 +135,13 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
                 )
             except Exception as exc:
                 logger.warning("Startup video watchdog initialization failed: %s", exc)
+            try:
+                get_night_watch_worker_manager(settings).start_sweeper(
+                    session_factory=SessionLocal,
+                    settings=settings,
+                )
+            except Exception as exc:
+                logger.warning("Startup Night Watch sweeper initialization failed: %s", exc)
         yield
         try:
             get_video_worker_manager(settings).stop_watchdog(timeout=3.0)

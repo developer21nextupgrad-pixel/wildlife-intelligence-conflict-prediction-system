@@ -48,6 +48,8 @@ from app.schemas.animal_intelligence import (
     ReidMatchDeleteResponse,
     ReidMatchResponse,
     ReidReviewRequest,
+    TaxonReferenceItem,
+    TaxonReferenceListResponse,
     UnifiedDetectionHistoryItem,
 )
 from app.schemas.common import PaginatedResponse
@@ -74,6 +76,7 @@ from app.services.media_cleanup import (
 )
 from app.services.reid_service import apply_manual_review, merge_animal_identities
 from app.services.storage import ObjectStorageBackend, get_storage_backend
+from app.services.taxonomy_service import get_taxonomy_registry
 
 logger = logging.getLogger("wicps.animal_intelligence")
 
@@ -182,7 +185,11 @@ def _identity_to_summary(
         id=record.id,
         animal_code=record.animal_code,
         species=record.species,
+        species_family=record.species_family,
         scientific_name=record.scientific_name,
+        taxonomic_rank=getattr(record, "taxonomic_rank", None),
+        taxonomy_id=getattr(record, "taxonomy_id", None),
+        taxonomic_hierarchy=getattr(record, "taxonomic_hierarchy", None),
         species_prefix=record.species_prefix,
         status=record.status,
         verification_status=record.verification_status,
@@ -1548,3 +1555,40 @@ def get_movement_observations_list(
         page_size=page_size,
     )
     return MovementObservationsPageResponse(**payload)
+
+
+@router.get(
+    "/taxonomy/taxa",
+    response_model=TaxonReferenceListResponse,
+    dependencies=[Depends(require_roles("operator"))],
+)
+def list_supported_reference_taxa(
+    search: str | None = Query(default=None),
+    family: str | None = Query(default=None),
+) -> TaxonReferenceListResponse:
+    """Returns canonical reference wildlife taxonomy entries supported by WICPS classification."""
+    registry = get_taxonomy_registry()
+    records = registry.list_reference_taxa()
+    q = (search or "").strip().lower()
+    fam_q = (family or "").strip().lower()
+    filtered = []
+    for item in records:
+        if fam_q and fam_q != "all":
+            item_fam = str(item.get("hierarchy", {}).get("family") or item.get("species_family") or "").lower()
+            if fam_q not in item_fam and fam_q != str(item.get("species_family") or "").lower():
+                continue
+        if q:
+            haystack = " ".join(
+                [
+                    str(item.get("common_name") or ""),
+                    str(item.get("scientific_name") or ""),
+                    str(item.get("species_family") or ""),
+                    " ".join(str(a) for a in (item.get("aliases") or [])),
+                    " ".join(str(v) for v in (item.get("hierarchy") or {}).values()),
+                ]
+            ).lower()
+            if q not in haystack:
+                continue
+        filtered.append(TaxonReferenceItem(**item))
+    return TaxonReferenceListResponse(items=filtered, total=len(filtered))
+

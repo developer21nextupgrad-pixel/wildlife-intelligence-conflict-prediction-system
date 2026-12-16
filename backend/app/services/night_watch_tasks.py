@@ -340,7 +340,63 @@ class NightWatchWorkerManager:
             logger.warning("Non-blocking Night Watch submission skipped due to error: %s", exc)
             return None
 
+    def start_sweeper(
+        self,
+        *,
+        session_factory: sessionmaker[Session] | Callable[[], Session] = SessionLocal,
+        settings: Settings | None = None,
+    ) -> None:
+        """Start bounded periodic sweeper for notification retries and escalation timeouts."""
+        cfg = settings or self._settings
+        if not getattr(cfg, "night_watch_sweeper_enabled", True):
+            return
+        with self._lock:
+            existing_thread = getattr(self, "_sweeper_thread", None)
+            if existing_thread is not None and existing_thread.is_alive():
+                return
+            stop_event = threading.Event()
+            self._sweeper_stop_event = stop_event
+            interval = max(10, int(getattr(cfg, "night_watch_sweeper_interval_seconds", 30)))
+
+            def _sweep_loop() -> None:
+                from app.services.night_watch_escalation_service import (
+                    evaluate_pending_escalations,
+                    process_due_notification_retries,
+                )
+
+                while not stop_event.wait(timeout=float(interval)):
+                    try:
+                        with session_factory() as db:
+                            process_due_notification_retries(db, settings=cfg)
+                    except Exception as exc:
+                        logger.warning("Night Watch notification retry sweep failed: %s", exc)
+                    try:
+                        with session_factory() as db:
+                            evaluate_pending_escalations(db, settings=cfg)
+                    except Exception as exc:
+                        logger.warning("Night Watch escalation sweep failed: %s", exc)
+
+            thread = threading.Thread(
+                target=_sweep_loop,
+                name="wicps-night-watch-sweeper",
+                daemon=True,
+            )
+            self._sweeper_thread = thread
+            thread.start()
+
+    def stop_sweeper(self, timeout: float = 3.0) -> None:
+        with self._lock:
+            stop_event = getattr(self, "_sweeper_stop_event", None)
+            thread = getattr(self, "_sweeper_thread", None)
+            self._sweeper_stop_event = None
+            self._sweeper_thread = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
     def shutdown(self, wait: bool = False) -> None:
+        self.stop_sweeper(timeout=2.0)
         with self._lock:
             if self._executor is not None:
                 self._executor.shutdown(wait=wait)

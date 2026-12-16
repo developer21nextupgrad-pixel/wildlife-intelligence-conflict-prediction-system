@@ -3,6 +3,7 @@ import {
   DetectionSourceType,
   UnifiedDetectionHistoryItem,
 } from '../types';
+import { normalizeUniversalTaxonFamilyKey } from './taxonomyHelpers';
 
 export interface DetectionSourceMeta {
   key: DetectionSourceType;
@@ -89,26 +90,36 @@ export function filterDetectionHistoryBySource(
   );
 }
 
-export function normalizeSpeciesFamilyKey(species: string): string {
-  const clean = (species || '').trim().toLowerCase();
-  if (clean.includes('tiger') || clean.includes('panthera tigris')) return 'tiger';
-  if (clean.includes('leopard') || clean.includes('panthera pardus')) return 'leopard';
-  if (clean.includes('elephant') || clean.includes('elephas')) return 'elephant';
-  if (clean.includes('bear') || clean.includes('melursus')) return 'bear';
-  if (clean.includes('gaur') || clean.includes('bos gaurus')) return 'gaur';
-  if (clean.includes('boar') || clean.includes('sus scrofa')) return 'boar';
-  return clean.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'unknown';
+export function normalizeSpeciesFamilyKey(
+  species: string,
+  scientificName?: string | null,
+  hierarchy?: Record<string, string | null> | null,
+  speciesFamily?: string | null
+): string {
+  return normalizeUniversalTaxonFamilyKey(species, scientificName, hierarchy, speciesFamily);
 }
 
 export function getEligibleMergeTargets(
   sourceAnimal: AnimalIdentitySummary,
   candidates: AnimalIdentitySummary[]
 ): AnimalIdentitySummary[] {
-  const srcFamily = normalizeSpeciesFamilyKey(sourceAnimal.species);
+  const srcFamily = normalizeSpeciesFamilyKey(
+    sourceAnimal.species,
+    sourceAnimal.scientificName,
+    sourceAnimal.taxonomicHierarchy,
+    sourceAnimal.speciesFamily
+  );
   return candidates.filter((cand) => {
     if (cand.id === sourceAnimal.id) return false;
     if (cand.status === 'merged' || cand.status === 'retired') return false;
-    return normalizeSpeciesFamilyKey(cand.species) === srcFamily;
+    return (
+      normalizeSpeciesFamilyKey(
+        cand.species,
+        cand.scientificName,
+        cand.taxonomicHierarchy,
+        cand.speciesFamily
+      ) === srcFamily
+    );
   });
 }
 
@@ -135,8 +146,18 @@ export function validateMergeSelection(
     };
   }
   if (
-    normalizeSpeciesFamilyKey(sourceAnimal.species) !==
-    normalizeSpeciesFamilyKey(targetAnimal.species)
+    normalizeSpeciesFamilyKey(
+      sourceAnimal.species,
+      sourceAnimal.scientificName,
+      sourceAnimal.taxonomicHierarchy,
+      sourceAnimal.speciesFamily
+    ) !==
+    normalizeSpeciesFamilyKey(
+      targetAnimal.species,
+      targetAnimal.scientificName,
+      targetAnimal.taxonomicHierarchy,
+      targetAnimal.speciesFamily
+    )
   ) {
     return {
       valid: false,
