@@ -1,7 +1,7 @@
 """Full FastAPI + SQLAlchemy + Alembic + RBAC integration test suite for WICPS Night Watch (Part 1).
 
 Run on Python 3.12 / backend virtualenv with:
-    APP_ENV=test python -m pytest -vv --tb=short backend/tests/test_night_watch.py
+    APP_ENV=test python -m pytest -vv --tb=short tests/test_night_watch.py
 """
 
 from __future__ import annotations
@@ -14,19 +14,19 @@ from zoneinfo import ZoneInfo
 
 from alembic import command
 from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings
-from app.core.database import Base
+from app.core.config import Settings, get_settings
+from app.core.database import Base, is_postgres_backend
 from app.core.security import create_access_token
 from app.models import (
     Alert,
     AlertAuditLog,
     AlertDeliveryAttempt,
-    ForestOfficer,
     NightWatchEventRecord,
     NightWatchScheduleAuditLog,
     RiskZone,
@@ -40,6 +40,7 @@ from app.services.night_watch_tasks import (
     execute_night_watch_event_task,
     recover_failed_night_watch_events,
 )
+from app.services.spatial import make_point_geom, make_polygon_geom
 from tests.conftest import make_test_settings
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -73,14 +74,34 @@ def _seed_zone_and_village(
     risk_level: str = "High",
     risk_score: int = 82,
 ) -> tuple[RiskZone, Village]:
+    """Create valid Village and RiskZone rows using WICPS's PortableGeometry helpers."""
+    use_postgis = is_postgres_backend(db)
+    village_lat = 11.681
+    village_lng = 76.641
+    poly_coords = [
+        [11.65, 76.60],
+        [11.65, 76.68],
+        [11.72, 76.68],
+        [11.72, 76.60],
+        [11.65, 76.60],
+    ]
+
     village = Village(
         name=f"Village {name[:18]}",
         district=district,
         forest_range=forest_range,
-        latitude=11.681,
-        longitude=76.641,
         population=920,
+        households=210,
+        forest_distance_km=0.4,
+        latitude=village_lat,
+        longitude=village_lng,
+        geom=make_point_geom(village_lat, village_lng, use_postgis),
+        risk_level=risk_level,
+        risk_score=risk_score,
+        active_solar_fence=True,
         fence_status="Breached",
+        assigned_rrt=f"{forest_range} RRT-1",
+        emergency_contact="+91-8229-236000",
         is_demo=False,
     )
     db.add(village)
@@ -96,13 +117,9 @@ def _seed_zone_and_village(
         dominant_species="Elephant",
         center_lat=11.68,
         center_lng=76.64,
-        polygon_coords=[
-            [11.65, 76.60],
-            [11.65, 76.68],
-            [11.72, 76.68],
-            [11.72, 76.60],
-            [11.65, 76.60],
-        ],
+        polygon_coordinates=poly_coords,
+        geom=make_polygon_geom(poly_coords, use_postgis),
+        primary_risk_factor="Nocturnal elephant and carnivore corridor near settlement boundary",
         is_demo=False,
     )
     db.add(zone)
@@ -117,7 +134,7 @@ def test_night_watch_active_window_creates_unified_alert_and_audit_without_whats
     db_session: Session,
 ) -> None:
     zone, _village = _seed_zone_and_village(db_session)
-    event_ts = datetime(2026, 4, 16, 1, 30, 0, tzinfo=IST)
+    event_ts = datetime(2025, 11, 16, 1, 30, 0, tzinfo=IST)
 
     resp = client.post(
         "/api/v1/night-watch/events/ingest",
@@ -187,7 +204,7 @@ def test_outside_schedule_and_exact_boundary_times_and_delayed_ingestion(
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
             "species": "Elephant",
-            "event_timestamp": datetime(2026, 4, 16, 14, 0, 0, tzinfo=IST).isoformat(),
+            "event_timestamp": datetime(2025, 11, 16, 14, 0, 0, tzinfo=IST).isoformat(),
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.88,
@@ -204,7 +221,7 @@ def test_outside_schedule_and_exact_boundary_times_and_delayed_ingestion(
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
             "species": "Elephant",
-            "event_timestamp": datetime(2026, 4, 16, 6, 0, 0, tzinfo=IST).isoformat(),
+            "event_timestamp": datetime(2025, 11, 16, 6, 0, 0, tzinfo=IST).isoformat(),
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.88,
@@ -220,7 +237,7 @@ def test_outside_schedule_and_exact_boundary_times_and_delayed_ingestion(
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
             "species": "Elephant",
-            "event_timestamp": datetime(2026, 4, 15, 17, 30, 0, tzinfo=UTC).isoformat(),
+            "event_timestamp": datetime(2025, 11, 15, 17, 30, 0, tzinfo=UTC).isoformat(),
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.88,
@@ -236,7 +253,7 @@ def test_outside_schedule_and_exact_boundary_times_and_delayed_ingestion(
             "source_type": "live_cctv",
             "event_category": "LEOPARD_MOVEMENT",
             "species": "Leopard",
-            "event_timestamp": datetime(2026, 4, 17, 2, 0, 0, tzinfo=IST),
+            "event_timestamp": datetime(2025, 11, 17, 2, 0, 0, tzinfo=IST),
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.85,
@@ -246,7 +263,7 @@ def test_outside_schedule_and_exact_boundary_times_and_delayed_ingestion(
     processed = process_night_watch_event_record(
         db_session,
         rec.id,
-        now_utc=datetime(2026, 4, 17, 7, 30, 0, tzinfo=IST).astimezone(UTC),
+        now_utc=datetime(2025, 11, 17, 7, 30, 0, tzinfo=IST).astimezone(UTC),
     )
     assert processed.processing_status == "alert_created"
     assert processed.alert_id is not None
@@ -258,7 +275,7 @@ def test_schedule_crud_audit_logs_and_override_behavior(
 ) -> None:
     _seed_zone_and_village(db_session)
 
-    # Create global schedule with daytime force_active override
+    # Create global schedule with daytime force_active override (historical past date)
     create_resp = client.post(
         "/api/v1/night-watch/schedules",
         json={
@@ -273,8 +290,8 @@ def test_schedule_crud_audit_logs_and_override_behavior(
                 {
                     "mode": "force_active",
                     "reason": "Daytime elephant herd corridor emergency",
-                    "start_at": "2026-04-20T13:00:00+05:30",
-                    "end_at": "2026-04-20T16:00:00+05:30",
+                    "start_at": "2025-11-20T13:00:00+05:30",
+                    "end_at": "2025-11-20T16:00:00+05:30",
                     "enabled": True,
                 }
             ],
@@ -283,14 +300,14 @@ def test_schedule_crud_audit_logs_and_override_behavior(
     assert create_resp.status_code == 201, create_resp.text
     sched_id = create_resp.json()["id"]
 
-    # Event at 14:30 IST on 2026-04-20 triggers due to temporary override
+    # Event at 14:30 IST on 2025-11-20 triggers due to temporary override
     ev_resp = client.post(
         "/api/v1/night-watch/events/ingest",
         json={
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
             "species": "Elephant",
-            "event_timestamp": "2026-04-20T14:30:00+05:30",
+            "event_timestamp": "2025-11-20T14:30:00+05:30",
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.90,
@@ -312,7 +329,8 @@ def test_schedule_crud_audit_logs_and_override_behavior(
     actions = [item["action"] for item in logs_resp.json()]
     assert "created" in actions
     assert "toggled" in actions
-    assert db_session.query(NightWatchScheduleAuditLog).count() >= 2
+    audit_count = int(db_session.scalar(select(func.count(NightWatchScheduleAuditLog.id))) or 0)
+    assert audit_count >= 2
 
 
 def test_zone_deactivation_validation_rejections_and_dedup_cooldown_bypass(
@@ -326,7 +344,7 @@ def test_zone_deactivation_validation_rejections_and_dedup_cooldown_bypass(
         {
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
-            "event_timestamp": "2026-04-16T01:00:00+05:30",
+            "event_timestamp": "2025-11-16T01:00:00+05:30",
             "latitude": 0.0,
             "longitude": 0.0,
             "confidence_score": 0.9,
@@ -341,7 +359,7 @@ def test_zone_deactivation_validation_rejections_and_dedup_cooldown_bypass(
         {
             "source_type": "live_cctv",
             "event_category": "ELEPHANT_MOVEMENT",
-            "event_timestamp": "2026-04-16T01:05:00+05:30",
+            "event_timestamp": "2025-11-16T01:05:00+05:30",
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.20,
@@ -349,7 +367,7 @@ def test_zone_deactivation_validation_rejections_and_dedup_cooldown_bypass(
         {
             "source_type": "live_cctv",
             "event_category": "FIRE_DETECTION",
-            "event_timestamp": "2026-04-16T01:06:00+05:30",
+            "event_timestamp": "2025-11-16T01:06:00+05:30",
             "latitude": 11.68,
             "longitude": 76.64,
             "confidence_score": 0.95,
@@ -361,52 +379,70 @@ def test_zone_deactivation_validation_rejections_and_dedup_cooldown_bypass(
         assert r.json()["processing_status"] == "rejected"
         assert r.json()["rejection_reason"]
 
-    # 2. First event creates alert; identical bucket event suppressed_duplicate;
+    # 2. First High event creates alert; identical bucket event suppressed_duplicate;
     #    12m later same severity suppressed_cooldown; Critical escalation bypasses cooldown
-    t0 = datetime(2026, 4, 16, 1, 10, 0, tzinfo=IST)
+    t0 = datetime(2025, 11, 16, 1, 10, 0, tzinfo=IST)
     r1 = client.post(
         "/api/v1/night-watch/events/ingest",
         json={
             "source_type": "live_cctv",
-            "event_category": "LEOPARD_MOVEMENT",
-            "species": "Leopard",
+            "event_category": "ELEPHANT_MOVEMENT",
+            "species": "Elephant",
             "event_timestamp": t0.isoformat(),
             "latitude": 11.66,
             "longitude": 76.62,
-            "confidence_score": 0.65,
+            "confidence_score": 0.55,
         },
     )
+    assert r1.status_code == 201
     assert r1.json()["processing_status"] == "alert_created"
+    assert r1.json()["risk_category"] == "High"
 
     # Same 10-min bucket -> duplicate
     r_dup = client.post(
         "/api/v1/night-watch/events/ingest",
         json={
             "source_type": "live_cctv",
-            "event_category": "LEOPARD_MOVEMENT",
-            "species": "Leopard",
+            "event_category": "ELEPHANT_MOVEMENT",
+            "species": "Elephant",
             "event_timestamp": (t0 + timedelta(minutes=2)).isoformat(),
             "latitude": 11.66,
             "longitude": 76.62,
-            "confidence_score": 0.65,
+            "confidence_score": 0.55,
         },
     )
     assert r_dup.json()["processing_status"] == "suppressed_duplicate"
 
-    # 12 minutes later (new bucket, inside 30m cooldown) -> cooldown
+    # 12 minutes later (new bucket, inside 30m cooldown, same High severity) -> cooldown
     r_cool = client.post(
         "/api/v1/night-watch/events/ingest",
         json={
             "source_type": "live_cctv",
-            "event_category": "LEOPARD_MOVEMENT",
-            "species": "Leopard",
+            "event_category": "ELEPHANT_MOVEMENT",
+            "species": "Elephant",
             "event_timestamp": (t0 + timedelta(minutes=12)).isoformat(),
             "latitude": 11.66,
             "longitude": 76.62,
-            "confidence_score": 0.65,
+            "confidence_score": 0.55,
         },
     )
     assert r_cool.json()["processing_status"] == "suppressed_cooldown"
+
+    # 22 minutes later (new bucket, inside 30m cooldown, Critical escalation right at village) -> BYPASS!
+    r_bypass = client.post(
+        "/api/v1/night-watch/events/ingest",
+        json={
+            "source_type": "live_cctv",
+            "event_category": "ELEPHANT_MOVEMENT",
+            "species": "Elephant",
+            "event_timestamp": (t0 + timedelta(minutes=22)).isoformat(),
+            "latitude": 11.6805,
+            "longitude": 76.6405,
+            "confidence_score": 0.93,
+        },
+    )
+    assert r_bypass.json()["processing_status"] == "alert_created"
+    assert r_bypass.json()["risk_category"] == "Critical"
 
     # Deactivate zone -> subsequent events return zone_inactive
     cfg_resp = client.patch(
@@ -498,13 +534,22 @@ def test_concurrent_event_processing_creates_single_alert(tmp_path: Path) -> Non
         connect_args={"check_same_thread": False, "timeout": 30},
         future=True,
     )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     Base.metadata.create_all(bind=engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
     with SessionFactory() as db:
         _seed_zone_and_village(db)
 
-    ts = datetime(2026, 4, 16, 2, 15, 0, tzinfo=IST)
+    ts = datetime(2025, 11, 16, 2, 15, 0, tzinfo=IST)
     event_ids: list[uuid.UUID] = []
     with SessionFactory() as db:
         for idx in range(6):
@@ -561,7 +606,7 @@ def test_failed_task_recovery_and_dead_letter_transition(
                 "source_type": "live_cctv",
                 "event_category": "TIGER_MOVEMENT",
                 "species": "Tiger",
-                "event_timestamp": datetime(2026, 4, 16, 2, 0, 0, tzinfo=IST),
+                "event_timestamp": datetime(2025, 11, 16, 2, 0, 0, tzinfo=IST),
                 "latitude": 11.68,
                 "longitude": 76.64,
                 "confidence_score": 0.90,
@@ -606,28 +651,127 @@ def test_failed_task_recovery_and_dead_letter_transition(
     engine.dispose()
 
 
-def test_alembic_0016_night_watch_migration_sqlite_upgrade_and_downgrade(tmp_path: Path) -> None:
+def test_alembic_0016_night_watch_migration_sqlite_upgrade_and_downgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     db_file = tmp_path / "alembic_nw_test.sqlite"
     backend_dir = Path(__file__).resolve().parents[1]
+    sqlite_url = f"sqlite:///{db_file}"
+
+    # Match WICPS's alembic/env.py URL resolution precedence (DATABASE_URL env overrides Settings)
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("DATABASE_URL", sqlite_url)
+    get_settings.cache_clear()
+
     alembic_cfg = AlembicConfig(str(backend_dir / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
-    alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
+    alembic_cfg.set_main_option("sqlalchemy.url", sqlite_url)
 
-    command.upgrade(alembic_cfg, "head")
+    try:
+        # 1. Verify Alembic script directory discovers revision 0016 chained cleanly from 0015
+        script_dir = ScriptDirectory.from_config(alembic_cfg)
+        assert script_dir.get_heads() == ["0016_night_watch_foundation"]
+        rev_0016 = script_dir.get_revision("0016_night_watch_foundation")
+        assert rev_0016 is not None
+        assert rev_0016.down_revision == "0015_video_job_lifecycle"
 
-    engine = create_engine(f"sqlite:///{db_file}", future=True)
-    tables_after_up = set(inspect(engine).get_table_names())
-    assert "night_watch_schedules" in tables_after_up
-    assert "night_watch_schedule_audit_logs" in tables_after_up
-    assert "night_watch_zone_configs" in tables_after_up
-    assert "night_watch_event_records" in tables_after_up
+        # 2. Upgrade from empty SQLite DB to head (0001..0016)
+        command.upgrade(alembic_cfg, "head")
 
-    command.downgrade(alembic_cfg, "0015_video_job_lifecycle")
-    tables_after_down = set(inspect(engine).get_table_names())
-    assert "night_watch_event_records" not in tables_after_down
-    assert "night_watch_schedules" not in tables_after_down
+        engine_up = create_engine(sqlite_url, future=True)
+        try:
+            insp_up = inspect(engine_up)
+            tables_after_up = set(insp_up.get_table_names())
+            expected_nw_tables = {
+                "night_watch_schedules",
+                "night_watch_schedule_audit_logs",
+                "night_watch_zone_configs",
+                "night_watch_event_records",
+            }
+            assert expected_nw_tables.issubset(tables_after_up)
+            assert {"alerts", "risk_zones", "villages", "video_detection_jobs"}.issubset(
+                tables_after_up
+            )
 
-    command.upgrade(alembic_cfg, "head")
-    tables_re_up = set(inspect(engine).get_table_names())
-    assert "night_watch_event_records" in tables_re_up
-    engine.dispose()
+            # Verify expected indexes introduced by migration 0016
+            sched_indexes = {idx["name"] for idx in insp_up.get_indexes("night_watch_schedules")}
+            assert {
+                "ix_nw_schedules_scope_enabled",
+                "ix_nw_schedules_range_enabled",
+                "ix_nw_schedules_zone_enabled",
+            }.issubset(sched_indexes)
+
+            audit_indexes = {
+                idx["name"] for idx in insp_up.get_indexes("night_watch_schedule_audit_logs")
+            }
+            assert "ix_nw_sched_audit_schedule_created" in audit_indexes
+
+            zone_cfg_indexes = {
+                idx["name"] for idx in insp_up.get_indexes("night_watch_zone_configs")
+            }
+            assert "ix_nw_zone_cfg_enabled_restricted" in zone_cfg_indexes
+
+            event_indexes = {
+                idx["name"] for idx in insp_up.get_indexes("night_watch_event_records")
+            }
+            assert {
+                "ix_nw_events_status_ts",
+                "ix_nw_events_zone_cat_ts",
+                "ix_nw_events_range_ts",
+                "ix_nw_events_fingerprint",
+                "ix_nw_events_retry_queue",
+                "ix_nw_events_alert_id",
+            }.issubset(event_indexes)
+
+            with engine_up.connect() as conn:
+                ver_up = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                assert ver_up == "0016_night_watch_foundation"
+        finally:
+            engine_up.dispose()
+
+        # 3. Downgrade strictly one revision (0016 -> 0015): removes ONLY Night Watch objects
+        command.downgrade(alembic_cfg, "0015_video_job_lifecycle")
+
+        engine_down = create_engine(sqlite_url, future=True)
+        try:
+            tables_after_down = set(inspect(engine_down).get_table_names())
+            assert "night_watch_event_records" not in tables_after_down
+            assert "night_watch_zone_configs" not in tables_after_down
+            assert "night_watch_schedule_audit_logs" not in tables_after_down
+            assert "night_watch_schedules" not in tables_after_down
+            # Existing pre-0016 WICPS tables MUST remain intact
+            assert {"alerts", "risk_zones", "villages", "video_detection_jobs"}.issubset(
+                tables_after_down
+            )
+            with engine_down.connect() as conn:
+                ver_down = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                assert ver_down == "0015_video_job_lifecycle"
+        finally:
+            engine_down.dispose()
+
+        # 4. Re-upgrade cleanly back to head
+        command.upgrade(alembic_cfg, "head")
+
+        engine_reup = create_engine(sqlite_url, future=True)
+        try:
+            tables_re_up = set(inspect(engine_reup).get_table_names())
+            assert {
+                "night_watch_schedules",
+                "night_watch_schedule_audit_logs",
+                "night_watch_zone_configs",
+                "night_watch_event_records",
+            }.issubset(tables_re_up)
+            with engine_reup.connect() as conn:
+                ver_reup = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                assert ver_reup == "0016_night_watch_foundation"
+        finally:
+            engine_reup.dispose()
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+        get_settings.cache_clear()

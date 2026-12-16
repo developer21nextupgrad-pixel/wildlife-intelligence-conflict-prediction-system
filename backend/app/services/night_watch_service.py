@@ -659,6 +659,15 @@ def create_night_watch_event_record(
     if payload.get("is_verified_source"):
         ev_json["is_verified_source"] = True
 
+    raw_ev_ts = payload.get("event_timestamp")
+    stored_ev_ts: datetime | None = None
+    if isinstance(raw_ev_ts, datetime):
+        if raw_ev_ts.tzinfo is None:
+            ev_json["event_timestamp_was_naive"] = True
+            stored_ev_ts = raw_ev_ts
+        else:
+            stored_ev_ts = raw_ev_ts.astimezone(timezone.utc)
+
     record = NightWatchEventRecord(
         source_type=str(payload.get("source_type") or "unknown").strip().lower()[:48],
         source_id=str(payload["source_id"])[:160] if payload.get("source_id") else None,
@@ -669,7 +678,7 @@ def create_night_watch_event_record(
         risk_zone_id=payload.get("risk_zone_id"),
         event_category=str(payload.get("event_category") or "OTHER").strip().upper()[:48],
         species=str(payload["species"]).strip()[:120] if payload.get("species") else None,
-        event_timestamp=payload.get("event_timestamp"),
+        event_timestamp=stored_ev_ts,
         latitude=safe_lat,
         longitude=safe_lng,
         geom=geom_val,
@@ -773,10 +782,19 @@ def process_night_watch_event_record(
     raw_lng = ev_json.get("raw_longitude", record.longitude)
     raw_conf = ev_json.get("raw_confidence_score", record.confidence_score)
 
+    # Restore UTC tzinfo when SQLite strips offset on read-back, while preserving naive-rejection
+    # if the original caller submitted a naive timestamp.
+    effective_event_ts = record.event_timestamp
+    if effective_event_ts is not None:
+        if ev_json.get("event_timestamp_was_naive"):
+            effective_event_ts = effective_event_ts.replace(tzinfo=None)
+        elif effective_event_ts.tzinfo is None:
+            effective_event_ts = effective_event_ts.replace(tzinfo=timezone.utc)
+
     base_val = validate_night_watch_event_input(
         source_type=record.source_type,
         event_category=record.event_category,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         latitude=raw_lat,
         longitude=raw_lng,
         confidence_score=raw_conf,
@@ -797,7 +815,7 @@ def process_night_watch_event_record(
         )
         return record
 
-    assert record.event_timestamp is not None
+    assert effective_event_ts is not None
     assert record.latitude is not None and record.longitude is not None
 
     # Step 2: Resolve spatial zone & zone-specific Night Watch configuration
@@ -830,7 +848,7 @@ def process_night_watch_event_record(
     # Step 3: Evaluate Night Watch schedule using strictly the EVENT OCCURRENCE TIMESTAMP
     schedule_defs = _load_schedule_definitions(db)
     sched_res = evaluate_night_watch_schedule(
-        record.event_timestamp,
+        effective_event_ts,
         schedules=schedule_defs,
         forest_range=record.forest_range,
         risk_zone_id=str(record.risk_zone_id) if record.risk_zone_id else None,
@@ -863,7 +881,7 @@ def process_night_watch_event_record(
     conf_val = validate_night_watch_event_input(
         source_type=record.source_type,
         event_category=record.event_category,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         latitude=record.latitude,
         longitude=record.longitude,
         confidence_score=record.confidence_score,
@@ -908,7 +926,7 @@ def process_night_watch_event_record(
         db,
         latitude=record.latitude,
         longitude=record.longitude,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         risk_zone_id=record.risk_zone_id,
         event_category=record.event_category,
         species=record.species,
@@ -972,7 +990,7 @@ def process_night_watch_event_record(
     fingerprint = compute_event_fingerprint(
         event_category=record.event_category,
         species=record.species,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         risk_zone_id=str(record.risk_zone_id) if record.risk_zone_id else None,
         latitude=record.latitude,
         longitude=record.longitude,
@@ -1007,7 +1025,7 @@ def process_night_watch_event_record(
         db,
         risk_zone_id=record.risk_zone_id,
         forest_range=record.forest_range,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         lookback_minutes=cooldown_minutes,
     )
     suppression = evaluate_dedup_and_cooldown(
@@ -1015,7 +1033,7 @@ def process_night_watch_event_record(
         event_category=record.event_category,
         species=record.species,
         risk_category=risk_res.risk_category,
-        event_timestamp=record.event_timestamp,
+        event_timestamp=effective_event_ts,
         animal_identity_id=str(record.animal_identity_id) if record.animal_identity_id else None,
         recent_alerts=recent_alerts,
         cooldown_minutes=cooldown_minutes,
@@ -1077,7 +1095,7 @@ def process_night_watch_event_record(
                 severity=risk_res.risk_category,
                 risk_score=risk_res.risk_score,
                 scoring_version=risk_res.scoring_version,
-                event_timestamp=record.event_timestamp,
+                event_timestamp=effective_event_ts,
                 latitude=record.latitude,
                 longitude=record.longitude,
                 affected_village=affected_village_name,
