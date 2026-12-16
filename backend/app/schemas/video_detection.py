@@ -38,6 +38,10 @@ class VideoTrackSummaryItem(BaseModel):
     uncertainty_reason: str | None = None
     detector_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     classification_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    raw_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    calibrated_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence_tier: str | None = None
+    supporting_frames_count: int | None = Field(default=None, ge=0)
     first_seen_seconds: float = Field(..., ge=0.0)
     last_seen_seconds: float = Field(..., ge=0.0)
     duration_seconds: float = Field(..., ge=0.0)

@@ -47,6 +47,8 @@ _GENERIC_UNKNOWN_TOKENS: frozenset[str] = frozenset(
         "no cv result",
         "unknown",
         "animal",
+        "unknown animal",
+        "unidentified animal",
         "unknown / needs review",
         "unknown wildlife",
         "unidentified",
@@ -563,6 +565,21 @@ _BUILTIN_TAXA: tuple[TaxonomyRecord, ...] = (
         reid_family_key="red_fox",
         reid_prefix="RFX",
     ),
+    TaxonomyRecord(
+        taxonomy_id="9b7e2401-6d44-4b28-a119-5c3e8b920455",
+        common_name="Coyote",
+        scientific_name="Canis latrans",
+        taxonomic_rank="species",
+        class_name="Mammalia",
+        order_name="Carnivora",
+        family_name="Canidae",
+        genus_name="Canis",
+        species_epithet="latrans",
+        parent_taxon="Canis",
+        supported_labels=("coyote", "canis latrans"),
+        reid_family_key="coyote",
+        reid_prefix="COY",
+    ),
     # Ursidae
     TaxonomyRecord(
         taxonomy_id="2d1e9a45-5c11-44d1-a6e0-1b8b4c93d120",
@@ -1048,6 +1065,12 @@ class TaxonomyRegistry:
 
         # Plain label or scientific name (not 7-part SpeciesNet format)
         clean_lower = raw.lower()
+        for unc_marker in (" — uncertain", " - uncertain", " (uncertain)"):
+            if clean_lower.endswith(unc_marker):
+                clean_lower = clean_lower[: -len(unc_marker)].strip()
+                raw = raw[: len(clean_lower)].strip()
+                break
+
         if clean_lower in _GENERIC_UNKNOWN_TOKENS:
             return self._unknown_result(raw)
 
@@ -1084,7 +1107,7 @@ class TaxonomyRegistry:
         if clean_lower in self._higher_taxa:
             h_rank, h_rec = self._higher_taxa[clean_lower]
             sci_val = _title_taxon(raw)
-            common_val = f"{sci_val} Species" if h_rank == "genus" else f"{sci_val} {h_rank.title()}"
+            common_val = format_uncertain_taxon_label(sci_val, h_rank)
             return ParsedTaxonomyResult(
                 common_name=common_val,
                 scientific_name=sci_val,
@@ -1551,18 +1574,33 @@ def lowest_common_ancestor_taxon(
 
     genus = _same("genus_name")
     if genus:
-        return ("genus", f"{genus} Species", genus)
+        return ("genus", format_uncertain_taxon_label(genus, "genus"), genus)
 
     family = _same("family_name")
     if family:
-        return ("family", f"{family} Family", family)
+        return ("family", format_uncertain_taxon_label(family, "family"), family)
 
     order = _same("order_name")
     if order:
-        return ("order", f"{order} Order", order)
+        return ("order", format_uncertain_taxon_label(order, "order"), order)
 
     cls = _same("class_name")
     if cls:
-        return ("class", f"{cls} Class", cls)
+        return ("class", format_uncertain_taxon_label(cls, "class"), cls)
 
     return ("unknown", "Unknown / Needs Review", None)
+
+
+def format_uncertain_taxon_label(scientific_name: str, rank: str) -> str:
+    """Format an honest higher-rank taxonomic label (e.g. 'Canis species — Uncertain')."""
+    clean_sci = _title_taxon(scientific_name)
+    r = (rank or "").strip().lower()
+    if not clean_sci:
+        return "Unknown Animal"
+    if r == "genus":
+        return f"{clean_sci} species — Uncertain"
+    if r == "family":
+        return f"{clean_sci} family — Uncertain"
+    if r in {"order", "class", "phylum", "kingdom"}:
+        return f"{clean_sci} {r} — Uncertain"
+    return clean_sci

@@ -131,6 +131,15 @@ class Settings(BaseSettings):
     speciesnet_min_species_confidence: float = 0.50
     speciesnet_max_detections_per_image: int = 25
     speciesnet_preload_on_startup: bool = False
+    speciesnet_multiview_enabled: bool = True
+    speciesnet_multiview_context_pad: float = 0.10
+    speciesnet_multiview_max_crops_per_frame: int = 4
+
+    # Optional local CPU-compatible fine-grained Canidae disambiguator (no auto-download)
+    canidae_specialist_enabled: bool = False
+    canidae_specialist_weights_path: str | None = None
+    canidae_specialist_model_name: str = "convnext_tiny"
+    canidae_specialist_blend_weight: float = 0.45
 
     # Phase 1 Uploaded Video Animal Detection & ByteTrack Tracking
     video_detection_max_upload_mb: int = 100

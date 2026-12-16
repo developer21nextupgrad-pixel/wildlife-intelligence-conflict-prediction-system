@@ -26,9 +26,16 @@ from PIL import Image, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 import torch
 
 from app.core.config import Settings, get_settings
+from app.services.canidae_specialist import (
+    CanidaeSpecialistClassifier,
+    blend_speciesnet_with_canidae_specialist,
+    is_canidae_ambiguity,
+    pool_multiview_candidate_distributions,
+)
 from app.services.classification_confidence import (
     CropQualityMetrics,
     classify_with_hierarchy,
+    compute_context_padded_bbox,
     evaluate_crop_quality,
 )
 from app.services.regional_biodiversity import apply_bounded_regional_context
@@ -167,6 +174,109 @@ def clamp_normalized_bbox(raw_bbox: list[float] | tuple[float, ...], width: int,
     }
 
 
+_GAMMA_LOW_LIGHT_LUT: list[int] = [
+    int(round(255.0 * ((i / 255.0) ** 0.78))) for i in range(256)
+]
+
+
+def prepare_multiview_crops(
+    pil_image: Image.Image,
+    bbox_normalized: list[float] | tuple[float, ...],
+    *,
+    crop_quality: CropQualityMetrics | None = None,
+    context_pad: float = 0.10,
+) -> list[tuple[str, float, Image.Image, tuple[float, float, float, float]]]:
+    """Generate CPU-only supplementary views of a detected animal without altering its original bbox.
+
+    Returns tuples of ``(view_name, view_weight, image_for_preprocess, normalized_bbox)``:
+    - ``context_padded``: full image with modestly padded bbox (ears, tail, stance context)
+    - ``context_flipped``: horizontally mirrored context crop (reduces left/right pose bias)
+    - ``low_light_enhanced``: autocontrast + gentle gamma lift ONLY when crop is low-light
+    """
+    if len(bbox_normalized) != 4:
+        return []
+    width, height = pil_image.size
+    if width <= 1 or height <= 1:
+        return []
+
+    padded_bbox = compute_context_padded_bbox(
+        (
+            float(bbox_normalized[0]),
+            float(bbox_normalized[1]),
+            float(bbox_normalized[2]),
+            float(bbox_normalized[3]),
+        ),
+        pad_ratio=context_pad,
+    )
+    views: list[tuple[str, float, Image.Image, tuple[float, float, float, float]]] = [
+        ("context_padded", 0.92, pil_image, padded_bbox),
+    ]
+
+    px0 = max(0, int(round(padded_bbox[0] * width)))
+    py0 = max(0, int(round(padded_bbox[1] * height)))
+    px1 = min(width, px0 + max(1, int(round(padded_bbox[2] * width))))
+    py1 = min(height, py0 + max(1, int(round(padded_bbox[3] * height))))
+    if px1 > px0 and py1 > py0:
+        padded_crop = pil_image.crop((px0, py0, px1, py1)).convert("RGB")
+        views.append(
+            ("context_flipped", 0.85, ImageOps.mirror(padded_crop), (0.0, 0.0, 1.0, 1.0))
+        )
+        if crop_quality is not None and crop_quality.is_low_light:
+            enhanced = ImageOps.autocontrast(padded_crop, cutoff=1).point(
+                _GAMMA_LOW_LIGHT_LUT * 3
+            )
+            views.append(
+                ("low_light_enhanced", 0.78, enhanced, (0.0, 0.0, 1.0, 1.0))
+            )
+
+    return views
+
+
+def should_run_multiview_inference(
+    *,
+    ensemble_raw_label: str | None,
+    raw_candidates: list[tuple[str, float]],
+    crop_quality: CropQualityMetrics | None,
+) -> bool:
+    """Decide whether a detection warrants multi-view augmentation for finer disambiguation."""
+    if ensemble_raw_label:
+        parsed = resolve_taxonomy(ensemble_raw_label)
+        if parsed.is_non_wildlife:
+            return False
+        if parsed.is_generic_or_unknown or parsed.taxonomic_rank in {
+            "genus",
+            "family",
+            "order",
+            "class",
+        }:
+            return True
+    else:
+        return True
+
+    if is_canidae_ambiguity(
+        ensemble_raw_label=ensemble_raw_label,
+        raw_candidates=raw_candidates,
+    ):
+        return True
+
+    if crop_quality is not None and (
+        crop_quality.is_low_light
+        or crop_quality.is_blurry
+        or crop_quality.edge_clipped
+        or crop_quality.is_low_resolution
+    ):
+        return True
+
+    if raw_candidates:
+        sorted_sc = sorted((float(sc) for _lbl, sc in raw_candidates), reverse=True)
+        if sorted_sc[0] < 0.78:
+            return True
+        if len(sorted_sc) >= 2 and (sorted_sc[0] - sorted_sc[1]) < 0.20:
+            return True
+
+    return False
+
+
 def validate_animal_image_bytes(raw_bytes: bytes, filename: str | None) -> ValidatedAnimalImage:
     """Validates extension (.jpg/.jpeg/.png) and decodes RGB pixels cleanly."""
     clean_name = Path(filename or "upload.jpg").name
@@ -242,6 +352,11 @@ class AnimalDetectionPipeline:
         min_species_confidence: float = 0.50,
         max_detections_per_image: int = 25,
         reid_hook: IndividualReIdExtractor | None = None,
+        multiview_enabled: bool = True,
+        multiview_context_pad: float = 0.10,
+        multiview_max_crops_per_frame: int = 4,
+        canidae_specialist: CanidaeSpecialistClassifier | None = None,
+        canidae_specialist_blend_weight: float = 0.45,
     ) -> None:
         self.model_name = model_name
         self.geofence_enabled = geofence_enabled
@@ -249,6 +364,11 @@ class AnimalDetectionPipeline:
         self.min_species_confidence = min_species_confidence
         self.max_detections_per_image = max_detections_per_image
         self.reid_hook = reid_hook or DisabledPhase2MegaDescriptorHook()
+        self.multiview_enabled = bool(multiview_enabled)
+        self.multiview_context_pad = max(0.0, min(0.25, float(multiview_context_pad)))
+        self.multiview_max_crops_per_frame = max(0, int(multiview_max_crops_per_frame))
+        self._canidae_specialist = canidae_specialist
+        self.canidae_specialist_blend_weight = float(canidae_specialist_blend_weight)
 
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
@@ -404,8 +524,115 @@ class AnimalDetectionPipeline:
                     max_classifications_per_detection=5,
                 )
 
-        ensembled = ensembled_list[0] if ensembled_list else {"detections": accepted_raw}
-        ensembled_detections = ensembled.get("detections") or []
+                ensembled = ensembled_list[0] if ensembled_list else {"detections": accepted_raw}
+                ensembled_detections = ensembled.get("detections") or []
+
+                # Multi-view crop disambiguation inside torch.inference_mode + _infer_lock
+                # Only triggers for ambiguous, Canidae-rollup, or low-light/blurry animal detections.
+                multiview_candidates_by_idx: dict[int, tuple[list[tuple[str, float]], list[str]]] = {}
+                if self.multiview_enabled and not whole_image_mode and self.multiview_max_crops_per_frame > 0:
+                    multiview_budget = self.multiview_max_crops_per_frame
+                    for det_i, det in enumerate(ensembled_detections):
+                        if multiview_budget <= 0:
+                            break
+                        cat_raw = str(det.get("label") or "animal").lower()
+                        if cat_raw in {"human", "vehicle"}:
+                            continue
+                        proc_i = det.get("processed_classification") or {}
+                        raw_cls_i = det.get("raw_classifications") or {}
+                        primary_pairs_i = [
+                            (str(c_lbl), float(c_sc))
+                            for c_lbl, c_sc in zip(
+                                raw_cls_i.get("classes") or [],
+                                raw_cls_i.get("scores") or [],
+                            )
+                            if float(c_sc) >= 0.001
+                        ]
+                        bbox_dict_i = clamp_normalized_bbox(det.get("bbox") or [], width, height)
+                        cq_i = _measure_crop_quality_pil(pil_image, bbox_dict_i)
+                        if not should_run_multiview_inference(
+                            ensemble_raw_label=proc_i.get("class"),
+                            raw_candidates=primary_pairs_i,
+                            crop_quality=cq_i,
+                        ):
+                            continue
+
+                        multiview_budget -= 1
+                        det_conf_i = float(det.get("conf", 0.0))
+                        raw_bbox_i = det.get("bbox") or [0.0, 0.0, 1.0, 1.0]
+                        view_outputs: list[tuple[str, float, list[tuple[str, float]]]] = []
+                        if primary_pairs_i:
+                            view_outputs.append(("primary", 1.0, primary_pairs_i))
+
+                        extra_views = prepare_multiview_crops(
+                            pil_image,
+                            raw_bbox_i,
+                            crop_quality=cq_i,
+                            context_pad=self.multiview_context_pad,
+                        )
+                        for view_name, view_weight, view_img, view_bbox in extra_views:
+                            try:
+                                v_key = f"{image_key}::{det_i}:{view_name}"
+                                single_det = [
+                                    {
+                                        "category": "1",
+                                        "label": "animal",
+                                        "conf": det_conf_i,
+                                        "bbox": list(view_bbox),
+                                    }
+                                ]
+                                v_crops = self._classifier.preprocess(
+                                    view_img, bboxes=[BBox(*view_bbox)]
+                                )
+                                raw_v_pred = self._classifier.predict(v_key, v_crops, num_classes=5)
+                                v_cls_res = build_classifier_result(
+                                    raw_v_pred, single_det, [0], False
+                                )
+                                v_ens_list = self._ensemble.combine(
+                                    filepaths=[v_key],
+                                    classifier_results={v_key: v_cls_res},
+                                    detector_results={
+                                        v_key: {"filepath": v_key, "detections": single_det}
+                                    },
+                                    geolocation_results={
+                                        v_key: {
+                                            "country": clean_country,
+                                            "admin1_region": resolved_admin1,
+                                        }
+                                    },
+                                    max_classifications_per_detection=5,
+                                )
+                                v_det = (
+                                    (v_ens_list[0].get("detections") or [{}])[0]
+                                    if v_ens_list
+                                    else {}
+                                )
+                                v_raw_cls = v_det.get("raw_classifications") or {}
+                                v_pairs = [
+                                    (str(c_lbl), float(c_sc))
+                                    for c_lbl, c_sc in zip(
+                                        v_raw_cls.get("classes") or [],
+                                        v_raw_cls.get("scores") or [],
+                                    )
+                                    if float(c_sc) >= 0.001
+                                ]
+                                if v_pairs:
+                                    view_outputs.append((view_name, view_weight, v_pairs))
+                            except Exception as mv_exc:
+                                logger.debug(
+                                    "Multi-view crop '%s' skipped for det=%d: %s",
+                                    view_name,
+                                    det_i,
+                                    mv_exc,
+                                )
+
+                        if view_outputs:
+                            pooled = pool_multiview_candidate_distributions(view_outputs)
+                            if pooled.candidates:
+                                multiview_candidates_by_idx[det_i] = (
+                                    pooled.candidates,
+                                    list(pooled.views_used),
+                                )
 
         parsed_items: list[dict[str, Any]] = []
         animal_items: list[dict[str, Any]] = []
@@ -457,6 +684,36 @@ class AnimalDetectionPipeline:
                 for c_lbl, c_sc in zip(raw_cls.get("classes") or [], raw_cls.get("scores") or [])
                 if float(c_sc) >= 0.001
             ]
+            views_used: list[str] = ["primary"]
+            mv_entry = multiview_candidates_by_idx.get(idx - 1)
+            if mv_entry is not None:
+                raw_cand_pairs, views_used = mv_entry
+                if "multiview" not in pred_source:
+                    pred_source = f"{pred_source}+multiview"
+
+            # Optional local CPU Canidae specialist blending (strictly opt-in via config + local weights)
+            if (
+                self._canidae_specialist is not None
+                and self._canidae_specialist.is_available()
+                and is_canidae_ambiguity(
+                    ensemble_raw_label=raw_cls_label,
+                    raw_candidates=raw_cand_pairs,
+                )
+            ):
+                sx0, sy0 = bbox_dict["pixel_xmin"], bbox_dict["pixel_ymin"]
+                sx1 = min(width, sx0 + max(1, bbox_dict["pixel_width"]))
+                sy1 = min(height, sy0 + max(1, bbox_dict["pixel_height"]))
+                spec_crop = pil_image.crop((sx0, sy0, sx1, sy1)) if sx1 > sx0 and sy1 > sy0 else pil_image
+                spec_probs = self._canidae_specialist.predict_crop(spec_crop)
+                if spec_probs:
+                    raw_cand_pairs = blend_speciesnet_with_canidae_specialist(
+                        raw_cand_pairs,
+                        spec_probs,
+                        specialist_weight=self.canidae_specialist_blend_weight,
+                    )
+                    pred_source = f"{pred_source}+canidae_specialist"
+                    views_used.append("canidae_specialist")
+
             regional_res = apply_bounded_regional_context(
                 raw_cand_pairs,
                 country_code=clean_country,
@@ -493,6 +750,10 @@ class AnimalDetectionPipeline:
                 "taxonomic_rank": decision.taxonomic_rank,
                 "classification_status": decision.classification_status,
                 "classification_confidence": decision.classification_confidence,
+                "raw_confidence": decision.raw_confidence,
+                "calibrated_confidence": decision.calibrated_confidence,
+                "confidence_tier": decision.confidence_tier,
+                "multiview_views_used": views_used,
                 "taxonomy_raw": raw_cls_label,
                 "taxonomy_id": decision.taxonomy_id,
                 "taxonomic_hierarchy": decision.taxonomic_hierarchy,
@@ -605,13 +866,34 @@ def build_animal_detection_pipeline(
     min_detection_confidence: float,
     min_species_confidence: float,
     max_detections_per_image: int,
+    multiview_enabled: bool = True,
+    multiview_context_pad: float = 0.10,
+    multiview_max_crops_per_frame: int = 4,
+    canidae_specialist_enabled: bool = False,
+    canidae_specialist_weights_path: str | None = None,
+    canidae_specialist_model_name: str = "convnext_tiny",
+    canidae_specialist_blend_weight: float = 0.45,
 ) -> AnimalDetectionPipeline:
+    specialist = (
+        CanidaeSpecialistClassifier(
+            enabled=canidae_specialist_enabled,
+            weights_path=canidae_specialist_weights_path,
+            model_name=canidae_specialist_model_name,
+        )
+        if canidae_specialist_enabled
+        else None
+    )
     return AnimalDetectionPipeline(
         model_name=model_name,
         geofence_enabled=geofence_enabled,
         min_detection_confidence=min_detection_confidence,
         min_species_confidence=min_species_confidence,
         max_detections_per_image=max_detections_per_image,
+        multiview_enabled=multiview_enabled,
+        multiview_context_pad=multiview_context_pad,
+        multiview_max_crops_per_frame=multiview_max_crops_per_frame,
+        canidae_specialist=specialist,
+        canidae_specialist_blend_weight=canidae_specialist_blend_weight,
     )
 
 
@@ -625,4 +907,11 @@ def get_animal_detection_pipeline(
         min_detection_confidence=cfg.speciesnet_min_detection_confidence,
         min_species_confidence=cfg.speciesnet_min_species_confidence,
         max_detections_per_image=cfg.speciesnet_max_detections_per_image,
+        multiview_enabled=cfg.speciesnet_multiview_enabled,
+        multiview_context_pad=cfg.speciesnet_multiview_context_pad,
+        multiview_max_crops_per_frame=cfg.speciesnet_multiview_max_crops_per_frame,
+        canidae_specialist_enabled=cfg.canidae_specialist_enabled,
+        canidae_specialist_weights_path=cfg.canidae_specialist_weights_path,
+        canidae_specialist_model_name=cfg.canidae_specialist_model_name,
+        canidae_specialist_blend_weight=cfg.canidae_specialist_blend_weight,
     )

@@ -64,6 +64,10 @@ class DetectionItemResponse(BaseModel):
     taxonomic_rank: str | None = None
     classification_status: str | None = None
     classification_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    raw_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    calibrated_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    confidence_tier: str | None = None
+    multiview_views_used: list[str] = Field(default_factory=list)
     taxonomy_raw: str | None = None
     taxonomy_id: str | None = None
     taxonomic_hierarchy: dict[str, Any] | None = None

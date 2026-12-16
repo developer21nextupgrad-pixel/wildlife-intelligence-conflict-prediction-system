@@ -320,12 +320,20 @@ def draw_detections_on_frame(
         color = _TRACK_BGR_PALETTE[(ev.track_id - 1) % len(_TRACK_BGR_PALETTE)]
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, max(2, thickness))
 
-        conf_pct = int(round(ev.species_confidence * 100))
+        display_conf = (
+            ev.calibrated_confidence
+            if ev.calibrated_confidence is not None
+            else ev.species_confidence
+        )
+        conf_pct = int(round(max(0.0, min(1.0, float(display_conf))) * 100))
         animal_code = track_animal_codes.get(ev.track_id) if track_animal_codes else None
+        sp_display = ev.species_label
+        if ev.needs_review and "uncertain" not in sp_display.lower() and "unknown" not in sp_display.lower():
+            sp_display = f"{sp_display} (uncertain)"
         if animal_code:
-            label = f"{animal_code} (T#{ev.track_id}) {ev.species_label} {conf_pct}%"
+            label = f"{animal_code} (T#{ev.track_id}) {sp_display} {conf_pct}%"
         else:
-            label = f"#{ev.track_id} {ev.species_label} {conf_pct}%"
+            label = f"#{ev.track_id} {sp_display} {conf_pct}%"
         (tw, th), baseline = cv2.getTextSize(label, font, scale, max(1, thickness - 1))
         label_y1 = max(hud_h + 2, y1 - th - baseline - 8)
         label_y2 = min(h - 1, label_y1 + th + baseline + 8)
@@ -1308,6 +1316,11 @@ def process_video_detection_job(
                     taxonomic_hierarchy=summary_t.get("taxonomic_hierarchy") or ev.taxonomic_hierarchy,
                     original_prediction=summary_t.get("original_prediction") or ev.original_prediction,
                     uncertainty_reason=summary_t.get("uncertainty_reason") or ev.uncertainty_reason,
+                    raw_confidence=summary_t.get("raw_confidence", ev.raw_confidence),
+                    calibrated_confidence=summary_t.get(
+                        "calibrated_confidence", ev.calibrated_confidence
+                    ),
+                    confidence_tier=summary_t.get("confidence_tier") or ev.confidence_tier,
                 )
             else:
                 updated_ev = ev

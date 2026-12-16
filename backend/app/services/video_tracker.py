@@ -186,6 +186,10 @@ class TrackState:
         taxonomy_id: str | None = None,
         taxonomic_hierarchy: dict[str, Any] | None = None,
         original_prediction: str | None = None,
+        top_candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        raw_confidence: float | None = None,
+        calibrated_confidence: float | None = None,
+        sharpness_score: float | None = None,
     ) -> None:
         dt = timestamp_seconds - self.last_seen_seconds
         if dt > 1e-4:
@@ -240,6 +244,10 @@ class TrackState:
             taxonomy_id=taxonomy_id,
             taxonomic_hierarchy=taxonomic_hierarchy,
             original_prediction=original_prediction,
+            top_candidates=top_candidates,
+            raw_confidence=raw_confidence,
+            calibrated_confidence=calibrated_confidence,
+            sharpness_score=sharpness_score,
         )
 
     def record_species_vote(
@@ -261,6 +269,10 @@ class TrackState:
         taxonomy_id: str | None = None,
         taxonomic_hierarchy: dict[str, Any] | None = None,
         original_prediction: str | None = None,
+        top_candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        raw_confidence: float | None = None,
+        calibrated_confidence: float | None = None,
+        sharpness_score: float | None = None,
     ) -> None:
         label = (species_label or "Unknown / Needs Review").strip()
         quality_w = max(0.20, min(1.0, float(crop_quality_score or 1.0)))
@@ -269,6 +281,11 @@ class TrackState:
         if label not in self.species_meta or (common_name and not self.species_meta[label][0]):
             self.species_meta[label] = (common_name, scientific_name, needs_review)
 
+        cands_tuple = (
+            tuple(dict(c) for c in top_candidates if isinstance(c, dict))
+            if top_candidates
+            else ()
+        )
         self.observations.append(
             TrackClassificationObservation(
                 frame_index=frame_index if frame_index is not None else self.last_frame_index,
@@ -291,6 +308,12 @@ class TrackState:
                 taxonomy_id=taxonomy_id,
                 taxonomic_hierarchy=taxonomic_hierarchy,
                 original_prediction=original_prediction,
+                top_candidates=cands_tuple,
+                raw_confidence=float(raw_confidence) if raw_confidence is not None else None,
+                calibrated_confidence=(
+                    float(calibrated_confidence) if calibrated_confidence is not None else None
+                ),
+                sharpness_score=float(sharpness_score) if sharpness_score is not None else blur_score,
             )
         )
         self._cached_consensus = None
@@ -361,7 +384,13 @@ class TrackState:
             "avg_confidence": round(min(1.0, max(0.0, avg_conf)), 4),
             "max_confidence": round(min(1.0, max(0.0, self.max_confidence)), 4),
             "track_confidence": round(min(1.0, max(0.0, cons.track_confidence)), 4),
-            "classification_confidence": avg_cls_conf,
+            "classification_confidence": (
+                cons.calibrated_confidence if cons.calibrated_confidence is not None else avg_cls_conf
+            ),
+            "raw_confidence": cons.raw_confidence,
+            "calibrated_confidence": cons.calibrated_confidence,
+            "confidence_tier": cons.confidence_tier,
+            "supporting_frames_count": cons.supporting_frames_count,
             "detector_confidence": avg_det_conf,
             "needs_review": cons.needs_review,
             "best_frame_index": self.best_frame_index,
@@ -391,6 +420,9 @@ class TrackedDetectionEvent:
     taxonomic_hierarchy: dict[str, Any] | None = None
     original_prediction: str | None = None
     uncertainty_reason: str | None = None
+    raw_confidence: float | None = None
+    calibrated_confidence: float | None = None
+    confidence_tier: str | None = None
 
 
 class ByteTrackWildlifeTracker:
@@ -564,6 +596,10 @@ class ByteTrackWildlifeTracker:
             taxonomy_id=det.get("taxonomy_id"),
             taxonomic_hierarchy=det.get("taxonomic_hierarchy"),
             original_prediction=det.get("original_prediction"),
+            top_candidates=det.get("top_candidates"),
+            raw_confidence=det.get("raw_confidence"),
+            calibrated_confidence=det.get("calibrated_confidence"),
+            sharpness_score=blur_sc,
         )
         self.active_tracks[tid] = track
         return track
@@ -601,6 +637,9 @@ class ByteTrackWildlifeTracker:
             taxonomic_hierarchy=cons.taxonomic_hierarchy,
             original_prediction=cons.original_prediction,
             uncertainty_reason=cons.uncertainty_reason,
+            raw_confidence=cons.raw_confidence,
+            calibrated_confidence=cons.calibrated_confidence,
+            confidence_tier=cons.confidence_tier,
         )
 
     def _apply_track_match(
@@ -630,6 +669,10 @@ class ByteTrackWildlifeTracker:
             taxonomy_id=det.get("taxonomy_id"),
             taxonomic_hierarchy=det.get("taxonomic_hierarchy"),
             original_prediction=det.get("original_prediction"),
+            top_candidates=det.get("top_candidates"),
+            raw_confidence=det.get("raw_confidence"),
+            calibrated_confidence=det.get("calibrated_confidence"),
+            sharpness_score=blur_sc,
         )
 
     def update(
