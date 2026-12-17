@@ -153,6 +153,7 @@ class TrackState:
     detector_conf_max: float = 0.0
     cls_conf_sum: float = 0.0
     cls_conf_count: int = 0
+    _best_quality_rank_score: float = field(default=0.0, init=False, repr=False)
     _cached_consensus: TrackConsensusResult | None = field(default=None, init=False, repr=False)
 
     def predict_bbox(self, target_timestamp: float) -> tuple[float, float, float, float]:
@@ -220,10 +221,14 @@ class TrackState:
             self.cls_conf_sum += max(0.0, min(1.0, float(classification_confidence)))
             self.cls_conf_count += 1
 
-        rank_score = (species_confidence * max(0.25, float(crop_quality_score or 1.0)))
-        best_rank_score = self.max_confidence
-        if rank_score >= best_rank_score or species_confidence >= self.max_confidence:
-            self.max_confidence = max(self.max_confidence, species_confidence)
+        self.max_confidence = max(self.max_confidence, species_confidence)
+        rank_score = float(species_confidence) * max(0.25, float(crop_quality_score or 1.0))
+        if blur_score is not None and blur_score < 20.0:
+            rank_score *= 0.55
+        if not needs_review:
+            rank_score += 0.15
+        if rank_score >= self._best_quality_rank_score:
+            self._best_quality_rank_score = rank_score
             self.best_frame_index = frame_index
             self.best_timestamp_seconds = timestamp_seconds
 
@@ -354,7 +359,8 @@ class TrackState:
 
     def to_summary_dict(self) -> dict[str, Any]:
         cons = self.consensus_result()
-        avg_conf = self.confidence_sum / max(1, self.frame_count)
+        raw_avg_conf = self.confidence_sum / max(1, self.frame_count)
+        avg_conf = cons.track_confidence if (self.observations and cons.track_confidence > 0.0) else raw_avg_conf
         avg_cls_conf = (
             round(min(1.0, max(0.0, self.cls_conf_sum / self.cls_conf_count)), 4)
             if self.cls_conf_count > 0
@@ -579,6 +585,12 @@ class ByteTrackWildlifeTracker:
             cls_conf_sum=cls_conf if cls_conf is not None else 0.0,
             cls_conf_count=1 if cls_conf is not None else 0,
         )
+        init_rank_score = float(sp_conf) * max(0.25, float(crop_q or 1.0))
+        if blur_sc is not None and blur_sc < 20.0:
+            init_rank_score *= 0.55
+        if not needs_review:
+            init_rank_score += 0.15
+        track._best_quality_rank_score = init_rank_score
         track.record_species_vote(
             species_label=species_label,
             common_name=common_name,
@@ -864,7 +876,13 @@ class ByteTrackWildlifeTracker:
             )
 
         species_summary.sort(
-            key=lambda item: (item["unique_count"], item["max_confidence"], item["total_appearances"]),
+            key=lambda item: (
+                item.get("taxonomic_rank") not in {None, "unknown"}
+                and item.get("species_label") not in {"Unknown / Needs Review", "Unknown Animal"},
+                item["unique_count"],
+                item["max_confidence"],
+                item["total_appearances"],
+            ),
             reverse=True,
         )
         return tracks_summary, species_summary

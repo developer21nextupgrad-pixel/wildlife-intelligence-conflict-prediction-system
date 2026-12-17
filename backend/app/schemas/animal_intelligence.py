@@ -39,8 +39,8 @@ class TaxonReferenceItem(BaseModel):
     scientific_name: str
     common_name: str
     taxonomic_rank: str
-    hierarchy: dict[str, str] = Field(default_factory=dict)
-    species_family: str
+    hierarchy: dict[str, str | None] = Field(default_factory=dict)
+    species_family: str | None = None
     aliases: list[str] = Field(default_factory=list)
 
 

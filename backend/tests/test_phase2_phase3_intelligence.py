@@ -673,11 +673,13 @@ def test_14_15_16_alert_rules_repeat_window_officer_routing_and_iot_contract(int
 
 def test_17_concurrent_safe_animal_code_allocation(db_session):
     c1, p1 = allocate_animal_code(db_session, "Asian Elephant")
-    c2, p2 = allocate_animal_code(db_session, "Elephantidae Family")
-    c3, p3 = allocate_animal_code(db_session, "Bengal Tiger")
+    c2, p2 = allocate_animal_code(db_session, "Indian Elephant")
+    c3, p3 = allocate_animal_code(db_session, "Elephantidae Family")
+    c4, p4 = allocate_animal_code(db_session, "Bengal Tiger")
     assert (c1, p1) == ("ELE-001", "ELE")
     assert (c2, p2) == ("ELE-002", "ELE")
-    assert (c3, p3) == ("TIG-001", "TIG")
+    assert (c3, p3) == ("EFA-001", "EFA")
+    assert (c4, p4) == ("TIG-001", "TIG")
 
 
 def test_18_alembic_0005_upgrade_and_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

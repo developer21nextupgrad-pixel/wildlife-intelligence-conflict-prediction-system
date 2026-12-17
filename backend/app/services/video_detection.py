@@ -1330,7 +1330,14 @@ def process_video_detection_job(
         best_frame_idx: int | None = None
         if tracks_summary:
             top_track = max(
-                tracks_summary, key=lambda t: (t["category"] == "animal", t["max_confidence"])
+                tracks_summary,
+                key=lambda t: (
+                    t["category"] == "animal",
+                    t.get("taxonomic_rank") not in {None, "unknown"}
+                    and t.get("species_label") not in {"Unknown / Needs Review", "Unknown Animal"},
+                    not bool(t.get("needs_review")),
+                    float(t.get("calibrated_confidence") or t.get("max_confidence") or 0.0),
+                ),
             )
             best_frame_idx = int(top_track["best_frame_index"])
 

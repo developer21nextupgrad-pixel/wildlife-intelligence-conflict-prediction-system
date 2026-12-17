@@ -148,13 +148,23 @@ def _auth_headers(
     role: str = "operator",
     subject: str | None = None,
     email: str | None = None,
+    display_name: str | None = None,
+    user_id: uuid.UUID | None = None,
 ) -> dict[str, str]:
     sub = subject or str(uuid.uuid4())
+    uid = user_id
+    if uid is None:
+        try:
+            uid = uuid.UUID(sub)
+        except ValueError:
+            uid = uuid.uuid4()
     token = create_access_token(
         subject=sub,
         email=email or f"{role}@wicps.test",
+        display_name=display_name or f"Test {role.title()}",
         role=role,
         settings=settings,
+        user_id=uid,
     )
     return {"Authorization": f"Bearer {token}"}
 

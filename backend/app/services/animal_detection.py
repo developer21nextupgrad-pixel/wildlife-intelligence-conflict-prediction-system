@@ -179,6 +179,21 @@ _GAMMA_LOW_LIGHT_LUT: list[int] = [
 ]
 
 
+def _compute_square_context_bbox(
+    bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Expand the shorter axis toward a 1:1 square context box clamped in [0, 1] to reduce aspect distortion."""
+    xmin, ymin, width, height = bbox
+    cx = xmin + width * 0.5
+    cy = ymin + height * 0.5
+    side = max(width, height) * 1.08
+    side_w = min(1.0, max(width, side))
+    side_h = min(1.0, max(height, side))
+    x0 = max(0.0, min(1.0 - side_w, cx - side_w * 0.5))
+    y0 = max(0.0, min(1.0 - side_h, cy - side_h * 0.5))
+    return (round(x0, 6), round(y0, 6), round(max(0.001, side_w), 6), round(max(0.001, side_h), 6))
+
+
 def prepare_multiview_crops(
     pil_image: Image.Image,
     bbox_normalized: list[float] | tuple[float, ...],
@@ -190,8 +205,10 @@ def prepare_multiview_crops(
 
     Returns tuples of ``(view_name, view_weight, image_for_preprocess, normalized_bbox)``:
     - ``context_padded``: full image with modestly padded bbox (ears, tail, stance context)
+    - ``square_context``: aspect-balanced context bbox when detection is elongated or edge-clipped
     - ``context_flipped``: horizontally mirrored context crop (reduces left/right pose bias)
-    - ``low_light_enhanced``: autocontrast + gentle gamma lift ONLY when crop is low-light
+    - ``low_light_enhanced``: autocontrast + gentle gamma lift for dusk / IR / low-contrast crops
+    - ``detail_enhanced``: mild unsharp + autocontrast when crop is soft/low-res (not already low-light enhanced)
     """
     if len(bbox_normalized) != 4:
         return []
@@ -199,18 +216,23 @@ def prepare_multiview_crops(
     if width <= 1 or height <= 1:
         return []
 
+    raw_tuple = (
+        float(bbox_normalized[0]),
+        float(bbox_normalized[1]),
+        float(bbox_normalized[2]),
+        float(bbox_normalized[3]),
+    )
     padded_bbox = compute_context_padded_bbox(
-        (
-            float(bbox_normalized[0]),
-            float(bbox_normalized[1]),
-            float(bbox_normalized[2]),
-            float(bbox_normalized[3]),
-        ),
+        raw_tuple,
         pad_ratio=context_pad,
     )
     views: list[tuple[str, float, Image.Image, tuple[float, float, float, float]]] = [
         ("context_padded", 0.92, pil_image, padded_bbox),
     ]
+    if crop_quality is not None and (crop_quality.aspect_ratio >= 1.75 or crop_quality.edge_clipped):
+        sq_bbox = _compute_square_context_bbox(raw_tuple)
+        if sq_bbox != padded_bbox:
+            views.append(("square_context", 0.86, pil_image, sq_bbox))
 
     px0 = max(0, int(round(padded_bbox[0] * width)))
     py0 = max(0, int(round(padded_bbox[1] * height)))
@@ -221,12 +243,28 @@ def prepare_multiview_crops(
         views.append(
             ("context_flipped", 0.85, ImageOps.mirror(padded_crop), (0.0, 0.0, 1.0, 1.0))
         )
-        if crop_quality is not None and crop_quality.is_low_light:
+        low_light_needed = crop_quality is not None and (
+            crop_quality.is_low_light
+            or (crop_quality.brightness_mean is not None and crop_quality.brightness_mean < 52.0)
+            or (crop_quality.contrast_std is not None and crop_quality.contrast_std < 24.0)
+        )
+        if low_light_needed:
             enhanced = ImageOps.autocontrast(padded_crop, cutoff=1).point(
                 _GAMMA_LOW_LIGHT_LUT * 3
             )
             views.append(
-                ("low_light_enhanced", 0.78, enhanced, (0.0, 0.0, 1.0, 1.0))
+                ("low_light_enhanced", 0.80, enhanced, (0.0, 0.0, 1.0, 1.0))
+            )
+        elif crop_quality is not None and (
+            crop_quality.is_blurry
+            or crop_quality.is_low_resolution
+            or (crop_quality.contrast_std is not None and crop_quality.contrast_std < 32.0)
+        ):
+            sharpened = ImageOps.autocontrast(padded_crop, cutoff=1).filter(
+                ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=3)
+            )
+            views.append(
+                ("detail_enhanced", 0.80, sharpened, (0.0, 0.0, 1.0, 1.0))
             )
 
     return views
@@ -253,6 +291,9 @@ def should_run_multiview_inference(
     else:
         return True
 
+    if not raw_candidates:
+        return True
+
     if is_canidae_ambiguity(
         ensemble_raw_label=ensemble_raw_label,
         raw_candidates=raw_candidates,
@@ -264,6 +305,8 @@ def should_run_multiview_inference(
         or crop_quality.is_blurry
         or crop_quality.edge_clipped
         or crop_quality.is_low_resolution
+        or crop_quality.quality_score < 0.82
+        or (crop_quality.contrast_std is not None and crop_quality.contrast_std < 30.0)
     ):
         return True
 
@@ -548,6 +591,8 @@ class AnimalDetectionPipeline:
                             )
                             if float(c_sc) >= 0.001
                         ]
+                        if not primary_pairs_i and proc_i.get("class") and proc_i.get("score") is not None:
+                            primary_pairs_i = [(str(proc_i["class"]), float(proc_i["score"]))]
                         bbox_dict_i = clamp_normalized_bbox(det.get("bbox") or [], width, height)
                         cq_i = _measure_crop_quality_pil(pil_image, bbox_dict_i)
                         if not should_run_multiview_inference(

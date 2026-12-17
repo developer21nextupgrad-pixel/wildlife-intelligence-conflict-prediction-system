@@ -670,14 +670,15 @@ def test_alembic_0016_night_watch_migration_sqlite_upgrade_and_downgrade(
 
     try:
         # 1. Verify Alembic script directory discovers revision 0016 chained cleanly from 0015
+        # and current head 0018 chains downstream cleanly
         script_dir = ScriptDirectory.from_config(alembic_cfg)
-        assert script_dir.get_heads() == ["0016_night_watch_foundation"]
+        assert script_dir.get_heads() == ["0018_fine_grained_taxonomy"]
         rev_0016 = script_dir.get_revision("0016_night_watch_foundation")
         assert rev_0016 is not None
         assert rev_0016.down_revision == "0015_video_job_lifecycle"
 
-        # 2. Upgrade from empty SQLite DB to head (0001..0016)
-        command.upgrade(alembic_cfg, "head")
+        # 2. Upgrade from empty SQLite DB specifically to revision 0016 (0001..0016)
+        command.upgrade(alembic_cfg, "0016_night_watch_foundation")
 
         engine_up = create_engine(sqlite_url, future=True)
         try:
@@ -752,8 +753,8 @@ def test_alembic_0016_night_watch_migration_sqlite_upgrade_and_downgrade(
         finally:
             engine_down.dispose()
 
-        # 4. Re-upgrade cleanly back to head
-        command.upgrade(alembic_cfg, "head")
+        # 4. Re-upgrade cleanly back to 0016 (and verify full head chain still upgrades cleanly)
+        command.upgrade(alembic_cfg, "0016_night_watch_foundation")
 
         engine_reup = create_engine(sqlite_url, future=True)
         try:

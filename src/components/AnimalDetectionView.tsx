@@ -530,10 +530,17 @@ export const AnimalDetectionView: React.FC<AnimalDetectionViewProps> = ({
           `Processed "${result.sourceFilename}" in ${result.inferenceDurationMs} ms — no wildlife animals detected.`
         );
       } else if (result.processingStatus === 'needs_review') {
+        const primary = (result.primarySpecies || '').trim();
+        const isGenericUnknown =
+          !primary || primary === 'Unknown / Needs Review' || primary === 'Unknown Animal';
         setUploadNotice(
-          `Processed "${result.sourceFilename}" (${result.animalCount} detection${
-            result.animalCount > 1 ? 's' : ''
-          }) — marked Unknown / Needs Review due to low species confidence.`
+          isGenericUnknown
+            ? `Processed "${result.sourceFilename}" (${result.animalCount} detection${
+                result.animalCount > 1 ? 's' : ''
+              }) — marked Unknown / Needs Review due to low species confidence.`
+            : `Processed "${result.sourceFilename}" — best estimate: ${primary} (${Math.round(
+                (result.primaryConfidence ?? 0) * 100
+              )}%, flagged for review).`
         );
       } else {
         setUploadNotice(

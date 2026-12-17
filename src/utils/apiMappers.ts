@@ -1692,19 +1692,37 @@ export function formatDetectionSpeciesDisplay(item: AnimalDetectionItem): {
   subtitle: string | null;
   isUncertain: boolean;
 } {
+  const rawLabel = (item.speciesLabel || '').trim();
+  const isUnknownLabel =
+    !rawLabel ||
+    rawLabel === 'Unknown / Needs Review' ||
+    rawLabel === 'Unknown Animal' ||
+    item.classificationStatus === 'unknown';
+
   if (item.needsReview) {
-    const candidateHint =
-      item.commonName && item.commonName !== 'Unknown / Needs Review'
-        ? `Best low-confidence candidate: ${item.commonName}`
-        : 'Confidence below verification threshold';
+    if (isUnknownLabel) {
+      const candidateHint =
+        item.commonName &&
+        item.commonName !== 'Unknown / Needs Review' &&
+        item.commonName !== 'Unknown Animal'
+          ? `Best low-confidence candidate: ${item.commonName}`
+          : 'Confidence below verification threshold';
+      return {
+        label: rawLabel === 'Unknown Animal' ? 'Unknown Animal' : 'Unknown / Needs Review',
+        subtitle: candidateHint,
+        isUncertain: true,
+      };
+    }
     return {
-      label: 'Unknown / Needs Review',
-      subtitle: candidateHint,
+      label: rawLabel,
+      subtitle: item.scientificName
+        ? `${item.scientificName} · Needs review`
+        : 'Needs review (moderate/low confidence)',
       isUncertain: true,
     };
   }
   return {
-    label: item.speciesLabel || item.commonName || 'Unknown / Needs Review',
+    label: rawLabel || item.commonName || 'Unknown / Needs Review',
     subtitle: item.scientificName || null,
     isUncertain: false,
   };

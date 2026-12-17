@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any
 import uuid
 
@@ -36,6 +37,7 @@ from app.models import (
 from app.services.camera_security import verify_camera_api_key
 from app.services.reid_service import canonical_species_display, normalize_species_family
 from app.services.spatial import haversine_km, make_point_geom, resolve_village_id
+from app.services.taxonomy_service import resolve_taxonomy
 
 logger = logging.getLogger("wicps.intelligence")
 
@@ -475,6 +477,108 @@ def acknowledge_iot_event(
     return (event, camera.camera_code)
 
 
+_COARSE_GROUP_TAXA: dict[str, dict[str, frozenset[str]]] = {
+    "elephant": {"family": frozenset({"elephantidae"})},
+    "elephants": {"family": frozenset({"elephantidae"})},
+    "deer": {"family": frozenset({"cervidae"})},
+    "bear": {"family": frozenset({"ursidae"})},
+    "bears": {"family": frozenset({"ursidae"})},
+    "fox": {"genus": frozenset({"vulpes", "urocyon", "cerdocyon"})},
+    "foxes": {"genus": frozenset({"vulpes", "urocyon", "cerdocyon"})},
+    "monkey": {"family": frozenset({"cercopithecidae"}), "order": frozenset({"primates"})},
+    "monkeys": {"family": frozenset({"cercopithecidae"}), "order": frozenset({"primates"})},
+    "langur": {"genus": frozenset({"semnopithecus", "trachypithecus"})},
+    "langurs": {"genus": frozenset({"semnopithecus", "trachypithecus"})},
+    "macaque": {"genus": frozenset({"macaca"})},
+    "macaques": {"genus": frozenset({"macaca"})},
+    "boar": {"genus": frozenset({"sus"}), "family": frozenset({"suidae"})},
+    "crocodile": {"order": frozenset({"crocodilia"}), "family": frozenset({"crocodylidae"})},
+    "crocodiles": {"order": frozenset({"crocodilia"}), "family": frozenset({"crocodylidae"})},
+    "bird": {"class": frozenset({"aves"})},
+    "birds": {"class": frozenset({"aves"})},
+    "reptile": {"class": frozenset({"reptilia"})},
+    "reptiles": {"class": frozenset({"reptilia"})},
+    "mammal": {"class": frozenset({"mammalia"})},
+    "mammals": {"class": frozenset({"mammalia"})},
+    "big cat": {"genus": frozenset({"panthera", "neofelis", "acinonyx", "puma"})},
+    "canid": {"family": frozenset({"canidae"})},
+    "felid": {"family": frozenset({"felidae"})},
+}
+
+
+def rule_matches_species_filter(species_filter: str | None, species_clean: str) -> bool:
+    """Evaluate an AlertRule.species_filter against a detected species label.
+
+    Supports:
+    - Wildcard (empty or ``all``)
+    - Exact case-insensitive label or same Re-ID species-family match (e.g. ``Tiger`` == ``Bengal Tiger``)
+    - Higher-rank clade filters (e.g. ``Elephantidae``, ``Panthera``, ``Canidae``) matching member species
+    - Unqualified coarse wildlife group terms (e.g. ``Elephant``, ``Deer``, ``Bear``, ``Fox``)
+      matching constituent species ONLY when the rule filter itself is not species-specific
+    - Strict isolation between distinct named species (e.g. ``Asian Elephant`` never matches
+      ``African Savanna Elephant``; ``Gray Wolf`` never matches ``Domestic Dog``)
+    """
+    raw_filter = (species_filter or "").strip()
+    if not raw_filter or raw_filter.lower() == "all":
+        return True
+
+    raw_species = (species_clean or "").strip()
+    if not raw_species:
+        return False
+
+    filter_lower = raw_filter.lower()
+    if filter_lower == raw_species.lower():
+        return True
+
+    f1, _ = normalize_species_family(raw_filter)
+    f2, _ = normalize_species_family(raw_species)
+    if f1 != "unknown" and f1 == f2:
+        return True
+
+    r_filter = resolve_taxonomy(raw_filter)
+    r_det = resolve_taxonomy(raw_species)
+    if r_filter.is_generic_or_unknown or r_det.is_generic_or_unknown:
+        return False
+
+    # Higher-rank clade filter (kingdom/phylum/class/order/family/genus)
+    if r_filter.taxonomic_rank in {"kingdom", "phylum", "class", "order", "family", "genus"} and r_filter.scientific_name:
+        target_clade = r_filter.scientific_name.strip().lower()
+        det_clade_attr = {
+            "kingdom": r_det.kingdom,
+            "phylum": r_det.phylum,
+            "class": r_det.class_name,
+            "order": r_det.order_name,
+            "family": r_det.family_name,
+            "genus": r_det.genus_name,
+        }.get(r_filter.taxonomic_rank)
+        if det_clade_attr and det_clade_attr.strip().lower() == target_clade:
+            return True
+
+    # Unqualified coarse common-group filter (no species/clade scientific name resolved)
+    if r_filter.scientific_name is None and not r_filter.is_non_wildlife:
+        clade_map = _COARSE_GROUP_TAXA.get(filter_lower)
+        if clade_map:
+            if (
+                (r_det.family_name and r_det.family_name.strip().lower() in clade_map.get("family", ()))
+                or (r_det.genus_name and r_det.genus_name.strip().lower() in clade_map.get("genus", ()))
+                or (r_det.order_name and r_det.order_name.strip().lower() in clade_map.get("order", ()))
+                or (r_det.class_name and r_det.class_name.strip().lower() in clade_map.get("class", ()))
+            ):
+                return True
+
+        pattern = re.compile(rf"\b{re.escape(filter_lower)}\b")
+        det_candidates = [
+            raw_species.lower(),
+            r_det.common_name.lower() if r_det.common_name else "",
+            *(s.lower() for s in r_det.synonyms),
+            *(l.lower() for l in r_det.supported_labels),
+        ]
+        if any(pattern.search(cand) for cand in det_candidates if cand):
+            return True
+
+    return False
+
+
 def _rule_matches_detection(
     rule: AlertRule,
     *,
@@ -486,11 +590,8 @@ def _rule_matches_detection(
         return False
     if confidence < rule.min_species_confidence:
         return False
-    if rule.species_filter and rule.species_filter.strip() and rule.species_filter.strip().lower() != "all":
-        f1, _ = normalize_species_family(rule.species_filter)
-        f2, _ = normalize_species_family(species_clean)
-        if f1 != f2 and rule.species_filter.strip().lower() != species_clean.strip().lower():
-            return False
+    if not rule_matches_species_filter(rule.species_filter, species_clean):
+        return False
     if rule.village_id is not None:
         if ctx.village is None or ctx.village.id != rule.village_id:
             return False

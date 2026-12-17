@@ -7,9 +7,11 @@ Requires the full backend `.venv` runtime (SQLAlchemy, FastAPI, Pydantic, PIL, c
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 import uuid
 
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from sqlalchemy import inspect
 from sqlalchemy.orm import Session
@@ -19,12 +21,19 @@ from app.models import (
     AnimalIdentity,
     CctvCamera,
     CctvDetectionEvent,
+    ReidMatch,
     VideoDetectionEvent,
     VideoDetectionJob,
 )
-from app.services.reid_service import merge_animal_identities
+from app.services.reid_service import (
+    apply_manual_review,
+    merge_animal_identities,
+    resolve_animal_identity,
+)
 from app.services.spatial import make_point_geom
-from tests.conftest import auth_headers
+from app.services.storage import LocalFilesystemStorageBackend
+from tests.conftest import auth_headers, make_test_settings
+from tests.ml_test_doubles import FakeMegaDescriptorExtractor
 
 
 def test_alembic_0018_columns_present_on_orm_tables(db_session: Session) -> None:
@@ -38,16 +47,16 @@ def test_alembic_0018_columns_present_on_orm_tables(db_session: Session) -> None
         "primary_taxonomic_rank",
         "primary_classification_status",
         "primary_taxonomy_id",
-        "primary_taxonomic_hierarchy",
+        "primary_hierarchy",
     ):
         assert col in det_cols
 
     vjob_cols = {c["name"] for c in inspector.get_columns("video_detection_jobs")}
     for col in (
-        "primary_scientific_name",
         "primary_taxonomic_rank",
         "primary_classification_status",
         "primary_taxonomy_id",
+        "primary_hierarchy",
     ):
         assert col in vjob_cols
 
@@ -77,7 +86,8 @@ def test_alembic_0018_columns_present_on_orm_tables(db_session: Session) -> None
 
     id_cols = {c["name"] for c in inspector.get_columns("animal_identities")}
     for col in (
-        "common_name",
+        "species",
+        "species_family",
         "scientific_name",
         "taxonomic_rank",
         "taxonomy_id",
@@ -96,9 +106,68 @@ def test_taxonomy_taxa_endpoint_returns_global_reference_list(
     )
     assert res.status_code == 200
     payload = res.json()
-    sci_names = {item["scientific_name"] for item in payload}
-    assert len(payload) >= 20
-    assert {"Panthera uncia", "Canis lupus", "Canis lupus familiaris", "Elephas maximus", "Loxodonta africana"} <= sci_names
+    items = payload["items"]
+    assert payload["total"] == len(items)
+    sci_names = {item["scientific_name"] for item in items}
+    assert len(items) >= 20
+    assert {
+        "Panthera uncia",
+        "Canis lupus",
+        "Canis lupus familiaris",
+        "Elephas maximus",
+        "Loxodonta africana",
+    } <= sci_names
+
+    # Valid nullable fields (such as subspecies=None for species-level taxa) must remain None
+    snow_leopard = next(item for item in items if item["scientific_name"] == "Panthera uncia")
+    assert snow_leopard["hierarchy"].get("subspecies") is None
+    assert snow_leopard["species_family"] == "snow_leopard"
+
+
+def test_taxonomy_taxa_serialization_preserves_nullable_subspecies_and_missing_family(
+    client: TestClient,
+    test_settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _RegistryStub:
+        def list_reference_taxa(self) -> list[dict]:
+            return [
+                {
+                    "taxonomy_id": "test-species-only",
+                    "scientific_name": "Cuon alpinus",
+                    "common_name": "Dhole",
+                    "taxonomic_rank": "species",
+                    "hierarchy": {
+                        "kingdom": "Animalia",
+                        "phylum": "Chordata",
+                        "class": "Mammalia",
+                        "order": "Carnivora",
+                        "family": "Canidae",
+                        "genus": "Cuon",
+                        "species": "Cuon alpinus",
+                        "subspecies": None,
+                    },
+                    "species_family": None,
+                    "aliases": ["Indian Wild Dog"],
+                }
+            ]
+
+    monkeypatch.setattr(
+        "app.api.routes.animal_intelligence.get_taxonomy_registry",
+        lambda: _RegistryStub(),
+    )
+    res = client.get(
+        "/api/v1/animal-intelligence/taxonomy/taxa",
+        headers=auth_headers(test_settings, role="operator"),
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] == 1
+    item = body["items"][0]
+    assert item["scientific_name"] == "Cuon alpinus"
+    assert item["hierarchy"]["subspecies"] is None
+    assert item["species_family"] is None
+    assert item["aliases"] == ["Indian Wild Dog"]
 
 
 def test_reid_merge_rejects_distinct_species_within_same_family(db_session: Session) -> None:
@@ -106,7 +175,6 @@ def test_reid_merge_rejects_distinct_species_within_same_family(db_session: Sess
     wolf = AnimalIdentity(
         animal_code="WLF-001",
         species="Gray Wolf",
-        common_name="Gray Wolf",
         scientific_name="Canis lupus",
         taxonomic_rank="species",
         species_prefix="WLF",
@@ -119,7 +187,6 @@ def test_reid_merge_rejects_distinct_species_within_same_family(db_session: Sess
     dog = AnimalIdentity(
         animal_code="DOG-001",
         species="Domestic Dog",
-        common_name="Domestic Dog",
         scientific_name="Canis lupus familiaris",
         taxonomic_rank="subspecies",
         species_prefix="DOG",
@@ -135,11 +202,71 @@ def test_reid_merge_rejects_distinct_species_within_same_family(db_session: Sess
     with pytest.raises(ValueError, match="different species|species"):
         merge_animal_identities(
             db_session,
-            source_id=dog.id,
-            target_id=wolf.id,
-            reviewer_name="Test Reviewer",
+            source_identity_id=dog.id,
+            target_identity_id=wolf.id,
+            reviewed_by="Test Reviewer",
             reason="Should fail across subspecies/species boundary",
         )
+
+
+def test_reid_creates_identity_with_taxonomic_hierarchy_dict_and_reject_flow(
+    db_session: Session,
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    storage = LocalFilesystemStorageBackend(tmp_path / "storage")
+    extractor = FakeMegaDescriptorExtractor()
+    settings = make_test_settings(megadescriptor_enabled=True)
+    # Build a crisp high-contrast checkerboard crop so Laplacian blur & contrast gates pass cleanly
+    arr = np.zeros((192, 192, 3), dtype=np.uint8)
+    for y in range(0, 192, 16):
+        for x in range(0, 192, 16):
+            arr[y : y + 16, x : x + 16] = (210, 145, 70) if ((x // 16 + y // 16) % 2 == 0) else (25, 25, 30)
+    crop = Image.fromarray(arr, mode="RGB")
+    now = datetime.now(timezone.utc)
+
+    outcome = resolve_animal_identity(
+        db_session,
+        source_type="video",
+        crop_image=crop,
+        species_label="Tiger",
+        scientific_name="Panthera tigris",
+        needs_review=False,
+        observed_at=now,
+        storage=storage,
+        extractor=extractor,
+        settings=settings,
+        crop_storage_key=f"crops/{uuid.uuid4()}.jpg",
+        source_dedup_key=f"video-reg-{uuid.uuid4()}",
+    )
+    assert outcome.decision == "new_individual"
+    assert outcome.animal_identity_id is not None
+
+    created = db_session.get(AnimalIdentity, outcome.animal_identity_id)
+    assert created is not None
+    assert created.scientific_name == "Panthera tigris"
+    assert isinstance(created.taxonomic_hierarchy, dict)
+    assert created.taxonomic_hierarchy.get("species") == "Panthera tigris"
+    assert created.taxonomic_hierarchy.get("genus") == "Panthera"
+    assert created.taxonomic_hierarchy.get("subspecies") is None
+
+    match = db_session.get(ReidMatch, outcome.reid_match_id)
+    assert match is not None
+    reviewed = apply_manual_review(
+        db_session,
+        match=match,
+        action="reject",
+        reviewed_by="Regression Reviewer",
+        reason="Distinct coat stripe pattern",
+        create_new_identity=True,
+    )
+    assert reviewed.matched_animal_id is not None
+    assert reviewed.matched_animal_id != created.id
+    rejected_new = db_session.get(AnimalIdentity, reviewed.matched_animal_id)
+    assert rejected_new is not None
+    assert isinstance(rejected_new.taxonomic_hierarchy, dict)
+    assert rejected_new.taxonomic_hierarchy.get("species") == "Panthera tigris"
 
 
 def test_api_serializes_null_classification_confidence_and_hierarchy(
@@ -150,11 +277,12 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
     det_id = uuid.uuid4()
     det = AnimalDetection(
         id=det_id,
-        image_url="/static/test-det.jpg",
-        original_filename="camera_trap_01.jpg",
+        source_filename="camera_trap_01.jpg",
+        content_type="image/jpeg",
         file_size_bytes=12345,
-        image_width=1280,
-        image_height=720,
+        width=1280,
+        height=720,
+        image_object_key="/static/test-det.jpg",
         processing_status="needs_review",
         detection_count=1,
         animal_count=1,
@@ -164,8 +292,10 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
         primary_confidence=0.0,
         primary_taxonomic_rank="unknown",
         primary_classification_status="unknown",
-        primary_taxonomic_hierarchy={},
-        detections_json=[
+        primary_hierarchy={},
+        detector_model="md_v5a.0.1.pt",
+        classifier_model="always_crop",
+        detections=[
             {
                 "index": 1,
                 "category": "animal",
@@ -193,19 +323,23 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
         ],
     )
     cam = CctvCamera(
+        camera_code="CAM-RIDGE-01",
         name="Ridge Cam",
+        location_name="Spiti Ridge",
+        forest_range="Spiti",
+        latitude=32.2,
+        longitude=78.0,
+        geom=make_point_geom(78.0, 32.2, is_postgres=False),
         stream_protocol="rtsp",
         stream_url_encrypted="enc",
-        location_name="Spiti Ridge",
-        geom=make_point_geom(78.0, 32.2),
-        is_active=True,
+        masked_stream_hint="rtsp://***",
+        enabled=True,
     )
     db_session.add_all([det, cam])
     db_session.flush()
 
     ev = CctvDetectionEvent(
-        camera_id=cam.id,
-        frame_index=1,
+        cctv_camera_id=cam.id,
         track_id=5,
         species_label="Panthera",
         common_name="Panthera",
@@ -217,16 +351,22 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
         species_confidence=0.52,
         uncertainty_reason="rolled_up_to_genus_ambiguous_sibling",
         original_prediction="Snow Leopard",
-        bbox_json={"xmin": 0.2, "ymin": 0.2, "width": 0.4, "height": 0.5},
+        bbox={"xmin": 0.2, "ymin": 0.2, "width": 0.4, "height": 0.5},
+        detected_at=datetime.now(timezone.utc),
+        latitude=32.2,
+        longitude=78.0,
+        location_name="Spiti Ridge",
+        forest_range="Spiti",
+        dedup_key=f"cctv-reg-{uuid.uuid4()}",
         needs_review=True,
     )
     vjob = VideoDetectionJob(
-        original_filename="ridge.mp4",
+        source_filename="ridge.mp4",
         content_type="video/mp4",
         file_size_bytes=99999,
+        source_video_object_key="videos/ridge.mp4",
         status="completed",
         primary_species="Snow Leopard",
-        primary_scientific_name="Panthera uncia",
         primary_taxonomic_rank="species",
         primary_classification_status="species_confirmed",
     )
@@ -245,7 +385,7 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
         detector_confidence=0.95,
         classification_confidence=0.91,
         species_confidence=0.91,
-        bbox_json={"xmin": 0.1, "ymin": 0.1, "width": 0.4, "height": 0.5},
+        bbox={"xmin": 0.1, "ymin": 0.1, "width": 0.4, "height": 0.5},
         needs_review=False,
     )
     db_session.add(vev)
@@ -266,5 +406,6 @@ def test_api_serializes_null_classification_confidence_and_hierarchy(
         headers=auth_headers(test_settings, role="operator"),
     )
     assert cctv_res.status_code == 200
-    assert cctv_res.json()[0]["scientific_name"] == "Panthera"
-    assert cctv_res.json()[0]["original_prediction"] == "Snow Leopard"
+    cctv_items = cctv_res.json()["items"]
+    assert cctv_items[0]["scientific_name"] == "Panthera"
+    assert cctv_items[0]["original_prediction"] == "Snow Leopard"

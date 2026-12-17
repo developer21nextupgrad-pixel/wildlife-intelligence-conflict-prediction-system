@@ -1481,6 +1481,13 @@ class TaxonomyRegistry:
             if key in seen:
                 continue
             seen.add(key)
+            aliases = list(
+                dict.fromkeys(
+                    a.strip()
+                    for a in (*rec.synonyms, *rec.supported_labels)
+                    if a and a.strip()
+                )
+            )
             out.append(
                 {
                     "taxonomy_id": rec.taxonomy_id,
@@ -1488,6 +1495,8 @@ class TaxonomyRegistry:
                     "scientific_name": rec.scientific_name,
                     "taxonomic_rank": rec.taxonomic_rank,
                     "hierarchy": rec.hierarchy_dict(),
+                    "species_family": rec.reid_family_key,
+                    "aliases": aliases,
                     "parent_taxon": rec.parent_taxon,
                     "synonyms": list(rec.synonyms),
                     "regional_names": dict(rec.regional_names),

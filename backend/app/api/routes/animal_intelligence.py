@@ -1584,11 +1584,21 @@ def list_supported_reference_taxa(
                     str(item.get("scientific_name") or ""),
                     str(item.get("species_family") or ""),
                     " ".join(str(a) for a in (item.get("aliases") or [])),
-                    " ".join(str(v) for v in (item.get("hierarchy") or {}).values()),
+                    " ".join(str(v) for v in (item.get("hierarchy") or {}).values() if v),
                 ]
             ).lower()
             if q not in haystack:
                 continue
-        filtered.append(TaxonReferenceItem(**item))
+        filtered.append(
+            TaxonReferenceItem(
+                taxonomy_id=item["taxonomy_id"],
+                scientific_name=item["scientific_name"],
+                common_name=item["common_name"],
+                taxonomic_rank=item["taxonomic_rank"],
+                hierarchy=dict(item.get("hierarchy") or {}),
+                species_family=item.get("species_family"),
+                aliases=list(item.get("aliases") or []),
+            )
+        )
     return TaxonReferenceListResponse(items=filtered, total=len(filtered))
 

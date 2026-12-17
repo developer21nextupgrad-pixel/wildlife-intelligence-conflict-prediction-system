@@ -164,10 +164,15 @@ def evaluate_crop_quality(
             score *= 0.78
             is_low_light = True
             reasons.append("extreme_exposure")
-    if contrast_std is not None and contrast_std < 16.0:
-        score *= 0.75
-        is_low_light = True
-        reasons.append("low_contrast")
+    if contrast_std is not None:
+        if contrast_std < 5.0:
+            score *= 0.35
+            is_low_light = True
+            reasons.append("uniform_or_blank_crop")
+        elif contrast_std < 16.0:
+            score *= 0.75
+            is_low_light = True
+            reasons.append("low_contrast")
 
     return CropQualityMetrics(
         crop_width=crop_w,
@@ -233,20 +238,23 @@ def compute_calibrated_confidence(
     if len(sorted_scores) >= 2:
         margin = max(0.0, p_raw - sorted_scores[1])
         if margin < 0.14:
-            margin_mult = 0.78 + 0.22 * (margin / 0.14)
+            margin_mult = 0.80 + 0.20 * (margin / 0.14)
 
-        total_s = sum(sorted_scores)
-        if total_s > 1e-6:
-            probs = [s / total_s for s in sorted_scores]
-            entropy = -sum(pr * math.log(pr) for pr in probs if pr > 1e-12)
-            max_ent = math.log(len(probs))
-            h_norm = (entropy / max_ent) if max_ent > 1e-9 else 0.0
-            if h_norm > 0.70:
-                entropy_mult = 1.0 - 0.12 * ((h_norm - 0.70) / 0.30)
+        # Only apply entropy attenuation when a runner-up meaningfully competes;
+        # small tail noise across 4+ minor classes must not penalize a clear winner.
+        if margin < 0.28:
+            total_s = sum(sorted_scores)
+            if total_s > 1e-6:
+                probs = [s / total_s for s in sorted_scores]
+                entropy = -sum(pr * math.log(pr) for pr in probs if pr > 1e-12)
+                max_ent = math.log(len(probs))
+                h_norm = (entropy / max_ent) if max_ent > 1e-9 else 0.0
+                if h_norm > 0.70:
+                    entropy_mult = 1.0 - 0.10 * ((h_norm - 0.70) / 0.30)
 
     quality_mult = 1.0
-    if crop_quality is not None and crop_quality.quality_score < 0.65:
-        quality_mult = 0.52 + 0.48 * (crop_quality.quality_score / 0.65)
+    if crop_quality is not None and crop_quality.quality_score < 0.55:
+        quality_mult = 0.55 + 0.45 * (crop_quality.quality_score / 0.55)
 
     cal = min(p_raw, p_raw * margin_mult * entropy_mult * quality_mult)
     # Multi-frame corroboration can stabilize slightly against one noisy metric without inflating raw ceiling
@@ -423,15 +431,25 @@ def classify_with_hierarchy(
     eff_score = cls_conf
     eff_source = prediction_source or "classifier"
 
-    # Recover exact species when SpeciesNet ensemble geofence rolled up to genus/family/generic
-    # despite raw_candidates showing clear separation within the rolled-up clade!
-    cand_scores_only = [sc for _lbl, sc, _p in wildlife_cands]
+    # Recover exact species globally when:
+    # 1. SpeciesNet ensemble/geofence rolled up to genus/family/order/class/generic despite
+    #    raw_candidates showing clear separation within the rolled-up clade, OR
+    # 2. Multi-view candidate pooling produced a stronger separated winner across augmented views.
+    ens_cand_score = 0.0
+    if not ensemble_parsed.is_generic_or_unknown:
+        ens_key = (ensemble_parsed.scientific_name or ensemble_parsed.common_name or "").strip().lower()
+        for _l, sc, p in wildlife_cands:
+            if (p.scientific_name or p.common_name or "").strip().lower() == ens_key:
+                ens_cand_score = sc
+                break
+
     if (
         cls_conf is not None
         and specific_species_cands
         and (
             ensemble_parsed.taxonomic_rank in {"genus", "family", "order", "class"}
             or ensemble_parsed.is_generic_or_unknown
+            or (prediction_source and "multiview" in prediction_source)
         )
     ):
         if ensemble_parsed.taxonomic_rank == "genus" and ensemble_parsed.genus_name:
@@ -458,10 +476,27 @@ def classify_with_hierarchy(
                 crop_quality,
             )
             margin_ok = (c1_sc - c2_sc) >= sibling_ambiguity_margin or c2_sc < 0.18
-            if margin_ok and c1_cal is not None and c1_cal >= min_species_confidence:
+            recovery_floor = min(0.36, min_species_confidence) if min_species_confidence <= 0.75 else min_species_confidence
+            is_rollup_or_generic = (
+                ensemble_parsed.taxonomic_rank in {"genus", "family", "order", "class"}
+                or ensemble_parsed.is_generic_or_unknown
+            )
+            multiview_override = (
+                bool(prediction_source and "multiview" in prediction_source)
+                and c1_sc >= max(0.42, ens_cand_score + 0.08)
+            )
+            if (
+                margin_ok
+                and c1_cal is not None
+                and c1_cal >= recovery_floor
+                and (is_rollup_or_generic or multiview_override)
+            ):
                 eff_parsed = c1_p
                 eff_score = c1_sc
-                eff_source = f"{eff_source}+raw_disambiguated"
+                if is_rollup_or_generic and "raw_disambiguated" not in eff_source:
+                    eff_source = f"{eff_source}+raw_disambiguated"
+                elif multiview_override and "multiview_promoted" not in eff_source:
+                    eff_source = f"{eff_source}+multiview_promoted"
 
     cal_conf = compute_calibrated_confidence(
         eff_score,
@@ -731,7 +766,42 @@ def classify_with_hierarchy(
 
     # Case C: Below minimum species confirmation threshold
     if effective_cal < min_species_confidence:
-        # Check if parent genus has strong combined support across wildlife candidates (only under normal thresholds)
+        # Check if parent genus has strong combined support across competing wildlife candidates
+        # (only under normal thresholds when there is no single clear dominant species)
+        c2_cand_score = specific_species_cands[1][1] if len(specific_species_cands) >= 2 else 0.0
+        clear_single_winner = (
+            min_species_confidence <= 0.75
+            and not crop_severe_degradation
+            and eff_score >= 0.36
+            and effective_cal >= 0.32
+            and ((eff_score - c2_cand_score) >= sibling_ambiguity_margin or c2_cand_score < 0.18)
+        )
+        if clear_single_winner:
+            return HierarchicalClassificationDecision(
+                species_label=eff_parsed.common_name or "Unknown / Needs Review",
+                common_name=eff_parsed.common_name,
+                scientific_name=eff_parsed.scientific_name,
+                taxonomic_rank=rank,
+                taxonomic_level=rank,
+                classification_status=CLASSIFICATION_STATUS_NEEDS_REVIEW,
+                detector_confidence=round(det_conf, 4),
+                species_confidence=round(effective_cal, 4),
+                classification_confidence=round(effective_cal, 4),
+                needs_review=True,
+                uncertainty_reason="low_confidence_species_uncertain",
+                original_prediction=original_prediction_label,
+                original_prediction_confidence=original_prediction_conf,
+                taxonomy_id=eff_parsed.taxonomy_id,
+                taxonomic_hierarchy=eff_parsed.to_hierarchy_dict(),
+                prediction_source=eff_source,
+                top_candidates=enriched_top_k,
+                crop_quality=crop_quality,
+                regional_context=regional_context,
+                raw_confidence=round(eff_score, 4),
+                calibrated_confidence=round(effective_cal, 4),
+                confidence_tier=CONFIDENCE_TIER_LOW,
+            )
+
         if (
             min_species_confidence <= 0.75
             and eff_parsed.genus_name
@@ -834,8 +904,8 @@ def classify_with_hierarchy(
             tier = CONFIDENCE_TIER_MEDIUM
 
     # Preserve best supported species label on Medium confidence (with needs_review=True indicator),
-    # while falling back to Unknown / Needs Review only if severely degraded near threshold floor.
-    if crop_severe_degradation and effective_cal < (min_species_confidence + 0.08):
+    # while falling back to Unknown / Needs Review only if strictly threshold-rejected or severely degraded near floor.
+    if crop_severe_degradation and effective_cal < (min_species_confidence + 0.04):
         display_label = "Unknown / Needs Review"
     else:
         display_label = eff_parsed.common_name or "Unknown / Needs Review"
@@ -990,6 +1060,10 @@ def aggregate_track_taxonomy(
         )
 
     dedup_obs = _deduplicate_track_observations(observations)
+    has_usable_quality_frame = any(
+        float(o.crop_quality_score or 1.0) >= 0.55 and (o.blur_score is None or float(o.blur_score) >= 35.0)
+        for o in dedup_obs
+    )
     buckets: dict[str, dict[str, Any]] = {}
     species_candidate_pool: dict[str, dict[str, Any]] = {}
     total_weight = 0.0
@@ -1032,12 +1106,16 @@ def aggregate_track_taxonomy(
         sharp_factor = 1.0
         if obs.blur_score is not None:
             if obs.blur_score < 20.0:
-                sharp_factor = 0.45
+                sharp_factor = 0.42
             elif obs.blur_score < 45.0:
                 sharp_factor = 0.72
 
-        view_quality_w = crop_q * sharp_factor * (0.65 + 0.35 * det_conf)
+        outlier_suppress = (
+            0.40 if (has_usable_quality_frame and (crop_q < 0.35 or sharp_factor < 0.50)) else 1.0
+        )
+        view_quality_w = crop_q * sharp_factor * (0.65 + 0.35 * det_conf) * outlier_suppress
         total_cand_frame_weight += view_quality_w
+        is_usable_obs = crop_q >= 0.50 and sharp_factor >= 0.70
 
         # Pool full candidate probability distributions when available across frames
         if obs.top_candidates:
@@ -1078,6 +1156,7 @@ def aggregate_track_taxonomy(
                         "max_conf": 0.0,
                         "non_review_weight": 0.0,
                         "clean_frames": 0,
+                        "usable_frames": 0,
                     }
                     species_candidate_pool[c_key] = c_entry
 
@@ -1087,6 +1166,8 @@ def aggregate_track_taxonomy(
                 c_entry["conf_weighted_sum"] += c_sc * ev_w
                 c_entry["raw_weighted_sum"] += c_sc * ev_w
                 c_entry["max_conf"] = max(c_entry["max_conf"], c_sc)
+                if is_usable_obs and c_sc >= 0.45:
+                    c_entry["usable_frames"] += 1
                 if crop_q >= 0.55 and sharp_factor >= 0.70 and c_sc >= 0.50:
                     c_entry["non_review_weight"] += ev_w
                     c_entry["clean_frames"] += 1
@@ -1104,7 +1185,7 @@ def aggregate_track_taxonomy(
         else:
             specificity = 0.40
 
-        review_factor = 0.50 if (obs.needs_review and not parsed.is_generic_or_unknown) else 1.0
+        review_factor = 0.65 if (obs.needs_review and not parsed.is_generic_or_unknown) else 1.0
         frame_weight = max(0.01, cls_conf * view_quality_w * specificity * review_factor)
         total_weight += frame_weight
 
@@ -1132,6 +1213,7 @@ def aggregate_track_taxonomy(
                 "max_conf": 0.0,
                 "non_review_weight": 0.0,
                 "clean_frames": 0,
+                "usable_frames": 0,
             }
             buckets[key] = entry
 
@@ -1140,6 +1222,8 @@ def aggregate_track_taxonomy(
         entry["conf_weighted_sum"] += cls_conf * frame_weight
         entry["raw_weighted_sum"] += raw_obs_conf * frame_weight
         entry["max_conf"] = max(entry["max_conf"], cls_conf)
+        if is_usable_obs and cls_conf >= 0.42:
+            entry["usable_frames"] += 1
         if not obs.needs_review:
             entry["non_review_weight"] += frame_weight
             entry["clean_frames"] += 1
@@ -1147,7 +1231,7 @@ def aggregate_track_taxonomy(
     specific_buckets = [b for b in buckets.values() if b["key"] != "unknown"]
     specific_buckets.sort(key=lambda b: (b["weight"], b["max_conf"], b["count"]), reverse=True)
 
-    # Check if pooled candidate distributions resolve a track whose individual frames had genus rollups!
+    # Check if pooled candidate distributions resolve a track whose individual frames had rollups or uncertainty!
     pooled_candidates_sorted = sorted(
         species_candidate_pool.values(),
         key=lambda b: (b["weight"], b["max_conf"], b["count"]),
@@ -1162,19 +1246,17 @@ def aggregate_track_taxonomy(
             p_runner is None
             or ((p_top["weight"] - p_runner["weight"]) / max(1e-6, p_top["weight"])) >= ambiguity_margin_ratio
         )
-        # Activate pooled species resolution when frames had higher-rank rollups or when top pooled candidate
-        # has consistent multi-frame support (>= 2 frames) or clean margin above runner-up.
         top_bucket_rank = specific_buckets[0]["taxonomic_rank"] if specific_buckets else "unknown"
+        top_bucket_non_rev = specific_buckets[0]["non_review_weight"] if specific_buckets else 0.0
         if top_bucket_rank in {"genus", "family", "order", "class", "unknown"}:
-            if p_margin_ok and (p_top["max_conf"] >= 0.48 or p_top_mean >= 0.46):
+            if p_margin_ok and (p_top["max_conf"] >= 0.42 or p_top_mean >= 0.40):
                 use_pooled_species = True
-        elif p_runner is not None and not p_margin_ok:
-            # Respect tightly competing candidate probabilities across frames even if frame argmax slightly edged
-            pass
+        elif top_bucket_non_rev <= 1e-6 and p_top["usable_frames"] >= 2 and p_margin_ok and p_top_mean >= 0.44:
+            use_pooled_species = True
 
     active_buckets = pooled_candidates_sorted if use_pooled_species else specific_buckets
     active_total_weight = (
-        sum(b["weight"] for b in active_buckets) if use_pooled_species else total_weight
+        sum(b["weight"] for b in active_buckets) if active_buckets else total_weight
     )
 
     vote_breakdown = [
@@ -1285,35 +1367,56 @@ def aggregate_track_taxonomy(
     rival_ratio = (float(runner_up["weight"]) / top_weight) if (runner_up and top_weight > 0) else 0.0
     cal_track_conf = min(
         track_raw_conf,
-        track_conf * (1.0 - 0.18 * rival_ratio),
+        track_conf * (1.0 - 0.16 * rival_ratio),
     )
     cal_track_conf = round(min(1.0, max(0.0, cal_track_conf)), 4)
 
+    top_share = top_weight / max(1e-6, active_total_weight)
+    usable_frames_cnt = int(top.get("usable_frames") or 0)
     strong_multiframe_recovery = (
         use_pooled_species
         and top["clean_frames"] >= 2
         and cal_track_conf >= high_confidence_threshold
     )
-    needs_rev = (
-        (not strong_multiframe_recovery and top["non_review_weight"] < (top_weight * 0.35))
-        or rank_top in {"genus", "family", "order", "class"}
-        or (not top_parsed.is_non_wildlife and cal_track_conf < high_confidence_threshold)
+    # Consistent multi-frame agreement across >= 3 clean sampled frames without competing rivals
+    # corroborates species identity even when individual frames sat in the 0.60..0.71 medium band.
+    corroborated_multiframe = (
+        rank_top in {"species", "subspecies"}
+        and not top_parsed.is_non_wildlife
+        and usable_frames_cnt >= 3
+        and top_share >= 0.75
+        and rival_ratio <= 0.22
+        and cal_track_conf >= 0.60
+        and track_raw_conf >= 0.62
     )
+    needs_rev = (
+        not corroborated_multiframe
+        and (
+            (not strong_multiframe_recovery and top["non_review_weight"] < (top_weight * 0.35))
+            or (not top_parsed.is_non_wildlife and cal_track_conf < high_confidence_threshold)
+        )
+    ) or (rank_top in {"genus", "family", "order", "class"})
+
+    avg_q = sum(max(0.0, float(o.crop_quality_score or 0.0)) for o in dedup_obs) / max(1, len(dedup_obs))
 
     if top_parsed.is_non_wildlife:
         status = CLASSIFICATION_STATUS_NON_WILDLIFE
         tier = "non_wildlife"
         needs_rev = False
-    elif rank_top == "subspecies" and not needs_rev:
+    elif rank_top == "subspecies" and not needs_rev and cal_track_conf >= high_confidence_threshold:
         status = CLASSIFICATION_STATUS_SUBSPECIES_CONFIRMED
         tier = CONFIDENCE_TIER_HIGH
     elif rank_top in {"species", "subspecies"} and not needs_rev:
         status = CLASSIFICATION_STATUS_SPECIES_CONFIRMED
-        tier = CONFIDENCE_TIER_HIGH
+        tier = CONFIDENCE_TIER_HIGH if cal_track_conf >= high_confidence_threshold else CONFIDENCE_TIER_MEDIUM
     elif rank_top in {"species", "subspecies"} and cal_track_conf >= DEFAULT_ROLLUP_CONFIDENCE_FLOOR:
         # Medium confidence: preserve best supported species with explicit uncertainty flag
         status = CLASSIFICATION_STATUS_NEEDS_REVIEW
         tier = CONFIDENCE_TIER_MEDIUM
+    elif rank_top in {"species", "subspecies"} and cal_track_conf >= 0.34 and avg_q >= 0.40:
+        # Low confidence but usable visual crop & consistent candidate: preserve candidate label + review flag
+        status = CLASSIFICATION_STATUS_NEEDS_REVIEW
+        tier = CONFIDENCE_TIER_LOW
     elif rank_top == "genus":
         status = CLASSIFICATION_STATUS_GENUS_UNCERTAIN
         tier = CONFIDENCE_TIER_LOW
@@ -1327,14 +1430,15 @@ def aggregate_track_taxonomy(
     if rank_top in {"genus", "family", "order", "class"} and top["scientific_name"]:
         display_lbl = format_uncertain_taxon_label(top["scientific_name"], rank_top)
         common_out = display_lbl
-    elif tier == CONFIDENCE_TIER_MEDIUM and rank_top in {"species", "subspecies"}:
+    elif rank_top in {"species", "subspecies"} and (
+        not needs_rev
+        or tier in {CONFIDENCE_TIER_HIGH, CONFIDENCE_TIER_MEDIUM}
+        or (cal_track_conf >= 0.34 and avg_q >= 0.40)
+    ):
         display_lbl = top["species_label"] or "Unknown / Needs Review"
-        common_out = top["common_name"]
-    elif needs_rev and rank_top not in {"genus", "family", "order", "class"}:
-        display_lbl = "Unknown / Needs Review"
         common_out = top["common_name"]
     else:
-        display_lbl = top["species_label"] or "Unknown / Needs Review"
+        display_lbl = "Unknown Animal" if (avg_q < 0.40 and cal_track_conf < 0.34) else "Unknown / Needs Review"
         common_out = top["common_name"]
 
     return TrackConsensusResult(
@@ -1354,8 +1458,12 @@ def aggregate_track_taxonomy(
             if rank_top in {"genus", "family", "order", "class"}
             else (
                 "medium_confidence_track_uncertain"
-                if tier == CONFIDENCE_TIER_MEDIUM
-                else ("majority_frames_flagged_needs_review" if needs_rev else None)
+                if (needs_rev and tier == CONFIDENCE_TIER_MEDIUM)
+                else (
+                    "low_confidence_track_uncertain"
+                    if (needs_rev and tier == CONFIDENCE_TIER_LOW)
+                    else ("majority_frames_flagged_needs_review" if needs_rev else None)
+                )
             )
         ),
         raw_confidence=round(min(1.0, max(0.0, track_raw_conf)), 4),

@@ -18,10 +18,11 @@ from alembic import command
 from alembic.config import Config as AlembicConfig
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
+from app.core.database import is_postgres_backend
 from app.core.security import create_access_token
 from app.models import (
     Alert,
@@ -38,6 +39,7 @@ from app.services.night_watch_escalation_service import (
     evaluate_pending_escalations,
     process_due_notification_retries,
 )
+from app.services.spatial import make_point_geom
 from app.services import whatsapp_cloud_service
 from tests.conftest import make_test_settings
 
@@ -132,6 +134,8 @@ def _seed_night_watch_alert(
         forest_range=forest_range,
         latitude=11.681,
         longitude=76.641,
+        geom=make_point_geom(11.681, 76.641, is_postgres_backend(db)),
+        alert_time=ts,
         triggered_at=ts,
         acknowledged=False,
         assigned_officer=officer.name,
@@ -151,37 +155,67 @@ def _seed_night_watch_alert(
     return alert
 
 
-def test_alembic_0017_upgrade_and_downgrade_sqlite(tmp_path: Path) -> None:
+def test_alembic_0017_upgrade_and_downgrade_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db_file = tmp_path / "alembic_nw_part2.db"
+    sqlite_url = f"sqlite:///{db_file}"
     backend_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("DATABASE_URL", sqlite_url)
+    get_settings.cache_clear()
+
     cfg = AlembicConfig(str(backend_root / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_root / "alembic"))
-    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
+    cfg.set_main_option("sqlalchemy.url", sqlite_url)
 
-    command.upgrade(cfg, "head")
-    engine = create_engine(f"sqlite:///{db_file}")
-    insp = inspect(engine)
-    tables = set(insp.get_table_names())
-    assert "night_watch_escalation_policies" in tables
-    assert "night_watch_escalation_events" in tables
-    assert "whatsapp_webhook_events" in tables
+    try:
+        command.upgrade(cfg, "0017_nw_notify_escalation")
+        engine = create_engine(sqlite_url, future=True)
+        try:
+            insp = inspect(engine)
+            tables = set(insp.get_table_names())
+            assert "night_watch_escalation_policies" in tables
+            assert "night_watch_escalation_events" in tables
+            assert "whatsapp_webhook_events" in tables
 
-    delivery_cols = {c["name"] for c in insp.get_columns("alert_delivery_attempts")}
-    assert "provider_message_id" in delivery_cols
-    assert "next_retry_at" in delivery_cols
-    assert "dead_lettered_at" in delivery_cols
+            delivery_cols = {c["name"] for c in insp.get_columns("alert_delivery_attempts")}
+            assert "provider_message_id" in delivery_cols
+            assert "next_retry_at" in delivery_cols
+            assert "dead_lettered_at" in delivery_cols
 
-    officer_cols = {c["name"] for c in insp.get_columns("forest_officers")}
-    assert "whatsapp_phone" in officer_cols
-    assert "is_active" in officer_cols
+            officer_cols = {c["name"] for c in insp.get_columns("forest_officers")}
+            assert "whatsapp_phone" in officer_cols
+            assert "is_active" in officer_cols
+        finally:
+            engine.dispose()
 
-    # Reversible downgrade back to 0016
-    command.downgrade(cfg, "0016_night_watch_foundation")
-    insp_after = inspect(engine)
-    tables_after = set(insp_after.get_table_names())
-    assert "night_watch_escalation_policies" not in tables_after
-    assert "whatsapp_webhook_events" not in tables_after
-    engine.dispose()
+        # Reversible downgrade back to 0016
+        command.downgrade(cfg, "0016_night_watch_foundation")
+        engine_down = create_engine(sqlite_url, future=True)
+        try:
+            insp_after = inspect(engine_down)
+            tables_after = set(insp_after.get_table_names())
+            assert "night_watch_escalation_policies" not in tables_after
+            assert "whatsapp_webhook_events" not in tables_after
+        finally:
+            engine_down.dispose()
+
+        # Re-upgrade cleanly through 0017 to head
+        command.upgrade(cfg, "head")
+        engine_head = create_engine(sqlite_url, future=True)
+        try:
+            tables_head = set(inspect(engine_head).get_table_names())
+            assert "night_watch_escalation_policies" in tables_head
+            with engine_head.connect() as conn:
+                ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                assert ver == "0018_fine_grained_taxonomy"
+        finally:
+            engine_head.dispose()
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+        get_settings.cache_clear()
 
 
 def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
@@ -195,7 +229,7 @@ def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
 
     wa_settings = make_test_settings(
         whatsapp_provider_enabled=True,
-        whatsapp_access_token="test-token-never-logged",
+        whatsapp_api_token="test-token-never-logged",
         whatsapp_phone_number_id="123456789012345",
         whatsapp_webhook_verify_token="wicps-verify-token-test",
         whatsapp_app_secret="wicps-meta-app-secret-test",
@@ -208,16 +242,18 @@ def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
             json=lambda: {"messages": [{"id": "wamid.HBgMOTE5ODQ1MDExMTEx"}]},
         )
 
-    monkeypatch.setattr(whatsapp_cloud_service.httpx, "post", _fake_post)
+    monkeypatch.setattr(whatsapp_cloud_service.httpx.Client, "post", _fake_post)
 
-    delivery = dispatch_night_watch_notification(
+    deliveries = dispatch_night_watch_notification(
         db_session,
         alert=alert,
         officer=primary,
-        channel="whatsapp",
+        channels=["whatsapp"],
         escalation_level=0,
         settings=wa_settings,
     )
+    assert len(deliveries) == 1
+    delivery = deliveries[0]
     # Acceptance returns SENT (never DELIVERED) with real wamid stored
     assert delivery.status == "SENT"
     assert delivery.provider_message_id == "wamid.HBgMOTE5ODQ1MDExMTEx"
@@ -225,8 +261,6 @@ def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
     assert "test-token-never-logged" not in (delivery.detail or "")
 
     # Webhook challenge verification (GET)
-    from app.core.config import get_settings
-
     client.app.dependency_overrides[get_settings] = lambda: wa_settings
     try:
         chal_res = client.get(
@@ -294,7 +328,7 @@ def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
             },
         )
         assert signed_res.status_code == 200
-        assert signed_res.json()["updated_count"] == 1
+        assert signed_res.json()["applied_count"] == 1
 
         db_session.refresh(delivery)
         assert delivery.status == "DELIVERED"
@@ -311,7 +345,7 @@ def test_whatsapp_dispatch_sent_not_delivered_and_signed_webhook_progression(
         )
         assert replay_res.status_code == 200
         assert replay_res.json()["duplicate_count"] == 1
-        assert replay_res.json()["updated_count"] == 0
+        assert replay_res.json()["applied_count"] == 0
     finally:
         client.app.dependency_overrides[get_settings] = lambda: test_settings
 
@@ -324,7 +358,7 @@ def test_whatsapp_transient_failure_retries_and_dead_letters(
     alert = _seed_night_watch_alert(db_session, officer=primary)
     wa_settings = make_test_settings(
         whatsapp_provider_enabled=True,
-        whatsapp_access_token="test-token",
+        whatsapp_api_token="test-token",
         whatsapp_phone_number_id="123456789012345",
         night_watch_notification_max_retries=1,
         night_watch_notification_retry_base_seconds=10,
@@ -337,16 +371,18 @@ def test_whatsapp_transient_failure_retries_and_dead_letters(
             json=lambda: {"error": {"message": "Service temporarily unavailable", "code": 2}},
         )
 
-    monkeypatch.setattr(whatsapp_cloud_service.httpx, "post", _fake_503)
+    monkeypatch.setattr(whatsapp_cloud_service.httpx.Client, "post", _fake_503)
 
-    delivery = dispatch_night_watch_notification(
+    deliveries = dispatch_night_watch_notification(
         db_session,
         alert=alert,
         officer=primary,
-        channel="whatsapp",
+        channels=["whatsapp"],
         escalation_level=0,
         settings=wa_settings,
     )
+    assert len(deliveries) == 1
+    delivery = deliveries[0]
     assert delivery.status == "RETRYING"
     assert delivery.next_retry_at is not None
     assert delivery.dead_lettered_at is None
@@ -357,7 +393,7 @@ def test_whatsapp_transient_failure_retries_and_dead_letters(
         now_utc=delivery.next_retry_at + timedelta(seconds=5),
         settings=wa_settings,
     )
-    assert summary["dead_lettered_count"] == 1
+    assert summary["dead_lettered"] == 1
     db_session.refresh(delivery)
     assert delivery.status == "FAILED"
     assert delivery.dead_lettered_at is not None
@@ -375,6 +411,7 @@ def test_timeout_escalation_skips_inactive_and_stops_after_ack(
 
     policy = NightWatchEscalationPolicy(
         name="Gundlupet Night Escalation",
+        scope_type="forest_range",
         forest_range="Gundlupet",
         min_severity="High",
         ack_timeout_minutes=5,
@@ -382,9 +419,9 @@ def test_timeout_escalation_skips_inactive_and_stops_after_ack(
         primary_officer_id=primary.id,
         backup_officer_id=backup.id,
         supervisor_officer_id=supervisor.id,
-        channels=["in_app"],
-        critical_immediate_supervisor=False,
-        is_enabled=True,
+        channels_json=["in_app"],
+        critical_notify_supervisor=False,
+        enabled=True,
     )
     db_session.add(policy)
     db_session.commit()
@@ -396,17 +433,17 @@ def test_timeout_escalation_skips_inactive_and_stops_after_ack(
 
     # First sweep triggers escalation skipping off-duty backup -> Level 2 Supervisor
     result = evaluate_pending_escalations(db_session, settings=test_settings)
-    assert result["escalated_count"] == 1
+    assert result["escalated"] == 1
     events = db_session.scalars(
         select(NightWatchEscalationEvent).where(NightWatchEscalationEvent.alert_id == alert.id)
     ).all()
     assert len(events) == 1
-    assert events[0].to_level == 2
-    assert events[0].to_officer_id == supervisor.id
+    assert events[0].escalation_level == 2
+    assert events[0].target_officer_id == supervisor.id
 
     # Repeating sweep immediately does NOT duplicate escalation (idempotent)
     second = evaluate_pending_escalations(db_session, settings=test_settings)
-    assert second["escalated_count"] == 0
+    assert second["escalated"] == 0
 
     # Officer acknowledges via API -> audit log recorded and further escalation stopped
     ack_res = client.post(

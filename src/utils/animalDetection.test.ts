@@ -97,6 +97,35 @@ test('formatDetectionSpeciesDisplay flags low-confidence/needsReview items as Un
   assert.equal(disp.label, 'Unknown / Needs Review');
   assert.equal(disp.isUncertain, true);
   assert.match(disp.subtitle || '', /Wild Boar/);
+
+  const preservedUncertainSpecies: AnimalDetectionItem = {
+    ...certain,
+    speciesLabel: 'Leopard',
+    commonName: 'Leopard',
+    scientificName: 'Panthera pardus',
+    taxonomicRank: 'species',
+    classificationStatus: 'needs_review',
+    speciesConfidence: 0.44,
+    needsReview: true,
+  };
+  const preservedDisp = formatDetectionSpeciesDisplay(preservedUncertainSpecies);
+  assert.equal(preservedDisp.label, 'Leopard');
+  assert.equal(preservedDisp.isUncertain, true);
+  assert.match(preservedDisp.subtitle || '', /Panthera pardus/);
+
+  const genusRollup: AnimalDetectionItem = {
+    ...certain,
+    speciesLabel: 'Panthera species — Uncertain',
+    commonName: 'Panthera species — Uncertain',
+    scientificName: 'Panthera',
+    taxonomicRank: 'genus',
+    classificationStatus: 'genus_uncertain',
+    speciesConfidence: 0.62,
+    needsReview: true,
+  };
+  const genusDisp = formatDetectionSpeciesDisplay(genusRollup);
+  assert.equal(genusDisp.label, 'Panthera species — Uncertain');
+  assert.equal(genusDisp.isUncertain, true);
 });
 
 test('mapAnimalDetectionFromApi maps snake_case response to camelCase record', () => {

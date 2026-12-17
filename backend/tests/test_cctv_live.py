@@ -541,3 +541,32 @@ def test_alembic_migration_0009_upgrade_and_downgrade_on_sqlite(
     finally:
         monkeypatch.delenv("DATABASE_URL", raising=False)
         get_settings.cache_clear()
+
+
+def test_alert_rule_species_filter_coarse_clade_and_strict_boundaries() -> None:
+    from app.services.wildlife_intelligence import rule_matches_species_filter
+
+    # Unqualified coarse common group terms match member species
+    assert rule_matches_species_filter("Elephant", "Asian Elephant") is True
+    assert rule_matches_species_filter("Elephant", "African Savanna Elephant") is True
+    assert rule_matches_species_filter("Deer", "Spotted Deer") is True
+    assert rule_matches_species_filter("Deer", "Sambar Deer") is True
+    assert rule_matches_species_filter("Bear", "Sloth Bear") is True
+    assert rule_matches_species_filter("Fox", "Red Fox") is True
+    assert rule_matches_species_filter("Boar", "Wild Boar") is True
+
+    # Higher-rank taxonomic clade rules match constituent species
+    assert rule_matches_species_filter("Elephantidae", "Asian Elephant") is True
+    assert rule_matches_species_filter("Elephantidae Family", "African Savanna Elephant") is True
+    assert rule_matches_species_filter("Panthera", "Bengal Tiger") is True
+    assert rule_matches_species_filter("Panthera", "Snow Leopard") is True
+    assert rule_matches_species_filter("Canidae", "Gray Wolf") is True
+    assert rule_matches_species_filter("Canidae", "Red Fox") is True
+
+    # Specific named species rules must remain strictly species-isolated
+    assert rule_matches_species_filter("Asian Elephant", "Asian Elephant") is True
+    assert rule_matches_species_filter("Asian Elephant", "African Savanna Elephant") is False
+    assert rule_matches_species_filter("Snow Leopard", "Indian Leopard") is False
+    assert rule_matches_species_filter("Gray Wolf", "Domestic Dog") is False
+    assert rule_matches_species_filter("Elephant", "Bengal Tiger") is False
+
