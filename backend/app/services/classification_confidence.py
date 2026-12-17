@@ -132,11 +132,13 @@ def evaluate_crop_quality(
         score *= 0.45
         reasons.append("very_small_crop")
     elif is_low_res:
-        score *= 0.70
+        score *= 0.74
         reasons.append("low_resolution_crop")
 
     if area_ratio < 0.015:
-        score *= 0.72
+        # Sharp secondary-scale animals in wide HD frames should trigger multi-view context
+        # without collapsing visual quality below 0.55 on geometry alone.
+        score *= 0.72 if min(crop_w, crop_h) < 40 else 0.86
         reasons.append("tiny_subject_area")
 
     if aspect > 4.2:
@@ -476,14 +478,19 @@ def classify_with_hierarchy(
                 crop_quality,
             )
             margin_ok = (c1_sc - c2_sc) >= sibling_ambiguity_margin or c2_sc < 0.18
-            recovery_floor = min(0.36, min_species_confidence) if min_species_confidence <= 0.75 else min_species_confidence
+            recovery_floor = min(0.30, min_species_confidence) if min_species_confidence <= 0.75 else min_species_confidence
             is_rollup_or_generic = (
                 ensemble_parsed.taxonomic_rank in {"genus", "family", "order", "class"}
                 or ensemble_parsed.is_generic_or_unknown
             )
+            multiview_better = (
+                (ens_cand_score < 0.50 and c1_sc > ens_cand_score + 0.03)
+                or c1_sc >= ens_cand_score + 0.08
+            )
             multiview_override = (
                 bool(prediction_source and "multiview" in prediction_source)
-                and c1_sc >= max(0.42, ens_cand_score + 0.08)
+                and c1_sc >= 0.36
+                and multiview_better
             )
             if (
                 margin_ok
@@ -591,7 +598,16 @@ def classify_with_hierarchy(
 
     assert eff_score is not None
     effective_cal = cal_conf if cal_conf is not None else eff_score
-    crop_severe_degradation = bool(crop_quality is not None and crop_quality.quality_score < 0.45)
+    crop_severe_degradation = bool(
+        crop_quality is not None
+        and crop_quality.quality_score < 0.45
+        and (
+            crop_quality.is_blurry
+            or "very_small_crop" in crop_quality.reasons
+            or "uniform_or_blank_crop" in crop_quality.reasons
+            or crop_quality.quality_score < 0.35
+        )
+    )
 
     # Insufficient visual evidence gate even if a severely degraded crop emitted a weak guess
     if _is_insufficient_evidence(
@@ -656,6 +672,8 @@ def classify_with_hierarchy(
                 lca_rank, lca_common, lca_sci = lowest_common_ancestor_taxon([c1_parsed, c2_parsed])
                 if lca_rank in {"species", "genus", "family"}:
                     ambiguous_siblings = True
+                elif lca_rank == "order" and (c1_score - c2_score) < 0.08 and min_species_confidence <= 0.75:
+                    ambiguous_siblings = True
 
     # Case A: Sibling ambiguity -> honestly roll up to genus/family uncertain
     if ambiguous_siblings and lca_common and lca_sci:
@@ -703,7 +721,12 @@ def classify_with_hierarchy(
     # Case B: Higher-rank rollup (genus / family / order / class)
     rank = eff_parsed.taxonomic_rank
     if rank in {"genus", "family", "order", "class", "phylum", "kingdom"}:
-        is_usable_rollup = eff_score >= min(DEFAULT_ROLLUP_CONFIDENCE_FLOOR, min_species_confidence)
+        rollup_floor = (
+            min(0.32, min_species_confidence)
+            if (min_species_confidence <= 0.75 and not crop_severe_degradation)
+            else min(DEFAULT_ROLLUP_CONFIDENCE_FLOOR, min_species_confidence)
+        )
+        is_usable_rollup = eff_score >= rollup_floor
         if not is_usable_rollup:
             return HierarchicalClassificationDecision(
                 species_label="Unknown Animal" if crop_severe_degradation else "Unknown / Needs Review",
@@ -769,12 +792,22 @@ def classify_with_hierarchy(
         # Check if parent genus has strong combined support across competing wildlife candidates
         # (only under normal thresholds when there is no single clear dominant species)
         c2_cand_score = specific_species_cands[1][1] if len(specific_species_cands) >= 2 else 0.0
+        c2_diff_clade = False
+        if len(specific_species_cands) >= 2:
+            p1_ord = (eff_parsed.order_name or "").lower()
+            p2_ord = (specific_species_cands[1][2].order_name or "").lower()
+            c2_diff_clade = bool(p1_ord and p2_ord and p1_ord != p2_ord)
+        margin_clear = (
+            (eff_score - c2_cand_score) >= sibling_ambiguity_margin
+            or c2_cand_score < 0.18
+            or (c2_diff_clade and (eff_score - c2_cand_score) >= 0.08)
+        )
         clear_single_winner = (
             min_species_confidence <= 0.75
             and not crop_severe_degradation
-            and eff_score >= 0.36
-            and effective_cal >= 0.32
-            and ((eff_score - c2_cand_score) >= sibling_ambiguity_margin or c2_cand_score < 0.18)
+            and eff_score >= 0.30
+            and effective_cal >= 0.27
+            and margin_clear
         )
         if clear_single_winner:
             return HierarchicalClassificationDecision(
@@ -1166,7 +1199,7 @@ def aggregate_track_taxonomy(
                 c_entry["conf_weighted_sum"] += c_sc * ev_w
                 c_entry["raw_weighted_sum"] += c_sc * ev_w
                 c_entry["max_conf"] = max(c_entry["max_conf"], c_sc)
-                if is_usable_obs and c_sc >= 0.45:
+                if is_usable_obs and c_sc >= 0.30:
                     c_entry["usable_frames"] += 1
                 if crop_q >= 0.55 and sharp_factor >= 0.70 and c_sc >= 0.50:
                     c_entry["non_review_weight"] += ev_w
@@ -1248,10 +1281,14 @@ def aggregate_track_taxonomy(
         )
         top_bucket_rank = specific_buckets[0]["taxonomic_rank"] if specific_buckets else "unknown"
         top_bucket_non_rev = specific_buckets[0]["non_review_weight"] if specific_buckets else 0.0
-        if top_bucket_rank in {"genus", "family", "order", "class", "unknown"}:
-            if p_margin_ok and (p_top["max_conf"] >= 0.42 or p_top_mean >= 0.40):
+        top_bucket_is_unknown_lbl = (
+            not specific_buckets
+            or "unknown" in str(specific_buckets[0].get("species_label") or "").lower()
+        )
+        if top_bucket_rank in {"genus", "family", "order", "class", "unknown"} or top_bucket_is_unknown_lbl:
+            if p_margin_ok and (p_top["max_conf"] >= 0.32 or p_top_mean >= 0.30):
                 use_pooled_species = True
-        elif top_bucket_non_rev <= 1e-6 and p_top["usable_frames"] >= 2 and p_margin_ok and p_top_mean >= 0.44:
+        elif top_bucket_non_rev <= 1e-6 and p_top["usable_frames"] >= 2 and p_margin_ok and p_top_mean >= 0.32:
             use_pooled_species = True
 
     active_buckets = pooled_candidates_sorted if use_pooled_species else specific_buckets
@@ -1413,7 +1450,7 @@ def aggregate_track_taxonomy(
         # Medium confidence: preserve best supported species with explicit uncertainty flag
         status = CLASSIFICATION_STATUS_NEEDS_REVIEW
         tier = CONFIDENCE_TIER_MEDIUM
-    elif rank_top in {"species", "subspecies"} and cal_track_conf >= 0.34 and avg_q >= 0.40:
+    elif rank_top in {"species", "subspecies"} and cal_track_conf >= 0.27 and avg_q >= 0.40:
         # Low confidence but usable visual crop & consistent candidate: preserve candidate label + review flag
         status = CLASSIFICATION_STATUS_NEEDS_REVIEW
         tier = CONFIDENCE_TIER_LOW
@@ -1433,7 +1470,7 @@ def aggregate_track_taxonomy(
     elif rank_top in {"species", "subspecies"} and (
         not needs_rev
         or tier in {CONFIDENCE_TIER_HIGH, CONFIDENCE_TIER_MEDIUM}
-        or (cal_track_conf >= 0.34 and avg_q >= 0.40)
+        or (cal_track_conf >= 0.27 and avg_q >= 0.40)
     ):
         display_lbl = top["species_label"] or "Unknown / Needs Review"
         common_out = top["common_name"]

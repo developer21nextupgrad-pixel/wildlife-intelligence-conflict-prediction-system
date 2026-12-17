@@ -335,6 +335,145 @@ class GlobalRegressionTests(unittest.TestCase):
         self.assertEqual(tracks_summary[0]["best_frame_index"], 1)
         self.assertEqual(species_summary[0]["species_label"], "Tiger")
 
+    def test_secondary_scale_sharp_animal_avoids_false_severe_degradation_and_33pct_collapse(self) -> None:
+        # Secondary animal in wide 1280x720 video: 56x72px (~0.0044 area) near frame edge, optically sharp.
+        secondary_crop = evaluate_crop_quality(
+            xmin=0.006,
+            ymin=0.28,
+            width=0.044,
+            height=0.10,
+            image_width=1280,
+            image_height=720,
+            blur_score=84.0,
+            brightness_mean=108.0,
+            contrast_std=32.0,
+        )
+        self.assertTrue(secondary_crop.is_low_resolution)
+        self.assertGreaterEqual(secondary_crop.quality_score, 0.55)
+
+        # Multi-view pooling where 1 augmented view returned blank/generic only and primary was partial,
+        # while context_padded and square_context recovered valid wildlife signal.
+        blank_7p = "f2efdae9-efb8-48fb-8a91-eccf79ab4ffb;blank;;;;;blank"
+        pooled = pool_multiview_candidate_distributions(
+            [
+                ("primary", 1.0, [(blank_7p, 0.44), (WILD_BOAR_7P, 0.34), (PEAFOWL_7P, 0.21)]),
+                ("context_padded", 0.92, [(WILD_BOAR_7P, 0.43), (PEAFOWL_7P, 0.14)]),
+                ("square_context", 0.88, [(WILD_BOAR_7P, 0.45), (PEAFOWL_7P, 0.12)]),
+                ("detail_enhanced", 0.80, [(blank_7p, 0.88), (ANIMAL_7P, 0.08)]),
+            ]
+        )
+        self.assertEqual(len(pooled.views_used), 4)
+        self.assertIsNotNone(pooled.top_score)
+        self.assertGreaterEqual(pooled.top_score or 0.0, 0.38)
+        self.assertLessEqual(pooled.top_score or 1.0, 0.45)
+
+        dec = classify_with_hierarchy(
+            detector_confidence=0.86,
+            ensemble_raw_label=ANIMAL_7P,
+            ensemble_score=0.35,
+            prediction_source="classifier+multiview",
+            raw_candidates=pooled.candidates,
+            crop_quality=secondary_crop,
+        )
+        self.assertEqual(dec.species_label, "Wild Boar")
+        self.assertEqual(dec.scientific_name, "Sus scrofa")
+        self.assertTrue(dec.needs_review)
+        self.assertEqual(dec.confidence_tier, CONFIDENCE_TIER_LOW)
+
+    def test_track_consensus_recovers_low_conf_species_when_frames_dropped_to_unknown_33pct(self) -> None:
+        # Simulate 4 frames whose per-frame labels became Unknown / Needs Review ~33%
+        # while consistent top_candidates show Sambar at 0.35..0.38 over minor runner-up.
+        obs = [
+            TrackClassificationObservation(
+                frame_index=i,
+                timestamp_seconds=i * 0.5,
+                species_label="Unknown / Needs Review",
+                common_name=None,
+                scientific_name=None,
+                taxonomic_rank="unknown",
+                detector_confidence=0.82,
+                classification_confidence=0.33,
+                species_confidence=0.33,
+                raw_confidence=0.36,
+                calibrated_confidence=0.33,
+                crop_quality_score=0.62,
+                blur_score=78.0,
+                needs_review=True,
+                top_candidates=(
+                    {
+                        "taxonomy_raw": SAMBAR_7P,
+                        "species_label": "Sambar",
+                        "scientific_name": "Rusa unicolor",
+                        "taxonomic_rank": "species",
+                        "confidence": 0.36 + (i % 2) * 0.02,
+                    },
+                    {
+                        "taxonomy_raw": PEAFOWL_7P,
+                        "species_label": "Indian Peafowl",
+                        "scientific_name": "Pavo cristatus",
+                        "taxonomic_rank": "species",
+                        "confidence": 0.11,
+                    },
+                ),
+            )
+            for i in range(4)
+        ]
+        cons = aggregate_track_taxonomy(obs)
+        self.assertEqual(cons.species_label, "Sambar")
+        self.assertEqual(cons.scientific_name, "Rusa unicolor")
+        self.assertEqual(cons.taxonomic_rank, "species")
+        self.assertEqual(cons.classification_status, CLASSIFICATION_STATUS_NEEDS_REVIEW)
+        self.assertEqual(cons.confidence_tier, CONFIDENCE_TIER_LOW)
+        self.assertTrue(cons.needs_review)
+
+    def test_track_preserves_usable_species_at_33pct_and_rejects_unreadable_crops(self) -> None:
+        usable_low_obs = [
+            TrackClassificationObservation(
+                frame_index=i,
+                timestamp_seconds=i * 0.5,
+                species_label="Wild Boar",
+                common_name="Wild Boar",
+                scientific_name="Sus scrofa",
+                taxonomic_rank="species",
+                detector_confidence=0.84,
+                classification_confidence=0.33,
+                species_confidence=0.33,
+                raw_confidence=0.35,
+                calibrated_confidence=0.33,
+                crop_quality_score=0.64,
+                blur_score=80.0,
+                needs_review=True,
+            )
+            for i in range(3)
+        ]
+        cons_usable = aggregate_track_taxonomy(usable_low_obs)
+        self.assertEqual(cons_usable.species_label, "Wild Boar")
+        self.assertEqual(cons_usable.confidence_tier, CONFIDENCE_TIER_LOW)
+        self.assertTrue(cons_usable.needs_review)
+
+        unreadable_obs = [
+            TrackClassificationObservation(
+                frame_index=i,
+                timestamp_seconds=i * 0.5,
+                species_label="Unknown Animal",
+                common_name=None,
+                scientific_name=None,
+                taxonomic_rank="unknown",
+                detector_confidence=0.62,
+                classification_confidence=0.20,
+                species_confidence=0.20,
+                crop_quality_score=0.25,
+                blur_score=8.0,
+                needs_review=True,
+            )
+            for i in range(3)
+        ]
+        cons_unreadable = aggregate_track_taxonomy(unreadable_obs)
+        self.assertEqual(cons_unreadable.species_label, "Unknown Animal")
+        self.assertEqual(cons_unreadable.confidence_tier, CONFIDENCE_TIER_INSUFFICIENT)
+        self.assertEqual(cons_unreadable.classification_status, CLASSIFICATION_STATUS_UNKNOWN)
+
+
 
 def _legacy_baseline_classify(
     *,

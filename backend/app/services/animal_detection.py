@@ -131,7 +131,9 @@ def _measure_crop_quality_pil(
     contrast_std: float | None = None
     if x1 > x0 and y1 > y0:
         crop = pil_image.crop((x0, y0, x1, y1)).convert("L")
-        sample = crop.resize((96, 96)) if (crop.width > 96 or crop.height > 96) else crop
+        sample = crop.copy()
+        if sample.width > 160 or sample.height > 160:
+            sample.thumbnail((160, 160), Image.Resampling.BILINEAR)
         stat = ImageStat.Stat(sample)
         brightness_mean = float(stat.mean[0]) if stat.mean else None
         contrast_std = float(stat.stddev[0]) if stat.stddev else None
@@ -229,10 +231,14 @@ def prepare_multiview_crops(
     views: list[tuple[str, float, Image.Image, tuple[float, float, float, float]]] = [
         ("context_padded", 0.92, pil_image, padded_bbox),
     ]
-    if crop_quality is not None and (crop_quality.aspect_ratio >= 1.75 or crop_quality.edge_clipped):
+    if crop_quality is not None and (
+        crop_quality.aspect_ratio >= 1.40
+        or crop_quality.edge_clipped
+        or crop_quality.area_ratio < 0.035
+    ):
         sq_bbox = _compute_square_context_bbox(raw_tuple)
         if sq_bbox != padded_bbox:
-            views.append(("square_context", 0.86, pil_image, sq_bbox))
+            views.append(("square_context", 0.88, pil_image, sq_bbox))
 
     px0 = max(0, int(round(padded_bbox[0] * width)))
     py0 = max(0, int(round(padded_bbox[1] * height)))
@@ -258,6 +264,7 @@ def prepare_multiview_crops(
         elif crop_quality is not None and (
             crop_quality.is_blurry
             or crop_quality.is_low_resolution
+            or crop_quality.area_ratio < 0.035
             or (crop_quality.contrast_std is not None and crop_quality.contrast_std < 32.0)
         ):
             sharpened = ImageOps.autocontrast(padded_crop, cutoff=1).filter(
@@ -305,6 +312,8 @@ def should_run_multiview_inference(
         or crop_quality.is_blurry
         or crop_quality.edge_clipped
         or crop_quality.is_low_resolution
+        or crop_quality.area_ratio < 0.035
+        or min(crop_quality.crop_width, crop_quality.crop_height) < 120
         or crop_quality.quality_score < 0.82
         or (crop_quality.contrast_std is not None and crop_quality.contrast_std < 30.0)
     ):
@@ -541,7 +550,7 @@ class AnimalDetectionPipeline:
                 )
                 bboxes = [BBox(*accepted_raw[idx]["bbox"]) for idx in indices]
                 crops = self._classifier.preprocess(pil_image, bboxes=bboxes)
-                raw_classifier_pred = self._classifier.predict(image_key, crops, num_classes=5)
+                raw_classifier_pred = self._classifier.predict(image_key, crops, num_classes=15)
                 classifier_result = build_classifier_result(
                     raw_classifier_pred,
                     accepted_raw,
@@ -564,18 +573,27 @@ class AnimalDetectionPipeline:
                             "admin1_region": resolved_admin1,
                         }
                     },
-                    max_classifications_per_detection=5,
+                    max_classifications_per_detection=15,
                 )
 
                 ensembled = ensembled_list[0] if ensembled_list else {"detections": accepted_raw}
                 ensembled_detections = ensembled.get("detections") or []
 
-                # Multi-view crop disambiguation inside torch.inference_mode + _infer_lock
-                # Only triggers for ambiguous, Canidae-rollup, or low-light/blurry animal detections.
+                # Multi-view crop disambiguation inside torch.inference_mode + _infer_lock.
+                # Prioritize uncertain/rolled-up/secondary-scale detections first within the budget
+                # so clear foreground animals never starve ambiguous background detections.
                 multiview_candidates_by_idx: dict[int, tuple[list[tuple[str, float]], list[str]]] = {}
                 if self.multiview_enabled and not whole_image_mode and self.multiview_max_crops_per_frame > 0:
                     multiview_budget = self.multiview_max_crops_per_frame
-                    for det_i, det in enumerate(ensembled_detections):
+                    prioritized_indices = sorted(
+                        range(len(ensembled_detections)),
+                        key=lambda i: float(
+                            ((ensembled_detections[i].get("processed_classification") or {}).get("score"))
+                            or 0.0
+                        ),
+                    )
+                    for det_i in prioritized_indices:
+                        det = ensembled_detections[det_i]
                         if multiview_budget <= 0:
                             break
                         cat_raw = str(det.get("label") or "animal").lower()
@@ -629,7 +647,7 @@ class AnimalDetectionPipeline:
                                 v_crops = self._classifier.preprocess(
                                     view_img, bboxes=[BBox(*view_bbox)]
                                 )
-                                raw_v_pred = self._classifier.predict(v_key, v_crops, num_classes=5)
+                                raw_v_pred = self._classifier.predict(v_key, v_crops, num_classes=15)
                                 v_cls_res = build_classifier_result(
                                     raw_v_pred, single_det, [0], False
                                 )
@@ -645,7 +663,7 @@ class AnimalDetectionPipeline:
                                             "admin1_region": resolved_admin1,
                                         }
                                     },
-                                    max_classifications_per_detection=5,
+                                    max_classifications_per_detection=15,
                                 )
                                 v_det = (
                                     (v_ens_list[0].get("detections") or [{}])[0]

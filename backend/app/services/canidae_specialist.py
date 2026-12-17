@@ -107,16 +107,16 @@ def pool_multiview_candidate_distributions(
     views_used: list[str] = []
     taxon_stats: dict[str, dict[str, Any]] = {}
     view_winners: list[str] = []
-    total_view_weight = 0.0
+    effective_view_weight = 0.0
 
     for view_name, raw_weight, cand_list in view_outputs:
         w = max(0.05, float(raw_weight))
         views_used.append(view_name)
-        total_view_weight += w
 
         per_view_best_key: str | None = None
         per_view_best_score = -1.0
         seen_keys_in_view: set[str] = set()
+        saw_wildlife_in_view = False
 
         for raw_lbl, raw_sc in cand_list:
             if not raw_lbl:
@@ -132,6 +132,7 @@ def pool_multiview_candidate_distributions(
             if canon_key in seen_keys_in_view:
                 continue
             seen_keys_in_view.add(canon_key)
+            saw_wildlife_in_view = True
 
             entry = taxon_stats.get(canon_key)
             if entry is None:
@@ -159,10 +160,12 @@ def pool_multiview_candidate_distributions(
                 per_view_best_score = sc
                 per_view_best_key = canon_key
 
+        if saw_wildlife_in_view:
+            effective_view_weight += w
         if per_view_best_key is not None:
             view_winners.append(per_view_best_key)
 
-    if not taxon_stats or total_view_weight <= 1e-9:
+    if not taxon_stats or effective_view_weight <= 1e-9:
         return MultiViewCandidatePoolResult(
             candidates=[],
             views_used=tuple(views_used),
@@ -173,16 +176,16 @@ def pool_multiview_candidate_distributions(
         )
 
     pooled_items: list[tuple[str, float, str]] = []
-    # Treat unseen views as small floor prob (0.01) for fair cross-view geometric penalty
-    floor_log = math.log(0.01)
+    # Treat unseen wildlife views as small floor prob (0.025) so top-K truncation does not crash valid species
+    floor_log = math.log(0.025)
     for canon_key, entry in taxon_stats.items():
-        arith_mean = entry["weighted_sum"] / total_view_weight
-        missing_w = max(0.0, total_view_weight - entry["weight_seen"])
-        geo_log = (entry["log_weighted_sum"] + missing_w * floor_log) / total_view_weight
+        arith_mean = entry["weighted_sum"] / effective_view_weight
+        missing_w = max(0.0, effective_view_weight - entry["weight_seen"])
+        geo_log = (entry["log_weighted_sum"] + missing_w * floor_log) / effective_view_weight
         geo_mean = math.exp(geo_log)
-        # Blend 70% arithmetic + 30% geometric mean: rewards candidates supported across views,
+        # Blend 78% arithmetic + 22% geometric mean: rewards candidates supported across views,
         # never exceeding the observed max score across views.
-        blended = min(entry["max_score"], 0.70 * arith_mean + 0.30 * geo_mean)
+        blended = min(entry["max_score"], 0.78 * arith_mean + 0.22 * geo_mean)
         # Prefer species/subspecies over higher-rank rollup if scores are indistinguishable
         pooled_items.append((entry["raw_label"], round(max(0.0, min(1.0, blended)), 4), canon_key))
 
