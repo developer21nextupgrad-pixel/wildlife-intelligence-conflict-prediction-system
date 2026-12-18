@@ -45,6 +45,10 @@ from app.services.animal_detection import AnimalDetectionPipeline, get_animal_de
 from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
 from app.services.reid_service import ResolvedIdentityOutcome, resolve_animal_identity
 from app.services.storage import ObjectStorageBackend, get_storage_backend
+from app.services.video_consensus_helpers import (
+    reconcile_event_fields_with_track_consensus,
+    resolve_track_reid_species_fields,
+)
 from app.services.video_job_lifecycle import (
     ActiveVideoJobRegistry,
     DEFAULT_MIN_RENDERED_VIDEO_BYTES,
@@ -1224,16 +1228,15 @@ def process_video_detection_job(
                             continue
                         _score, crop_img, _best_fidx, best_ts = crop_entry
                         try:
+                            reid_species_label, reid_scientific_name = resolve_track_reid_species_fields(
+                                track
+                            )
                             outcome = resolve_animal_identity(
                                 reid_db,
                                 source_type="video",
                                 crop_image=crop_img,
-                                species_label=str(
-                                    track.get("common_name")
-                                    or track.get("species_label")
-                                    or "Unknown Wildlife"
-                                ),
-                                scientific_name=track.get("scientific_name"),
+                                species_label=reid_species_label,
+                                scientific_name=reid_scientific_name,
                                 needs_review=bool(track.get("needs_review")),
                                 observed_at=base_observed_at + timedelta(seconds=float(best_ts)),
                                 storage=store,
@@ -1296,31 +1299,44 @@ def process_video_detection_job(
         for ev in all_events:
             summary_t = track_consensus_map.get(ev.track_id)
             if summary_t is not None:
+                rec = reconcile_event_fields_with_track_consensus(
+                    ev_species_confidence=ev.species_confidence,
+                    ev_classification_confidence=ev.classification_confidence,
+                    ev_needs_review=ev.needs_review,
+                    ev_taxonomic_rank=ev.taxonomic_rank,
+                    ev_classification_status=ev.classification_status,
+                    ev_taxonomy_id=ev.taxonomy_id,
+                    ev_taxonomic_hierarchy=ev.taxonomic_hierarchy,
+                    ev_original_prediction=ev.original_prediction,
+                    ev_uncertainty_reason=ev.uncertainty_reason,
+                    ev_raw_confidence=ev.raw_confidence,
+                    ev_calibrated_confidence=ev.calibrated_confidence,
+                    ev_confidence_tier=ev.confidence_tier,
+                    summary_t=summary_t,
+                )
                 updated_ev = TrackedDetectionEvent(
                     track_id=ev.track_id,
                     frame_index=ev.frame_index,
                     timestamp_seconds=ev.timestamp_seconds,
                     category=ev.category,
-                    species_label=str(summary_t["species_label"]),
-                    common_name=summary_t.get("common_name"),
-                    scientific_name=summary_t.get("scientific_name"),
+                    species_label=rec["species_label"],
+                    common_name=rec["common_name"],
+                    scientific_name=rec["scientific_name"],
                     detector_confidence=ev.detector_confidence,
-                    species_confidence=ev.species_confidence,
-                    needs_review=bool(summary_t.get("needs_review", ev.needs_review)),
+                    species_confidence=rec["species_confidence"],
+                    needs_review=rec["needs_review"],
                     bbox=ev.bbox,
                     is_track_first_seen=ev.is_track_first_seen,
-                    classification_confidence=ev.classification_confidence,
-                    taxonomic_rank=summary_t.get("taxonomic_rank") or ev.taxonomic_rank,
-                    classification_status=summary_t.get("classification_status") or ev.classification_status,
-                    taxonomy_id=summary_t.get("taxonomy_id") or ev.taxonomy_id,
-                    taxonomic_hierarchy=summary_t.get("taxonomic_hierarchy") or ev.taxonomic_hierarchy,
-                    original_prediction=summary_t.get("original_prediction") or ev.original_prediction,
-                    uncertainty_reason=summary_t.get("uncertainty_reason") or ev.uncertainty_reason,
-                    raw_confidence=summary_t.get("raw_confidence", ev.raw_confidence),
-                    calibrated_confidence=summary_t.get(
-                        "calibrated_confidence", ev.calibrated_confidence
-                    ),
-                    confidence_tier=summary_t.get("confidence_tier") or ev.confidence_tier,
+                    classification_confidence=rec["classification_confidence"],
+                    taxonomic_rank=rec["taxonomic_rank"],
+                    classification_status=rec["classification_status"],
+                    taxonomy_id=rec["taxonomy_id"],
+                    taxonomic_hierarchy=rec["taxonomic_hierarchy"],
+                    original_prediction=rec["original_prediction"],
+                    uncertainty_reason=rec["uncertainty_reason"],
+                    raw_confidence=rec["raw_confidence"],
+                    calibrated_confidence=rec["calibrated_confidence"],
+                    confidence_tier=rec["confidence_tier"],
                 )
             else:
                 updated_ev = ev

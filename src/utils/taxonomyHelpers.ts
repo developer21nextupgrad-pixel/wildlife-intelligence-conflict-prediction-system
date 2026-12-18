@@ -176,6 +176,76 @@ export function formatSeparatedConfidences(
   };
 }
 
+const UNCERTAINTY_REASON_LABELS: Record<string, string> = {
+  insufficient_visual_evidence:
+    'Insufficient visual detail in crop (low resolution, heavy blur, or occlusion).',
+  all_frames_unknown:
+    'All sampled frames failed to reach minimum confidence for any species.',
+  classifier_score_missing:
+    'Classifier did not return a confidence score for this animal crop.',
+  missing_classifier_score:
+    'Classifier did not return a confidence score for this animal crop.',
+  generic_or_blank_prediction:
+    'Classifier returned only a generic animal label without a reliable species match.',
+  below_min_species_confidence:
+    'Top species score fell below the required confidence threshold.',
+  low_confidence_species_uncertain:
+    'Low classifier confidence for species-level confirmation; manual review recommended.',
+  low_confidence_species_rolled_up_to_genus:
+    'Low species confidence; safely rolled up to genus level.',
+  low_confidence_higher_rank_prediction:
+    'Low classifier confidence on a higher-rank taxonomy prediction.',
+  medium_confidence_track_uncertain:
+    'Track shows moderate classifier confidence; verify species label visually.',
+  low_confidence_track_uncertain:
+    'Track has low classifier confidence across sampled frames; manual review required.',
+  majority_frames_flagged_needs_review:
+    'Majority of sampled frames in this track were flagged for manual review.',
+  no_observations:
+    'No valid frame observations were recorded for this track.',
+};
+
+function humanizeUncertaintyReason(rawReason: string): string {
+  const trimmed = rawReason.trim();
+  const normalized = trimmed.toLowerCase();
+  if (UNCERTAINTY_REASON_LABELS[normalized]) {
+    return UNCERTAINTY_REASON_LABELS[normalized];
+  }
+  const rollupPatterns: Array<[RegExp, (rank: string) => string]> = [
+    [
+      /^track_conflicting_frames_rolled_up_to_([a-z]+)$/,
+      (rank) => `Competing frame predictions within track were safely rolled up to ${rank} level.`,
+    ],
+    [
+      /^track_rolled_up_to_([a-z]+)$/,
+      (rank) => `Track consensus could not confirm species and rolled up to ${rank} level.`,
+    ],
+    [
+      /^generic_ensemble_rolled_up_to_([a-z]+)$/,
+      (rank) => `Generic ensemble output was rolled up to the common ${rank} ancestor.`,
+    ],
+    [
+      /^taxonomy_rolled_up_to_([a-z]+)$/,
+      (rank) => `Ambiguous species candidates were safely rolled up to ${rank} level.`,
+    ],
+    [
+      /^competing_.*_rolled_up_to_([a-z]+)$/,
+      (rank) => `Competing species candidates were safely rolled up to ${rank} level.`,
+    ],
+  ];
+  for (const [pattern, formatter] of rollupPatterns) {
+    const match = normalized.match(pattern);
+    if (match?.[1]) {
+      return formatter(match[1]);
+    }
+  }
+  if (/^[a-z0-9_]+$/.test(trimmed)) {
+    const words = trimmed.replace(/_/g, ' ');
+    return words.charAt(0).toUpperCase() + words.slice(1) + '.';
+  }
+  return trimmed;
+}
+
 export function formatUncertaintyReason(
   reason?: string | null,
   originalPrediction?: string | null,
@@ -183,7 +253,7 @@ export function formatUncertaintyReason(
 ): string | null {
   const parts: string[] = [];
   if (reason && reason.trim()) {
-    parts.push(reason.trim());
+    parts.push(humanizeUncertaintyReason(reason));
   }
   if (originalPrediction && originalPrediction.trim()) {
     const confStr =

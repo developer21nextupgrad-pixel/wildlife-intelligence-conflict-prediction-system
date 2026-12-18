@@ -49,6 +49,14 @@ test('formatUncertaintyReason combines reason and preserved original prediction'
   );
   assert.ok(msg?.includes('Close margin between sibling Canis species'));
   assert.ok(msg?.includes('Gray Wolf (52.0%)'));
+
+  const coded = formatUncertaintyReason('medium_confidence_track_uncertain', 'Red Fox', null);
+  assert.ok(coded && !coded.includes('medium_confidence_track_uncertain'));
+  assert.match(coded, /moderate classifier confidence/i);
+  assert.ok(coded.includes('Top raw candidate: Red Fox'));
+
+  const rolled = formatUncertaintyReason('track_conflicting_frames_rolled_up_to_genus', null, null);
+  assert.match(rolled ?? '', /rolled up to genus level/i);
 });
 
 test('normalizeUniversalTaxonFamilyKey keeps distinct species isolated while matching synonyms', () => {
