@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -217,6 +218,34 @@ class FfmpegSafetyAndSubprocessControlTests(unittest.TestCase):
         script = base / name
         script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
         script.chmod(0o755)
+        fake_scripts = getattr(self, "_fake_ffmpeg_scripts", None)
+        if fake_scripts is None:
+            fake_scripts = {}
+            self._fake_ffmpeg_scripts = fake_scripts
+
+            def build_test_command(
+                ffmpeg_bin: str,
+                input_path: Path,
+                output_path: Path,
+                **kwargs: object,
+            ) -> list[str]:
+                fake_script = fake_scripts.get(str(ffmpeg_bin))
+                if fake_script is None:
+                    return build_ffmpeg_transcode_command(
+                        ffmpeg_bin,
+                        input_path,
+                        output_path,
+                        **kwargs,
+                    )
+                return [sys.executable, str(fake_script), str(output_path)]
+
+            command_patcher = patch(
+                "app.services.video_job_lifecycle.build_ffmpeg_transcode_command",
+                side_effect=build_test_command,
+            )
+            command_patcher.start()
+            self.addCleanup(command_patcher.stop)
+        fake_scripts[str(script)] = script
         return script
 
     def test_ffmpeg_success_default_and_none_min_output_bytes(self) -> None:

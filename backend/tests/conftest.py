@@ -164,7 +164,10 @@ def test_engine():
             finally:
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
     else:
-        Base.metadata.drop_all(bind=engine)
+        with engine.begin() as conn:
+            for table in reversed(Base.metadata.sorted_tables):
+                quoted_name = conn.dialect.identifier_preparer.quote(table.name)
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {quoted_name} CASCADE")
     engine.dispose()
 
 

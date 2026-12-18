@@ -30,6 +30,7 @@ from app.core.security import create_access_token
 from app.main import create_application
 from app.models.video_detection import VideoDetectionJob
 from app.services.storage import LocalFilesystemStorageBackend, get_storage_backend
+from app.services import video_job_lifecycle
 from app.services.video_detection import (
     VideoDetectionWorkerManager,
     process_video_detection_job,
@@ -250,6 +251,26 @@ def _wait_for_status(
     raise AssertionError(f"Timed out waiting for {target_statuses}; last={last_body}")
 
 
+def _patch_fake_ffmpeg_command_builder(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_builder = video_job_lifecycle.build_ffmpeg_transcode_command
+
+    def _build_test_command(
+        ffmpeg_bin: str,
+        input_path: Path,
+        output_path: Path,
+        **kwargs,
+    ) -> list[str]:
+        if Path(ffmpeg_bin).suffix.lower() == ".py":
+            return [sys.executable, str(ffmpeg_bin), str(output_path)]
+        return real_builder(ffmpeg_bin, input_path, output_path, **kwargs)
+
+    monkeypatch.setattr(
+        video_job_lifecycle,
+        "build_ffmpeg_transcode_command",
+        _build_test_command,
+    )
+
+
 # 1. Cancelling a queued job
 def test_01_cancel_queued_job_immediately(lifecycle_env) -> None:
     env = lifecycle_env
@@ -326,6 +347,7 @@ def test_02_cancel_processing_job_during_detection(lifecycle_env) -> None:
 def test_03_cancel_during_rendering_terminates_ffmpeg_and_cleans_temp(
     lifecycle_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _patch_fake_ffmpeg_command_builder(monkeypatch)
     env = lifecycle_env
     headers = _auth_headers(env["settings"], role="operator")
     mp4 = _create_synthetic_mp4(env["tmp_path"], filename="render_cancel.mp4", num_frames=12)
@@ -766,6 +788,7 @@ def test_20_e2e_portrait_video_completes_and_migration_0015_safe(lifecycle_env, 
 def test_21_e2e_mocked_ffmpeg_transcode_validation_and_cancellation_cleanup(
     lifecycle_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _patch_fake_ffmpeg_command_builder(monkeypatch)
     env = lifecycle_env
     headers = _auth_headers(env["settings"], role="operator")
     mp4 = _create_synthetic_mp4(env["tmp_path"], filename="ffmpeg_e2e.mp4", num_frames=12)
@@ -871,4 +894,3 @@ def test_21_e2e_mocked_ffmpeg_transcode_validation_and_cancellation_cleanup(
         st_cancel = _wait_for_status(tc, cancel_id, headers, {"cancelled"}, timeout=10.0)
         assert st_cancel["status"] == "cancelled"
         assert st_cancel["processed_video_ready"] is False
-
