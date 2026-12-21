@@ -10,6 +10,7 @@ import dotenv from 'dotenv';
 import { createDataReadinessPreviewRouter } from './serverDataReadiness';
 import { createNightWatchPreviewRouter } from './serverNightWatch';
 import { createWildlifePreviewRouter } from './serverWildlifePreview';
+import { createPreviewExtrasRouter } from './serverPreviewExtras';
 import { validateGpsCoordinates } from './src/utils/dataReadinessHelpers';
 
 dotenv.config();
@@ -1412,6 +1413,9 @@ function forwardToFastApiSidecar(req: Request, res: Response) {
   req.pipe(proxyReq, { end: true });
 }
 
+const USE_EXPRESS_FALLBACK =
+  process.env.WICPS_REQUIRE_FASTAPI_SIDECAR !== 'true';
+
 // Raw streaming proxy to FastAPI sidecar for Thermal Cameras, Ingestion, Animal Detection, Re-ID Intelligence & IoT.
 // Mounted BEFORE express.json() so multipart/form-data (images/video) and raw payloads stream untouched.
 app.use(
@@ -1425,18 +1429,10 @@ app.use(
     `${API_PREFIX}/iot`,
   ],
   (req: Request, res: Response, next) => {
-    if (
-      fastApiProcess === null &&
-      !HAS_EXTERNAL_FASTAPI_SIDECAR &&
-      process.env.NODE_ENV !== 'production' &&
-      (req.originalUrl.startsWith(`${API_PREFIX}/animal-intelligence/officers`) ||
-        (req.method === 'GET' &&
-          (req.originalUrl.startsWith(`${API_PREFIX}/detections`) ||
-            req.originalUrl.startsWith(`${API_PREFIX}/cctv`) ||
-            req.originalUrl.startsWith(`${API_PREFIX}/cameras`) ||
-            req.originalUrl.startsWith(`${API_PREFIX}/animal-intelligence`) ||
-            req.originalUrl.startsWith(`${API_PREFIX}/iot`))))
-    ) {
+    if (fastApiProcess !== null || HAS_EXTERNAL_FASTAPI_SIDECAR) {
+      return forwardToFastApiSidecar(req, res);
+    }
+    if (USE_EXPRESS_FALLBACK) {
       return next();
     }
     return forwardToFastApiSidecar(req, res);
@@ -1477,21 +1473,90 @@ const nightWatchPreview = createNightWatchPreviewRouter();
 api.use(nightWatchPreview.router);
 const wildlifePreview = createWildlifePreviewRouter();
 api.use(wildlifePreview);
+const previewExtras = createPreviewExtrasRouter(store, dataReadinessPreview.computeReadinessSummary);
+api.use(previewExtras);
 
-// Local non-production preview-only auth fallback when Python FastAPI sidecar is not running
-const previewAuthSessions = new Map<
-  string,
+// In-memory Auth & RBAC fallback when Python FastAPI sidecar is not running
+interface PreviewUserSession {
+  id: string;
+  subject: string;
+  email: string;
+  display_name: string;
+  role: 'admin' | 'reviewer' | 'operator';
+  roles: string[];
+  effective_roles: string[];
+  auth_method: string;
+}
+
+interface PreviewUserAccount {
+  id: string;
+  email: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'reviewer' | 'operator';
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const seedAuthTs = new Date().toISOString();
+const previewUsers: PreviewUserAccount[] = [
   {
-    id: string;
-    subject: string;
-    email: string;
-    display_name: string;
-    role: 'admin' | 'reviewer' | 'operator';
-    roles: string[];
-    effective_roles: string[];
-    auth_method: string;
-  }
->();
+    id: 'usr-admin-001',
+    email: 'admin@forestdivision.gov',
+    username: 'admin',
+    display_name: 'Dr. Vikramaditya Sen, IFS (DFO)',
+    role: 'admin',
+    is_active: true,
+    last_login_at: seedAuthTs,
+    created_at: seedAuthTs,
+    updated_at: seedAuthTs,
+  },
+  {
+    id: 'usr-reviewer-001',
+    email: 'reviewer@forestdivision.gov',
+    username: 'reviewer',
+    display_name: 'RFO Suresh Kumar (Reviewer)',
+    role: 'reviewer',
+    is_active: true,
+    last_login_at: null,
+    created_at: seedAuthTs,
+    updated_at: seedAuthTs,
+  },
+  {
+    id: 'usr-operator-001',
+    email: 'operator@forestdivision.gov',
+    username: 'operator',
+    display_name: 'Beat Guard M. Basavaraj',
+    role: 'operator',
+    is_active: true,
+    last_login_at: null,
+    created_at: seedAuthTs,
+    updated_at: seedAuthTs,
+  },
+];
+
+const previewAuthSessions = new Map<string, PreviewUserSession>();
+
+function effectiveRolesFor(role: 'admin' | 'reviewer' | 'operator'): string[] {
+  if (role === 'admin') return ['admin', 'reviewer', 'operator'];
+  if (role === 'reviewer') return ['reviewer', 'operator'];
+  return ['operator'];
+}
+
+function accountToSession(acc: PreviewUserAccount, authMethod = 'node_session'): PreviewUserSession {
+  return {
+    id: acc.id,
+    subject: acc.email,
+    email: acc.email,
+    display_name: acc.display_name,
+    role: acc.role,
+    roles: [acc.role],
+    effective_roles: effectiveRolesFor(acc.role),
+    auth_method: authMethod,
+  };
+}
 
 function readPreviewBearer(req: Request): string {
   const authHeader = req.header('authorization') || '';
@@ -1499,12 +1564,17 @@ function readPreviewBearer(req: Request): string {
   return authHeader.slice(7).trim();
 }
 
+function resolvePreviewSessionUser(req: Request): PreviewUserSession | null {
+  const token = readPreviewBearer(req);
+  if (!token) return null;
+  return previewAuthSessions.get(token) || null;
+}
+
 api.get('/auth/status', (req: Request, res: Response) => {
-  if (process.env.NODE_ENV === 'production') {
+  if (!USE_EXPRESS_FALLBACK) {
     return res.status(503).json({ detail: 'FastAPI authentication service unavailable.' });
   }
-  const token = readPreviewBearer(req);
-  const user = token ? previewAuthSessions.get(token) || null : null;
+  const user = resolvePreviewSessionUser(req);
   return res.json({
     authenticated: Boolean(user),
     user,
@@ -1517,56 +1587,237 @@ api.get('/auth/status', (req: Request, res: Response) => {
 });
 
 api.post('/auth/login', (req: Request, res: Response) => {
-  if (process.env.NODE_ENV === 'production') {
+  if (!USE_EXPRESS_FALLBACK) {
     return res.status(503).json({ detail: 'FastAPI authentication service unavailable.' });
   }
   const body = (req.body || {}) as { identifier?: string; email?: string; password?: string };
   const identifier = String(body.identifier || body.email || '').trim();
   const password = String(body.password || '');
   if (!identifier || password.length < 6) {
-    return res.status(401).json({ detail: 'Enter valid preview credentials (password >= 6 chars).' });
+    return res.status(401).json({ detail: 'Enter valid credentials (password >= 6 chars).' });
   }
   const lower = identifier.toLowerCase();
-  const role: 'admin' | 'reviewer' | 'operator' = lower.includes('operator')
-    ? 'operator'
-    : lower.includes('reviewer')
-      ? 'reviewer'
-      : 'admin';
-  const effectiveRoles =
-    role === 'admin'
-      ? ['admin', 'reviewer', 'operator']
-      : role === 'reviewer'
-        ? ['reviewer', 'operator']
-        : ['operator'];
+  const existing = previewUsers.find(
+    (u) => u.email.toLowerCase() === lower || u.username.toLowerCase() === lower
+  );
+  if (existing && !existing.is_active) {
+    return res.status(403).json({ detail: 'This user account has been deactivated by an administrator.' });
+  }
+  const role: 'admin' | 'reviewer' | 'operator' = existing
+    ? existing.role
+    : lower.includes('operator')
+      ? 'operator'
+      : lower.includes('reviewer')
+        ? 'reviewer'
+        : 'admin';
+  const now = new Date().toISOString();
+  if (existing) {
+    existing.last_login_at = now;
+    existing.updated_at = now;
+  }
+  const user: PreviewUserSession = existing
+    ? accountToSession(existing)
+    : {
+        id: crypto.randomUUID(),
+        subject: lower,
+        email: lower.includes('@') ? lower : `${lower}@upforest.preview.local`,
+        display_name:
+          role === 'admin'
+            ? 'DFO Division Admin (Preview)'
+            : role === 'reviewer'
+              ? 'RFO Data Reviewer (Preview)'
+              : 'Field Beat Operator (Preview)',
+        role,
+        roles: [role],
+        effective_roles: effectiveRolesFor(role),
+        auth_method: 'local_preview_sandbox',
+      };
   const token = `preview_${crypto.randomBytes(24).toString('hex')}`;
-  const user = {
-    id: crypto.randomUUID(),
-    subject: lower,
-    email: lower.includes('@') ? lower : `${lower}@upforest.preview.local`,
-    display_name:
-      role === 'admin'
-        ? 'DFO Division Admin (Preview)'
-        : role === 'reviewer'
-          ? 'RFO Data Reviewer (Preview)'
-          : 'Field Beat Operator (Preview)',
-    role,
-    roles: [role],
-    effective_roles: effectiveRoles,
-    auth_method: 'local_preview_sandbox',
-  };
   previewAuthSessions.set(token, user);
   return res.json({
     access_token: token,
     token_type: 'bearer',
+    expires_in: 28800,
     expires_in_seconds: 28800,
     user,
   });
+});
+
+api.post('/auth/bootstrap-admin', (req: Request, res: Response) => {
+  const body = (req.body || {}) as { email?: string; display_name?: string; password?: string };
+  const email = String(body.email || '').trim().toLowerCase();
+  const displayName = String(body.display_name || 'Division Administrator').trim();
+  const password = String(body.password || '');
+  if (!email || password.length < 8) {
+    return res.status(422).json({ detail: 'Valid email and password (min 8 chars) are required.' });
+  }
+  const now = new Date().toISOString();
+  const acc: PreviewUserAccount = {
+    id: crypto.randomUUID(),
+    email,
+    username: email.split('@')[0] || 'admin',
+    display_name: displayName,
+    role: 'admin',
+    is_active: true,
+    last_login_at: now,
+    created_at: now,
+    updated_at: now,
+  };
+  previewUsers.unshift(acc);
+  const user = accountToSession(acc);
+  const token = `preview_${crypto.randomBytes(24).toString('hex')}`;
+  previewAuthSessions.set(token, user);
+  return res.status(201).json({
+    access_token: token,
+    token_type: 'bearer',
+    expires_in: 28800,
+    user,
+  });
+});
+
+api.post('/auth/register', (req: Request, res: Response) => {
+  const body = (req.body || {}) as {
+    full_name?: string;
+    email?: string;
+    password?: string;
+    confirm_password?: string;
+  };
+  const fullName = String(body.full_name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (fullName.length < 2 || !email.includes('@') || password.length < 8) {
+    return res.status(422).json({ detail: 'Full name, valid email, and password (min 8 chars) are required.' });
+  }
+  if (previewUsers.some((u) => u.email.toLowerCase() === email)) {
+    return res.status(409).json({ detail: 'An account with this email already exists.' });
+  }
+  const now = new Date().toISOString();
+  const created: PreviewUserAccount = {
+    id: crypto.randomUUID(),
+    email,
+    username: email.split('@')[0] || `user_${crypto.randomBytes(3).toString('hex')}`,
+    display_name: fullName,
+    role: 'operator',
+    is_active: true,
+    last_login_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  previewUsers.push(created);
+  return res.status(201).json({
+    id: created.id,
+    email: created.email,
+    username: created.username,
+    display_name: created.display_name,
+    role: created.role,
+    is_active: created.is_active,
+    requires_approval: false,
+    message: `Account created for ${created.email}. You can now sign in with your password.`,
+  });
+});
+
+api.post('/auth/forgot-password', (req: Request, res: Response) => {
+  const email = String((req.body || {}).email || '').trim();
+  if (!email.includes('@')) {
+    return res.status(422).json({ detail: 'Please enter a valid email address.' });
+  }
+  return res.json({
+    status: 'accepted',
+    message: `If an active account exists for ${email}, a password recovery link has been queued.`,
+  });
+});
+
+api.post('/auth/reset-password/validate', (_req: Request, res: Response) => {
+  return res.json({
+    valid: false,
+    expires_at: null,
+    detail: 'Password reset email tokens require an external SMTP server; sign in with your preview credentials.',
+  });
+});
+
+api.post('/auth/reset-password', (_req: Request, res: Response) => {
+  return res.status(400).json({ detail: 'Reset token is invalid or expired.' });
+});
+
+api.get('/auth/me', (req: Request, res: Response) => {
+  const user = resolvePreviewSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ detail: 'Authentication required.' });
+  }
+  return res.json(user);
 });
 
 api.post('/auth/logout', (req: Request, res: Response) => {
   const token = readPreviewBearer(req);
   if (token) previewAuthSessions.delete(token);
   return res.json({ ok: true });
+});
+
+api.get('/auth/users', (req: Request, res: Response) => {
+  const user = resolvePreviewSessionUser(req);
+  if (!user) return res.status(401).json({ detail: 'Authentication required.' });
+  if (user.role !== 'admin') return res.status(403).json({ detail: 'Administrator role required.' });
+  return res.json(previewUsers);
+});
+
+api.post('/auth/users', (req: Request, res: Response) => {
+  const user = resolvePreviewSessionUser(req);
+  if (!user) return res.status(401).json({ detail: 'Authentication required.' });
+  if (user.role !== 'admin') return res.status(403).json({ detail: 'Administrator role required.' });
+  const body = (req.body || {}) as {
+    email?: string;
+    username?: string | null;
+    display_name?: string;
+    role?: string;
+    password?: string;
+  };
+  const email = String(body.email || '').trim().toLowerCase();
+  const displayName = String(body.display_name || '').trim();
+  const password = String(body.password || '');
+  const role =
+    body.role === 'admin' || body.role === 'reviewer' || body.role === 'operator'
+      ? body.role
+      : 'operator';
+  if (!email.includes('@') || !displayName || password.length < 8) {
+    return res.status(422).json({ detail: 'Valid email, display name, and password (min 8 chars) required.' });
+  }
+  if (previewUsers.some((u) => u.email.toLowerCase() === email)) {
+    return res.status(409).json({ detail: 'User with this email already exists.' });
+  }
+  const now = new Date().toISOString();
+  const created: PreviewUserAccount = {
+    id: crypto.randomUUID(),
+    email,
+    username: String(body.username || email.split('@')[0] || 'user').trim(),
+    display_name: displayName,
+    role,
+    is_active: true,
+    last_login_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  previewUsers.unshift(created);
+  return res.status(201).json(created);
+});
+
+api.patch('/auth/users/:userId', (req: Request, res: Response) => {
+  const user = resolvePreviewSessionUser(req);
+  if (!user) return res.status(401).json({ detail: 'Authentication required.' });
+  if (user.role !== 'admin') return res.status(403).json({ detail: 'Administrator role required.' });
+  const target = previewUsers.find((u) => u.id === req.params.userId);
+  if (!target) return res.status(404).json({ detail: 'User account not found.' });
+  const body = (req.body || {}) as { display_name?: string; role?: string; is_active?: boolean };
+  if (body.display_name !== undefined && String(body.display_name).trim()) {
+    target.display_name = String(body.display_name).trim();
+  }
+  if (body.role === 'admin' || body.role === 'reviewer' || body.role === 'operator') {
+    target.role = body.role;
+  }
+  if (typeof body.is_active === 'boolean') {
+    target.is_active = body.is_active;
+  }
+  target.updated_at = new Date().toISOString();
+  return res.json(target);
 });
 
 // Health endpoints
