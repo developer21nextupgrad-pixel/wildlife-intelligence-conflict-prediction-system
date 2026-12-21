@@ -953,8 +953,152 @@ export function createWildlifePreviewRouter(): Router {
     });
   });
 
-  router.get('/animal-intelligence/animals/:id/sightings', (_req: Request, res: Response) => {
-    res.json({ items: [], total: 0, page: 1, page_size: 50, total_pages: 1 });
+  router.get('/animal-intelligence/animals/:id/movement', (req: Request, res: Response) => {
+    const a = PREVIEW_ANIMALS.find((x) => x.id === req.params.id);
+    if (!a) return res.status(404).json({ detail: 'Animal identity not found' });
+    const obs = [
+      {
+        observation_id: `obs-${a.id}-1`,
+        animal_id: a.id,
+        animal_code: a.animal_code,
+        species: a.species,
+        source_type: a.detection_sources[0] || 'image',
+        confidence_category: a.verification_status === 'confirmed' ? 'confirmed' : 'provisional',
+        review_status: a.verification_status,
+        observed_at: a.first_seen_at,
+        latitude: 11.658,
+        longitude: 76.615,
+        has_valid_coordinates: true,
+        location_name: 'Hediyala Boundary Trap 02',
+        confidence_score: 0.89,
+        similarity_score: 0.85,
+        reid_decision: 'matched',
+        crop_image_url: a.primary_crop_url,
+        source_media_url: a.primary_crop_url,
+      },
+      {
+        observation_id: `obs-${a.id}-2`,
+        animal_id: a.id,
+        animal_code: a.animal_code,
+        species: a.species,
+        source_type: a.detection_sources[a.detection_sources.length - 1] || 'cctv',
+        confidence_category: a.verification_status === 'confirmed' ? 'confirmed' : 'provisional',
+        review_status: a.verification_status,
+        observed_at: a.last_seen_at,
+        latitude: 11.664,
+        longitude: 76.628,
+        has_valid_coordinates: true,
+        location_name: a.last_location,
+        confidence_score: 0.91,
+        similarity_score: 0.88,
+        reid_decision: 'matched',
+        crop_image_url: a.primary_crop_url,
+        source_media_url: a.primary_crop_url,
+      },
+    ];
+    const isConfirmed = a.verification_status === 'confirmed';
+    res.json({
+      animal_id: a.id,
+      animal_code: a.animal_code,
+      species: a.species,
+      scientific_name: a.scientific_name,
+      verification_status: a.verification_status,
+      status: a.status,
+      profile_image_url: a.primary_crop_url,
+      first_seen_at: a.first_seen_at,
+      last_seen_at: a.last_seen_at,
+      confirmed_observations_count: isConfirmed ? obs.length : 0,
+      confirmed_mapped_count: isConfirmed ? obs.length : 0,
+      provisional_observations_count: isConfirmed ? 0 : obs.length,
+      provisional_mapped_count: isConfirmed ? 0 : obs.length,
+      rejected_or_uncertain_excluded_count: 0,
+      invalid_coordinates_excluded_count: 0,
+      deduplicated_events_count: 0,
+      source_counts: a.source_counts,
+      sources: a.detection_sources,
+      route_label: 'Inferred displacement between observations (not verified GPS tracking)',
+      insufficient_observations: false,
+      total_inferred_displacement_km: 1.56,
+      last_confirmed_observation: isConfirmed ? obs[1] : null,
+      last_provisional_observation: isConfirmed ? null : obs[1],
+      confirmed_points: isConfirmed ? obs : [],
+      provisional_points: isConfirmed ? [] : obs,
+      trajectory_segments: [
+        {
+          from_observation_id: obs[0].observation_id,
+          to_observation_id: obs[1].observation_id,
+          from_observed_at: obs[0].observed_at,
+          to_observed_at: obs[1].observed_at,
+          from_lat: obs[0].latitude,
+          from_lng: obs[0].longitude,
+          to_lat: obs[1].latitude,
+          to_lng: obs[1].longitude,
+          distance_km: 1.56,
+          elapsed_hours: 24.0,
+          apparent_displacement_kmh: 0.065,
+          label: 'Inferred Corridor Displacement',
+          flags: [],
+        },
+      ],
+      flagged_anomalies: [],
+      movement_state_estimate: {
+        evaluated: false,
+        advisory_only: true,
+        affects_identity_verification: false,
+        min_transitions_required: 5,
+        valid_transitions_available: 1,
+        dominant_state: null,
+        states: [],
+        note: 'At least 5 transitions are required for HMM behavioral state estimation.',
+      },
+      spatial_extent: {
+        min_lat: 11.658,
+        max_lat: 11.664,
+        min_lng: 76.615,
+        max_lng: 76.628,
+        center_lat: 11.661,
+        center_lng: 76.6215,
+      },
+      timeline: {
+        items: obs,
+        total: obs.length,
+        page: 1,
+        page_size: 50,
+        total_pages: 1,
+      },
+    });
+  });
+
+  router.get('/animal-intelligence/movement/observations', (_req: Request, res: Response) => {
+    const items = PREVIEW_ANIMALS.map((a, idx) => ({
+      observation_id: `mov-obs-${a.id}`,
+      animal_id: a.id,
+      animal_code: a.animal_code,
+      species: a.species,
+      source_type: a.detection_sources[0] || 'image',
+      confidence_category: a.verification_status === 'confirmed' ? 'confirmed' : 'provisional',
+      review_status: a.verification_status,
+      observed_at: a.last_seen_at,
+      latitude: 11.664 + idx * 0.008,
+      longitude: 76.628 - idx * 0.006,
+      has_valid_coordinates: true,
+      location_name: a.last_location,
+      confidence_score: 0.89,
+      similarity_score: 0.85,
+      reid_decision: 'matched',
+      crop_image_url: a.primary_crop_url,
+      source_media_url: a.primary_crop_url,
+    }));
+    res.json({
+      items,
+      total: items.length,
+      confirmed_total: items.filter((i) => i.confidence_category === 'confirmed').length,
+      provisional_total: items.filter((i) => i.confidence_category === 'provisional').length,
+      deduplicated_count: 0,
+      page: 1,
+      page_size: 25,
+      total_pages: 1,
+    });
   });
 
   router.get('/animal-intelligence/matches', (_req: Request, res: Response) => {
@@ -965,8 +1109,157 @@ export function createWildlifePreviewRouter(): Router {
     res.json({ items: [], total: 0, page: 1, page_size: 100, total_pages: 1 });
   });
 
+  router.get('/animal-intelligence/deliveries', (_req: Request, res: Response) => {
+    res.json({ items: [], total: 0, page: 1, page_size: 100, total_pages: 1 });
+  });
+
+  router.get('/ingest/frames', (_req: Request, res: Response) => {
+    res.json({ items: [], total: 0, page: 1, page_size: 25, total_pages: 1 });
+  });
+
+  router.get('/ingest/frames/:frameId/image', (req: Request, res: Response) => {
+    res.type('image/svg+xml').send(renderPreviewSvg(`Thermal Frame ${req.params.frameId}`, 'Thermal Ingestion Preview', '#f97316'));
+  });
+
   router.get('/iot/events', (_req: Request, res: Response) => {
     res.json({ items: [], total: 0, page: 1, page_size: 100, total_pages: 1 });
+  });
+
+  router.post('/cameras', (req: Request, res: Response) => {
+    const b = req.body || {};
+    const id = `therm-cam-${Date.now()}`;
+    const now = new Date().toISOString();
+    res.status(201).json({
+      camera: {
+        id,
+        camera_code: b.camera_code || `THM-${Math.floor(100 + Math.random() * 900)}`,
+        name: b.name || 'Thermal Node',
+        forest_range: b.forest_range || 'Hediyala Range',
+        district: b.district || 'Bandipur Division',
+        latitude: Number(b.latitude || 11.664),
+        longitude: Number(b.longitude || 76.628),
+        status: 'active',
+        stream_protocol: b.stream_protocol || 'rtsp',
+        created_at: now,
+        updated_at: now,
+      },
+      api_key: `cam_preview_${Date.now()}`,
+    });
+  });
+
+  router.patch('/cameras/:id', (req: Request, res: Response) => {
+    res.json({ id: req.params.id, status: req.body?.status || 'active', updated_at: new Date().toISOString() });
+  });
+
+  router.delete('/cameras/:id', (req: Request, res: Response) => {
+    res.json({ status: 'deleted', id: req.params.id, preserved_frames: 0 });
+  });
+
+  router.post('/cctv/cameras/test-connection', (_req: Request, res: Response) => {
+    res.json({
+      reachable: false,
+      latency_ms: 0,
+      message: 'Live RTSP probing is unavailable in standalone Node.js preview mode.',
+    });
+  });
+
+  router.post('/cctv/cameras', (req: Request, res: Response) => {
+    const b = req.body || {};
+    const now = new Date().toISOString();
+    const cam = {
+      ...PREVIEW_CCTV_CAMERAS[0],
+      id: `cctv-cam-${Date.now()}`,
+      camera_code: b.camera_code || `CAM-${Date.now().toString().slice(-4)}`,
+      name: b.name || 'New CCTV Camera',
+      location_name: b.location_name || 'Reserve Boundary',
+      forest_range: b.forest_range || 'Bandipur Range',
+      district: b.district || 'Bandipur Division',
+      latitude: Number(b.latitude || 11.664),
+      longitude: Number(b.longitude || 76.628),
+      enabled: b.enabled !== false,
+      created_at: now,
+      updated_at: now,
+    };
+    PREVIEW_CCTV_CAMERAS.unshift(cam);
+    res.status(201).json(cam);
+  });
+
+  router.patch('/cctv/cameras/:id', (req: Request, res: Response) => {
+    const cam = PREVIEW_CCTV_CAMERAS.find((c) => c.id === req.params.id);
+    if (!cam) return res.status(404).json({ detail: 'CCTV camera not found' });
+    Object.assign(cam, req.body || {}, { updated_at: new Date().toISOString() });
+    res.json(cam);
+  });
+
+  router.delete('/cctv/cameras/:id', (req: Request, res: Response) => {
+    const idx = PREVIEW_CCTV_CAMERAS.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ detail: 'CCTV camera not found' });
+    const [removed] = PREVIEW_CCTV_CAMERAS.splice(idx, 1);
+    res.json({ status: 'deleted', id: removed.id, camera_code: removed.camera_code });
+  });
+
+  router.post('/cctv/cameras/:id/start', (req: Request, res: Response) => {
+    const cam = PREVIEW_CCTV_CAMERAS.find((c) => c.id === req.params.id);
+    if (!cam) return res.status(404).json({ detail: 'CCTV camera not found' });
+    cam.monitoring_desired = true;
+    cam.worker_status = 'running';
+    cam.connection_status = 'online';
+    cam.updated_at = new Date().toISOString();
+    res.json(cam);
+  });
+
+  router.post('/cctv/cameras/:id/stop', (req: Request, res: Response) => {
+    const cam = PREVIEW_CCTV_CAMERAS.find((c) => c.id === req.params.id);
+    if (!cam) return res.status(404).json({ detail: 'CCTV camera not found' });
+    cam.monitoring_desired = false;
+    cam.worker_status = 'stopped';
+    cam.connection_status = 'offline';
+    cam.updated_at = new Date().toISOString();
+    res.json(cam);
+  });
+
+  router.get('/cctv/cameras/:id/stream', (_req: Request, res: Response) => {
+    res.type('image/svg+xml').send(renderPreviewSvg('CAM-BNP-01 Live Stream', 'Preview Stream Frame', '#10b981', 'Dhole (Cuon alpinus)'));
+  });
+
+  router.post('/iot/events/dev-test', (req: Request, res: Response) => {
+    const b = req.body || {};
+    const now = new Date().toISOString();
+    res.status(201).json({
+      id: `iot-ev-${Date.now()}`,
+      device_id: b.device_id || 'LORAWAN-NODE-01',
+      event_type: b.event_type || 'fence_breach',
+      severity: b.severity || 'High',
+      latitude: Number(b.latitude || 11.664),
+      longitude: Number(b.longitude || 76.628),
+      acknowledged: false,
+      status: 'received',
+      created_at: now,
+    });
+  });
+
+  router.post('/detections/upload', (_req: Request, res: Response) => {
+    res.status(503).json({
+      detail: 'On-device PyTorch MegaDetector/SpeciesNet inference requires the Python FastAPI ML sidecar.',
+    });
+  });
+
+  router.post('/detections/videos/upload', (_req: Request, res: Response) => {
+    res.status(503).json({
+      detail: 'Video frame extraction & MegaDetector tracking requires the Python FastAPI ML sidecar.',
+    });
+  });
+
+  router.post('/ingest/dev-sample', (_req: Request, res: Response) => {
+    res.status(503).json({
+      detail: 'Thermal video frame extraction requires the Python FastAPI ML sidecar.',
+    });
+  });
+
+  router.post('/ingest/rtsp/test-pull', (_req: Request, res: Response) => {
+    res.status(503).json({
+      detail: 'RTSP thermal frame pull requires the Python FastAPI ML sidecar.',
+    });
   });
 
   return router;

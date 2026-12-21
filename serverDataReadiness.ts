@@ -1845,25 +1845,5 @@ export function createDataReadinessPreviewRouter(store: PreviewStoreRef): {
     });
   });
 
-  router.get('/conflict-prediction/patrol-recommendations', (req: Request, res: Response) => {
-    const horizon = Number(req.query.horizon_hours || 24);
-    if (![24, 48, 72].includes(horizon)) {
-      return res.status(422).json({ detail: 'horizon_hours must be one of 24, 48, or 72.' });
-    }
-    const nowIso = new Date().toISOString();
-    res.json({
-      horizon_hours: horizon,
-      prediction_timestamp: nowIso,
-      scoring_version: 'wicps-heuristic-v1.0',
-      advisory_notice:
-        'Advisory patrol recommendations only — never auto-dispatches patrols. Production recommendations require verified Forest Department datasets.',
-      items: [],
-      total: 0,
-      page: 1,
-      page_size: 25,
-      total_pages: 1,
-    });
-  });
-
   return { router, computeReadinessSummary };
 }
