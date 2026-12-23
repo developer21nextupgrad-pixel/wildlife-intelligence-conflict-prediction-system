@@ -109,7 +109,7 @@ test('formatApiUnreachableMessage diagnoses HTTPS preview localhost vs HTTPS tun
   assert.match(localMsg, /Ensure the FastAPI \+ PostGIS server is running/);
 });
 
-test('resolveEnvApiBaseUrl honors localhost VITE_API_BASE_URL locally but uses same-origin on remote HTTPS preview', () => {
+test('resolveEnvApiBaseUrl uses explicit VITE_API_BASE_URL or defaults to FastAPI localhost without same-origin Express fallback', () => {
   assert.equal(
     resolveEnvApiBaseUrl({
       rawEnvUrl: 'http://localhost:8000/api/v1',
@@ -125,7 +125,25 @@ test('resolveEnvApiBaseUrl honors localhost VITE_API_BASE_URL locally but uses s
       pageOrigin: 'http://localhost:3000',
       pageProtocol: 'http:',
     }),
-    'http://localhost:3000/api/v1'
+    DEFAULT_LOCAL_API_BASE_URL
+  );
+
+  assert.equal(
+    resolveEnvApiBaseUrl({
+      rawEnvUrl: '',
+      pageOrigin: 'https://ais-dev-example.asia-east1.run.app',
+      pageProtocol: 'https:',
+    }),
+    DEFAULT_LOCAL_API_BASE_URL
+  );
+
+  assert.equal(
+    resolveEnvApiBaseUrl({
+      rawEnvUrl: 'https://wicps-api.onrender.com/api/v1/',
+      pageOrigin: 'https://ais-dev-example.asia-east1.run.app',
+      pageProtocol: 'https:',
+    }),
+    'https://wicps-api.onrender.com/api/v1'
   );
 
   assert.equal(
@@ -134,7 +152,7 @@ test('resolveEnvApiBaseUrl honors localhost VITE_API_BASE_URL locally but uses s
       pageOrigin: 'https://ais-dev-example.asia-east1.run.app',
       pageProtocol: 'https:',
     }),
-    'https://ais-dev-example.asia-east1.run.app/api/v1'
+    'http://localhost:8000/api/v1'
   );
 });
 
