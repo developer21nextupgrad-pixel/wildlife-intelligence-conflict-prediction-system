@@ -1,0 +1,133 @@
+services:
+  postgis:
+    build:
+      context: .
+      dockerfile: docker/rtsp-test/Dockerfile.postgis-pgvector
+    image: wicps-rtsp-test-postgis-pgvector:16-3.6
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: wicps_test
+      POSTGRES_USER: wicps_test
+      POSTGRES_PASSWORD: ${WICPS_TEST_POSTGRES_PASSWORD:?Set a local-only WICPS_TEST_POSTGRES_PASSWORD}
+    volumes:
+      - wicps_rtsp_test_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wicps_test -d wicps_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    command:
+      [
+        "sh",
+        "-c",
+        "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1",
+      ]
+    depends_on:
+      postgis:
+        condition: service_healthy
+    environment: &wicps_test_environment
+      ENVIRONMENT: development
+      API_V1_PREFIX: /api/v1
+      DATABASE_URL: postgresql+psycopg://wicps_test:${WICPS_TEST_POSTGRES_PASSWORD}@postgis:5432/wicps_test
+      AUTH_ENABLED: "true"
+      AUTH_JWT_SECRET: ${WICPS_TEST_AUTH_JWT_SECRET:?Set a local-only WICPS_TEST_AUTH_JWT_SECRET}
+      AUTH_BOOTSTRAP_ADMIN_EMAIL: ${WICPS_TEST_ADMIN_EMAIL:?Set a local-only WICPS_TEST_ADMIN_EMAIL}
+      AUTH_BOOTSTRAP_ADMIN_PASSWORD: ${WICPS_TEST_ADMIN_PASSWORD:?Set a local-only WICPS_TEST_ADMIN_PASSWORD}
+      AUTH_BOOTSTRAP_ADMIN_NAME: WICPS RTSP Integration Test Admin
+      AUTO_SEED_DEMO_DATA: "false"
+      STORAGE_BACKEND: filesystem
+      LOCAL_STORAGE_DIR: /app/storage_dev
+      CCTV_WORKER_MODE: external
+      CCTV_MAX_ACTIVE_CAMERAS: "1"
+      CCTV_WORKER_SYNC_INTERVAL_SECONDS: "5"
+      CCTV_CREDENTIALS_ENCRYPTION_KEY: ${WICPS_TEST_CCTV_CREDENTIALS_KEY:?Set a stable local-only WICPS_TEST_CCTV_CREDENTIALS_KEY}
+      CCTV_ALLOWED_HOSTS: mediamtx
+      CCTV_ALLOWED_CIDRS: ""
+      NIGHT_WATCH_ENABLED: "true"
+      NIGHT_WATCH_DEFAULT_START_TIME: "23:00"
+      NIGHT_WATCH_DEFAULT_END_TIME: "06:00"
+      NIGHT_WATCH_DEFAULT_TIMEZONE: Asia/Kolkata
+      NIGHT_WATCH_AUTO_DISPATCH_ENABLED: "false"
+      NIGHT_WATCH_SWEEPER_ENABLED: "false"
+      WHATSAPP_PROVIDER_ENABLED: "false"
+      SMS_PROVIDER_ENABLED: "false"
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173
+    volumes:
+      - wicps_rtsp_test_storage:/app/storage_dev
+    ports:
+      - "127.0.0.1:8010:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3).read()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
+
+  cctv-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.cctv_worker_main"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      <<: *wicps_test_environment
+      MEGADESCRIPTOR_ENABLED: "false"
+    volumes:
+      - wicps_rtsp_test_storage:/app/storage_dev
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.22.1
+    restart: unless-stopped
+    volumes:
+      - ./docker/rtsp-test/mediamtx.yml:/mediamtx.yml:ro
+
+  rtsp-publisher:
+    image: jrottenberg/ffmpeg:7.1-alpine
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mediamtx:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >
+        exec ffmpeg -hide_banner -loglevel warning
+        -stream_loop -1 -re -i /input/wildlife.mp4
+        -an -c:v libx264 -preset ultrafast -tune zerolatency
+        -pix_fmt yuv420p -g 30
+        -f rtsp -rtsp_transport tcp
+        rtsp://mediamtx:8554/TEST-RTSP-01
+    volumes:
+      - type: bind
+        source: ${WICPS_TEST_VIDEO:?Set WICPS_TEST_VIDEO to a local MP4 path}
+        target: /input/wildlife.mp4
+        read_only: true
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "ffprobe -v error -rtsp_transport tcp -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 rtsp://mediamtx:8554/TEST-RTSP-01 >/dev/null",
+        ]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  wicps_rtsp_test_db:
+  wicps_rtsp_test_storage:

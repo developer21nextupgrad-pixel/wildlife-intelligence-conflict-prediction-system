@@ -8,6 +8,8 @@ import {
   mapIncidentFromApi,
   mapIncidentToCreatePayload,
   mapIncidentToUpdatePayload,
+  mapNightWatchDashboardFromApi,
+  mapNightWatchStatusFromApi,
   mapPatrolFromApi,
   mapPatrolToCreatePayload,
   mapPatrolToUpdatePayload,
@@ -17,6 +19,135 @@ import {
   mapSightingToUpdatePayload,
   mapVillageFromApi,
 } from './apiMappers';
+
+test('Night Watch dashboard maps the backend response shape and event fields', () => {
+  const status = mapNightWatchStatusFromApi({
+    currently_active: true,
+    evaluated_at_utc: '2026-12-21T07:00:00Z',
+    default_window: '23:00-06:00',
+    default_timezone: 'Asia/Kolkata',
+    active_schedule_reason: 'Within test window',
+    whatsapp_provider_status: {
+      channel: 'whatsapp',
+      enabled: false,
+      configured: false,
+      status: 'disabled',
+      provider_name: 'unconfigured',
+      detail: 'WhatsApp disabled for local integration tests.',
+    },
+  });
+  assert.equal(status.active, true);
+  assert.equal(status.reason, 'Within test window');
+  assert.equal(status.evaluatedAt, '2026-12-21T07:00:00Z');
+  assert.equal(status.windowStartTime, '23:00');
+  assert.equal(status.windowEndTime, '06:00');
+  assert.equal(status.whatsappStatus, 'disabled');
+
+  const dashboard = mapNightWatchDashboardFromApi({
+    generated_at_utc: '2026-12-21T07:01:00Z',
+    currently_active: true,
+    active_schedule_summary: 'TEST schedule: active',
+    total_events: 3,
+    active_night_watch_alerts_count: 1,
+    unacknowledged_alerts_count: 1,
+    escalated_alerts_count: 0,
+    failed_deliveries_count: 0,
+    sent_whatsapp_count: 0,
+    whatsapp_provider_status: {
+      channel: 'whatsapp',
+      enabled: false,
+      configured: false,
+      status: 'disabled',
+      provider_name: 'unconfigured',
+      detail: 'WhatsApp disabled for local integration tests.',
+    },
+    monitored_zones_count: 1,
+    recent_events: [
+      {
+        id: 'event-1',
+        source_type: 'live_cctv',
+        species: 'Asian Elephant',
+        confidence_score: 0.87,
+        event_timestamp: '2026-12-21T07:00:00Z',
+        created_at: '2026-12-21T07:00:01Z',
+        forest_range: 'TEST-RTSP-01 Range',
+        processing_status: 'alert_created',
+        decision_explanation: 'Risk threshold met.',
+        risk_score: 78,
+        risk_category: 'High',
+        alert_id: 'alert-1',
+        scoring_version: 'night_watch_heuristic_v1.0',
+      },
+    ],
+  });
+
+  assert.equal(dashboard.status.active, true);
+  assert.equal(dashboard.activeNightAlertsCount, 1);
+  assert.equal(dashboard.unacknowledgedNightAlertsCount, 1);
+  assert.equal(dashboard.last24hEventsCount, 3);
+  assert.equal(dashboard.recentEvents[0].sourceType, 'live_cctv');
+  assert.equal(dashboard.recentEvents[0].species, 'Asian Elephant');
+  assert.equal(dashboard.recentEvents[0].confidence, 0.87);
+  assert.equal(dashboard.recentEvents[0].decisionReason, 'Risk threshold met.');
+  assert.equal(dashboard.recentEvents[0].severity, 'High');
+});
+
+test('Night Watch dashboard mapping keeps the existing legacy response shape compatible', () => {
+  const dashboard = mapNightWatchDashboardFromApi({
+    status: {
+      active: true,
+      mode: 'automatic',
+      reason: 'Legacy status payload',
+      evaluated_at: '2026-12-21T07:00:00Z',
+      local_time: '12:30',
+      timezone: 'Asia/Kolkata',
+      whatsapp_ready: true,
+      whatsapp_status: 'ready',
+      whatsapp_detail: 'Ready.',
+    },
+    active_schedules_count: 2,
+    monitored_zones_count: 4,
+    active_night_alerts_count: 5,
+    critical_night_alerts_count: 1,
+    last_24h_events_count: 7,
+    whatsapp_provider: {
+      channel: 'whatsapp',
+      enabled: true,
+      configured: true,
+      status: 'ready',
+      provider_name: 'meta_whatsapp_cloud_api',
+      detail: 'Ready.',
+    },
+    recent_events: [
+      {
+        id: 'legacy-event',
+        source_type: 'live_cctv',
+        species: 'Bengal Tiger',
+        confidence: 0.9,
+        event_timestamp: '2026-12-21T07:00:00Z',
+        ingested_at: '2026-12-21T07:00:01Z',
+        processing_status: 'alert_created',
+        decision_reason: 'Legacy event payload',
+        risk_score: 80,
+        severity: 'Critical',
+      },
+    ],
+  });
+
+  assert.equal(dashboard.activeSchedulesCount, 2);
+  assert.equal(dashboard.activeNightAlertsCount, 5);
+  assert.equal(dashboard.criticalNightAlertsCount, 1);
+  assert.equal(dashboard.recentEvents[0].confidence, 0.9);
+  assert.equal(dashboard.recentEvents[0].decisionReason, 'Legacy event payload');
+});
+
+test('Night Watch dashboard does not report configured schedules as active schedules', () => {
+  const dashboard = mapNightWatchDashboardFromApi({
+    configured_schedules_count: 3,
+  });
+
+  assert.equal(dashboard.activeSchedulesCount, 0);
+});
 
 test('mapIncidentFromApi and mapIncidentToCreatePayload preserve coordinates and isDemo flag', () => {
   const payload = mapIncidentToCreatePayload({
@@ -372,4 +503,3 @@ test('mapVillageFromApi and mapRiskZoneFromGeoJson convert API DTOs and [lng, la
   ]);
   assert.equal(riskZone.isDemo, true);
 });
-

@@ -1,0 +1,20 @@
+logLevel: info
+logDestinations: [stdout]
+logStructured: true
+
+rtsp: true
+rtspAddress: :8554
+rtspTransports: [tcp]
+rtspEncryption: "no"
+
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+api: false
+metrics: false
+pprof: false
+
+paths:
+  TEST-RTSP-01:
+    source: publisher

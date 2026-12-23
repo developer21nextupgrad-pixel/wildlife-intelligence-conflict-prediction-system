@@ -65,6 +65,9 @@ const DELIVERY_BADGE: Record<string, string> = {
   slate: 'bg-slate-800 text-slate-300 border-slate-700',
 };
 
+const LOCAL_NIGHT_WATCH_TEST_FOREST_RANGE =
+  import.meta.env.DEV ? import.meta.env.VITE_NIGHT_WATCH_TEST_FOREST_RANGE?.trim() || null : null;
+
 function formatTimestamp(value?: string | null): string {
   if (!value) return '—';
   const d = new Date(value);
@@ -155,7 +158,7 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
     try {
       const [dashRes, alertsRes, schedRes, zonesRes, polRes, notifStatusRes, delivRes, officersRes] =
         await Promise.allSettled([
-          apiBridge.getNightWatchDashboard(),
+          apiBridge.getNightWatchDashboard(LOCAL_NIGHT_WATCH_TEST_FOREST_RANGE ?? undefined),
           apiBridge.getNightWatchAlerts({ pageSize: 100 }),
           apiBridge.getNightWatchSchedules(),
           apiBridge.getNightWatchZones(),
@@ -447,6 +450,17 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
   }, [officers]);
 
   const status = dashboard?.status;
+  const testRangeSchedule = LOCAL_NIGHT_WATCH_TEST_FOREST_RANGE
+    ? schedules.find(
+        (schedule) =>
+          schedule.forestRange?.trim().toLowerCase() ===
+          LOCAL_NIGHT_WATCH_TEST_FOREST_RANGE.toLowerCase()
+      )
+    : undefined;
+  const monitoringWindowStart =
+    testRangeSchedule?.startTime ?? status?.windowStartTime ?? '23:00';
+  const monitoringWindowEnd = testRangeSchedule?.endTime ?? status?.windowEndTime ?? '06:00';
+  const monitoringTimezone = testRangeSchedule?.timezone ?? status?.timezone ?? 'Asia/Kolkata';
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6" data-testid="night-watch-view">
@@ -579,12 +593,10 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
               </div>
               <div className="text-right font-mono text-xs shrink-0">
                 <div className="text-slate-200 font-semibold">
-                  {status?.windowStartTime && status?.windowEndTime
-                    ? `${status.windowStartTime} – ${status.windowEndTime}`
-                    : '23:00 – 06:00'}
+                  {`${monitoringWindowStart} – ${monitoringWindowEnd}`}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  {status?.timezone || 'Asia/Kolkata'} · Mode: {status?.mode || 'automatic'}
+                  {monitoringTimezone} · Mode: {status?.mode || 'automatic'}
                 </div>
               </div>
             </div>

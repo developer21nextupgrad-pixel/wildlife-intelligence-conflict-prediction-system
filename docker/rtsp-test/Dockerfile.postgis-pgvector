@@ -1,0 +1,32 @@
+FROM postgis/postgis:16-3.6
+
+ARG PGVECTOR_VERSION=0.8.1
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        git \
+        postgresql-server-dev-16; \
+    git clone --depth 1 --branch "v${PGVECTOR_VERSION}" \
+        https://github.com/pgvector/pgvector.git /tmp/pgvector; \
+    pg_bin="$(pg_config --bindir)"; \
+    make -C /tmp/pgvector PG_CONFIG="${pg_bin}/pg_config"; \
+    make -C /tmp/pgvector PG_CONFIG="${pg_bin}/pg_config" install; \
+    install -d -o postgres -g postgres /tmp/pgvector-smoke-data /tmp/pgvector-smoke-socket; \
+    runuser -u postgres -- "${pg_bin}/initdb" \
+        -D /tmp/pgvector-smoke-data --no-locale --encoding=UTF8; \
+    runuser -u postgres -- "${pg_bin}/pg_ctl" \
+        -D /tmp/pgvector-smoke-data \
+        -o "-c listen_addresses='' -k /tmp/pgvector-smoke-socket" \
+        -w start; \
+    "${pg_bin}/psql" -h /tmp/pgvector-smoke-socket -U postgres -d postgres \
+        -v ON_ERROR_STOP=1 \
+        -c "CREATE EXTENSION postgis" \
+        -c "CREATE EXTENSION vector"; \
+    runuser -u postgres -- "${pg_bin}/pg_ctl" \
+        -D /tmp/pgvector-smoke-data -m fast -w stop; \
+    rm -rf /tmp/pgvector /tmp/pgvector-smoke-data /tmp/pgvector-smoke-socket; \
+    apt-get purge -y --auto-remove build-essential git postgresql-server-dev-16; \
+    rm -rf /var/lib/apt/lists/*

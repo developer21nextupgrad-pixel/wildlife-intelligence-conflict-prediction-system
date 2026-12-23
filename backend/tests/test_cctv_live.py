@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 import threading
 import time
 from typing import Any
@@ -42,11 +43,82 @@ from app.services.cctv_security import (
 )
 from app.services.cctv_worker import (
     CctvCameraRuntimeConfig,
+    CctvWorkerMetrics,
     CctvWorkerManager,
     get_cctv_worker_manager,
 )
 from app.services.storage import FilesystemObjectStorage, get_storage_backend
 from tests.conftest import auth_headers, make_test_settings
+
+
+def test_standalone_worker_camera_start_accepts_settings_in_storage_getter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from app.services import cctv_worker, storage
+
+    settings = make_test_settings(
+        storage_backend="filesystem",
+        local_storage_dir=str(tmp_path / "storage"),
+        cctv_max_active_cameras=1,
+    )
+    expected_storage = FilesystemObjectStorage(settings.local_storage_dir)
+    storage_build_calls: list[Settings] = []
+
+    def build_storage(passed_settings: Settings) -> FilesystemObjectStorage:
+        storage_build_calls.append(passed_settings)
+        return expected_storage
+
+    class FakeWorker:
+        def __init__(self, **kwargs: Any) -> None:
+            self.config = kwargs["config"]
+            self.storage = kwargs["storage"]
+            self.alive = False
+
+        def start(self) -> None:
+            self.alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def get_metrics(self) -> CctvWorkerMetrics:
+            return CctvWorkerMetrics(
+                camera_id=self.config.camera_id,
+                camera_code=self.config.camera_code,
+            )
+
+    camera_id = uuid.uuid4()
+    runtime_config = CctvCameraRuntimeConfig(
+        camera_id=camera_id,
+        camera_code="TEST-RTSP-01",
+        name="Test camera",
+        normalized_rtsp_url="rtsp://mediamtx:8554/TEST-RTSP-01",
+        username=None,
+        password=None,
+        confidence_threshold=0.5,
+        frame_interval_seconds=1.0,
+        input_width=640,
+        detection_cooldown_seconds=30,
+        reconnect_interval_seconds=5,
+        country_code=None,
+    )
+    monkeypatch.setattr(storage, "build_storage_backend", build_storage)
+    monkeypatch.setattr(
+        cctv_worker,
+        "build_runtime_config_from_model",
+        lambda _camera, _settings: runtime_config,
+    )
+    monkeypatch.setattr(cctv_worker, "CctvCameraWorker", FakeWorker)
+
+    manager = CctvWorkerManager()
+    metrics = manager.start_camera(
+        SimpleNamespace(id=camera_id, enabled=True),
+        settings,
+    )
+
+    assert metrics.camera_code == "TEST-RTSP-01"
+    assert storage_build_calls == [settings]
+    assert manager._workers[camera_id].storage is expected_storage
 
 
 class FakeLiveWildlifePipeline:
@@ -569,4 +641,3 @@ def test_alert_rule_species_filter_coarse_clade_and_strict_boundaries() -> None:
     assert rule_matches_species_filter("Snow Leopard", "Indian Leopard") is False
     assert rule_matches_species_filter("Gray Wolf", "Domestic Dog") is False
     assert rule_matches_species_filter("Elephant", "Bengal Tiger") is False
-

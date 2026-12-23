@@ -574,5 +574,11 @@ def build_storage_backend(settings: Settings) -> ObjectStorageBackend:
 
 
 @lru_cache(maxsize=1)
-def get_storage_backend() -> ObjectStorageBackend:
+def _get_default_storage_backend() -> ObjectStorageBackend:
     return build_storage_backend(get_settings())
+
+
+def get_storage_backend(settings: Settings | None = None) -> ObjectStorageBackend:
+    if settings is not None:
+        return build_storage_backend(settings)
+    return _get_default_storage_backend()

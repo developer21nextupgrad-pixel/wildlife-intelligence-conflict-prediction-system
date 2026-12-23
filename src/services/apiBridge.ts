@@ -134,6 +134,8 @@ import {
   ApiInAppNotificationDto,
   ApiIncidentDto,
   ApiIotEventDto,
+  ApiNightWatchDashboardDto,
+  ApiNightWatchStatusDto,
   ApiNotificationChannelStatusDto,
   ApiPatrolDto,
   ApiReidMatchDto,
@@ -159,6 +161,8 @@ import {
   mapAnimalDetectionFromApi,
   mapInAppNotificationFromApi,
   mapNotificationChannelStatusFromApi,
+  mapNightWatchDashboardFromApi,
+  mapNightWatchStatusFromApi,
   mapAnimalIdentityDetailFromApi,
   mapAnimalIdentitySummaryFromApi,
   mapAnimalMergeResultFromApi,
@@ -3752,97 +3756,20 @@ export const apiBridge = {
 
   async getNightWatchStatus(forestRange?: string): Promise<NightWatchStatus> {
     const qs = forestRange && forestRange !== 'all' ? `?forest_range=${encodeURIComponent(forestRange)}` : '';
-    const dto = await apiRequest<Record<string, any>>(`/night-watch/status${qs}`, {
+    const dto = await apiRequest<ApiNightWatchStatusDto>(`/night-watch/status${qs}`, {
       method: 'GET',
       cache: 'no-store',
     });
-    return {
-      active: Boolean(dto.active),
-      mode: (dto.mode || 'automatic') as NightWatchStatus['mode'],
-      reason: String(dto.reason || ''),
-      evaluatedAt: String(dto.evaluated_at || new Date().toISOString()),
-      localTime: String(dto.local_time || ''),
-      timezone: String(dto.timezone || 'Asia/Kolkata'),
-      activeScheduleId: dto.active_schedule_id ?? null,
-      activeScheduleName: dto.active_schedule_name ?? null,
-      windowStartTime: dto.window_start_time ?? null,
-      windowEndTime: dto.window_end_time ?? null,
-      whatsappReady: Boolean(dto.whatsapp_ready),
-      whatsappStatus: (dto.whatsapp_status || 'disabled') as NightWatchStatus['whatsappStatus'],
-      whatsappDetail: String(dto.whatsapp_detail || ''),
-      unacknowledgedAlerts: Number(dto.unacknowledged_alerts ?? 0),
-      escalatedAlerts: Number(dto.escalated_alerts ?? 0),
-      failedDeliveries: Number(dto.failed_deliveries ?? 0),
-    };
+    return mapNightWatchStatusFromApi(dto);
   },
 
   async getNightWatchDashboard(forestRange?: string): Promise<NightWatchDashboard> {
     const qs = forestRange && forestRange !== 'all' ? `?forest_range=${encodeURIComponent(forestRange)}` : '';
-    const dto = await apiRequest<Record<string, any>>(`/night-watch/dashboard${qs}`, {
+    const dto = await apiRequest<ApiNightWatchDashboardDto>(`/night-watch/dashboard${qs}`, {
       method: 'GET',
       cache: 'no-store',
     });
-    const st = dto.status || {};
-    const wp = dto.whatsapp_provider || {
-      channel: 'whatsapp',
-      enabled: false,
-      configured: false,
-      status: 'disabled',
-      provider_name: 'meta_whatsapp_cloud',
-      detail: 'WhatsApp provider disabled.',
-    };
-    return {
-      status: {
-        active: Boolean(st.active),
-        mode: (st.mode || 'automatic') as NightWatchStatus['mode'],
-        reason: String(st.reason || ''),
-        evaluatedAt: String(st.evaluated_at || new Date().toISOString()),
-        localTime: String(st.local_time || ''),
-        timezone: String(st.timezone || 'Asia/Kolkata'),
-        activeScheduleId: st.active_schedule_id ?? null,
-        activeScheduleName: st.active_schedule_name ?? null,
-        windowStartTime: st.window_start_time ?? null,
-        windowEndTime: st.window_end_time ?? null,
-        whatsappReady: Boolean(st.whatsapp_ready),
-        whatsappStatus: (st.whatsapp_status || 'disabled') as NightWatchStatus['whatsappStatus'],
-        whatsappDetail: String(st.whatsapp_detail || ''),
-        unacknowledgedAlerts: Number(st.unacknowledged_alerts ?? 0),
-        escalatedAlerts: Number(st.escalated_alerts ?? 0),
-        failedDeliveries: Number(st.failed_deliveries ?? 0),
-      },
-      activeSchedulesCount: Number(dto.active_schedules_count ?? 0),
-      monitoredZonesCount: Number(dto.monitored_zones_count ?? 0),
-      activeNightAlertsCount: Number(dto.active_night_alerts_count ?? 0),
-      criticalNightAlertsCount: Number(dto.critical_night_alerts_count ?? 0),
-      unacknowledgedNightAlertsCount: Number(dto.unacknowledged_night_alerts_count ?? 0),
-      escalatedNightAlertsCount: Number(dto.escalated_night_alerts_count ?? 0),
-      failedDeliveriesCount: Number(dto.failed_deliveries_count ?? 0),
-      sentWhatsappCount: Number(dto.sent_whatsapp_count ?? 0),
-      last24hEventsCount: Number(dto.last_24h_events_count ?? 0),
-      whatsappProvider: mapNotificationChannelStatusFromApi(wp),
-      recentAlerts: (dto.recent_alerts || []).map(mapAlertFromApi),
-      recentEvents: (dto.recent_events || []).map((ev: Record<string, any>): NightWatchEventSummary => ({
-        id: String(ev.id),
-        sourceType: String(ev.source_type),
-        species: String(ev.species),
-        confidence: Number(ev.confidence ?? 0),
-        eventTimestamp: String(ev.event_timestamp),
-        ingestedAt: String(ev.ingested_at),
-        latitude: ev.latitude ?? null,
-        longitude: ev.longitude ?? null,
-        forestRange: ev.forest_range ?? null,
-        riskZoneId: ev.risk_zone_id ?? null,
-        zoneName: ev.zone_name ?? null,
-        processingStatus: String(ev.processing_status),
-        decisionReason: String(ev.decision_reason || ''),
-        riskScore: Number(ev.risk_score ?? 0),
-        severity: ev.severity ?? null,
-        alertId: ev.alert_id ?? null,
-        isHeuristicScore: Boolean(ev.is_heuristic_score ?? true),
-        scoringVersion: String(ev.scoring_version || 'nw-heuristic-v1'),
-        scoringBreakdown: ev.scoring_breakdown ?? null,
-      })),
-    };
+    return mapNightWatchDashboardFromApi(dto);
   },
 
   async getNightWatchAlerts(params?: {
@@ -3925,27 +3852,35 @@ export const apiBridge = {
   },
 
   async getNightWatchSchedules(): Promise<NightWatchSchedule[]> {
-    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+    const response = await apiRequest<
+      Record<string, unknown>[] | { items?: Record<string, unknown>[] }
+    >(
       '/night-watch/schedules?page=1&page_size=100',
       { method: 'GET', cache: 'no-store' }
     );
-    return (dto.items || []).map((s) => ({
-      id: String(s.id),
-      name: String(s.name),
-      forestRange: s.forest_range ?? null,
-      division: s.division ?? null,
-      startTime: String(s.start_time),
-      endTime: String(s.end_time),
-      timezone: String(s.timezone || 'Asia/Kolkata'),
-      daysOfWeek: Array.isArray(s.days_of_week) ? s.days_of_week.map(Number) : [0, 1, 2, 3, 4, 5, 6],
-      isEnabled: Boolean(s.is_enabled),
-      overrideMode: (s.override_mode || 'automatic') as NightWatchSchedule['overrideMode'],
-      overrideReason: s.override_reason ?? null,
-      overrideUntil: s.override_until ?? null,
-      updatedBy: s.updated_by ?? null,
-      createdAt: String(s.created_at),
-      updatedAt: String(s.updated_at),
-    }));
+    const items = Array.isArray(response) ? response : response.items ?? [];
+    return items.map((s) => {
+      const daysOfWeek = s.days_of_week_json ?? s.days_of_week;
+      return {
+        id: String(s.id),
+        name: String(s.name),
+        forestRange: typeof s.forest_range === 'string' ? s.forest_range : null,
+        division: typeof s.division === 'string' ? s.division : null,
+        startTime: String(s.start_time),
+        endTime: String(s.end_time),
+        timezone: String(s.timezone_name ?? s.timezone ?? 'Asia/Kolkata'),
+        daysOfWeek: Array.isArray(daysOfWeek)
+          ? daysOfWeek.map(Number)
+          : [0, 1, 2, 3, 4, 5, 6],
+        isEnabled: Boolean(s.enabled ?? s.is_enabled),
+        overrideMode: (s.override_mode || 'automatic') as NightWatchSchedule['overrideMode'],
+        overrideReason: typeof s.override_reason === 'string' ? s.override_reason : null,
+        overrideUntil: typeof s.override_until === 'string' ? s.override_until : null,
+        updatedBy: typeof s.updated_by === 'string' ? s.updated_by : null,
+        createdAt: String(s.created_at),
+        updatedAt: String(s.updated_at),
+      };
+    });
   },
 
   async createNightWatchSchedule(input: {

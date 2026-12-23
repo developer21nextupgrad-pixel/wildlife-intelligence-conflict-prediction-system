@@ -36,6 +36,9 @@ import {
   IncidentStatus,
   IncidentType,
   IotEventRecord,
+  NightWatchDashboard,
+  NightWatchEventSummary,
+  NightWatchStatus,
   PatrolOperation,
   ReidCandidate,
   ReidMatchRecord,
@@ -188,6 +191,83 @@ export interface ApiNotificationChannelStatusDto {
   status: 'ready' | 'disabled' | 'configuration_required';
   provider_name: string;
   detail: string;
+}
+
+export interface ApiNightWatchStatusDto {
+  active?: boolean;
+  currently_active?: boolean;
+  mode?: NightWatchStatus['mode'];
+  reason?: string;
+  active_schedule_reason?: string;
+  active_schedule_summary?: string;
+  evaluated_at?: string;
+  evaluated_at_utc?: string;
+  generated_at_utc?: string;
+  local_time?: string;
+  timezone?: string;
+  default_timezone?: string;
+  default_window?: string;
+  active_schedule_id?: string | null;
+  active_schedule_name?: string | null;
+  window_start_time?: string | null;
+  window_end_time?: string | null;
+  whatsapp_ready?: boolean;
+  whatsapp_status?: ApiNotificationChannelStatusDto['status'];
+  whatsapp_detail?: string;
+  whatsapp_provider?: ApiNotificationChannelStatusDto;
+  whatsapp_provider_status?: ApiNotificationChannelStatusDto;
+  unacknowledged_alerts?: number;
+  unacknowledged_alerts_count?: number;
+  escalated_alerts?: number;
+  escalated_alerts_count?: number;
+  failed_deliveries?: number;
+}
+
+export interface ApiNightWatchEventDto {
+  id: string;
+  source_type?: string;
+  event_category?: string;
+  species?: string | null;
+  confidence_score?: number | null;
+  confidence?: number | null;
+  event_timestamp?: string | null;
+  created_at?: string | null;
+  ingested_at?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  forest_range?: string | null;
+  risk_zone_id?: string | null;
+  zone_name?: string | null;
+  processing_status?: string;
+  decision_explanation?: string | null;
+  decision_reason?: string | null;
+  risk_score?: number | null;
+  risk_category?: string | null;
+  severity?: string | null;
+  alert_id?: string | null;
+  is_heuristic_score?: boolean;
+  scoring_version?: string | null;
+  scoring_breakdown?: Record<string, unknown> | null;
+}
+
+export interface ApiNightWatchDashboardDto extends ApiNightWatchStatusDto {
+  status?: ApiNightWatchStatusDto;
+  active_schedules_count?: number;
+  configured_schedules_count?: number;
+  monitored_zones_count?: number;
+  active_night_alerts_count?: number;
+  active_night_watch_alerts_count?: number;
+  critical_night_alerts_count?: number;
+  unacknowledged_night_alerts_count?: number;
+  escalated_night_alerts_count?: number;
+  failed_deliveries_count?: number;
+  sent_whatsapp_count?: number;
+  total_events?: number;
+  last_24h_events_count?: number;
+  whatsapp_provider?: ApiNotificationChannelStatusDto;
+  whatsapp_provider_status?: ApiNotificationChannelStatusDto;
+  recent_alerts?: ApiAlertDto[];
+  recent_events?: ApiNightWatchEventDto[];
 }
 
 export interface ApiAlertDto {
@@ -668,6 +748,105 @@ export function mapNotificationChannelStatusFromApi(
     status: dto.status,
     providerName: dto.provider_name,
     detail: dto.detail,
+  };
+}
+
+function finiteNumber(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+export function mapNightWatchStatusFromApi(dto: ApiNightWatchStatusDto): NightWatchStatus {
+  const provider = dto.whatsapp_provider_status ?? dto.whatsapp_provider;
+  const providerStatus = provider?.status ?? dto.whatsapp_status ?? 'disabled';
+  const [defaultWindowStart, defaultWindowEnd] = (dto.default_window ?? '').split('-', 2);
+
+  return {
+    active: dto.currently_active ?? dto.active ?? false,
+    mode: dto.mode ?? 'automatic',
+    reason: dto.active_schedule_reason ?? dto.active_schedule_summary ?? dto.reason ?? '',
+    evaluatedAt: dto.evaluated_at_utc ?? dto.evaluated_at ?? dto.generated_at_utc ?? '',
+    localTime: dto.local_time ?? '',
+    timezone: dto.default_timezone ?? dto.timezone ?? 'Asia/Kolkata',
+    activeScheduleId: dto.active_schedule_id ?? null,
+    activeScheduleName: dto.active_schedule_name ?? null,
+    windowStartTime: dto.window_start_time ?? defaultWindowStart ?? null,
+    windowEndTime: dto.window_end_time ?? defaultWindowEnd ?? null,
+    whatsappReady:
+      dto.whatsapp_ready ??
+      Boolean(provider?.enabled && provider.configured && provider.status === 'ready'),
+    whatsappStatus: providerStatus,
+    whatsappDetail: provider?.detail ?? dto.whatsapp_detail ?? '',
+    unacknowledgedAlerts: finiteNumber(
+      dto.unacknowledged_alerts ?? dto.unacknowledged_alerts_count
+    ),
+    escalatedAlerts: finiteNumber(dto.escalated_alerts ?? dto.escalated_alerts_count),
+    failedDeliveries: finiteNumber(dto.failed_deliveries),
+  };
+}
+
+function mapNightWatchEventFromApi(dto: ApiNightWatchEventDto): NightWatchEventSummary {
+  return {
+    id: dto.id,
+    sourceType: dto.source_type ?? 'unknown',
+    species: dto.species ?? dto.event_category ?? 'Unknown wildlife',
+    confidence: finiteNumber(dto.confidence_score ?? dto.confidence),
+    eventTimestamp: dto.event_timestamp ?? dto.created_at ?? dto.ingested_at ?? '',
+    ingestedAt: dto.ingested_at ?? dto.created_at ?? dto.event_timestamp ?? '',
+    latitude: dto.latitude ?? null,
+    longitude: dto.longitude ?? null,
+    forestRange: dto.forest_range ?? null,
+    riskZoneId: dto.risk_zone_id ?? null,
+    zoneName: dto.zone_name ?? null,
+    processingStatus: dto.processing_status ?? 'unknown',
+    decisionReason: dto.decision_explanation ?? dto.decision_reason ?? '',
+    riskScore: finiteNumber(dto.risk_score),
+    severity: dto.risk_category ?? dto.severity ?? null,
+    alertId: dto.alert_id ?? null,
+    isHeuristicScore: dto.is_heuristic_score ?? true,
+    scoringVersion: dto.scoring_version ?? 'nw-heuristic-v1',
+    scoringBreakdown: dto.scoring_breakdown ?? null,
+  };
+}
+
+export function mapNightWatchDashboardFromApi(
+  dto: ApiNightWatchDashboardDto
+): NightWatchDashboard {
+  const statusDto = { ...dto, ...(dto.status ?? {}) };
+  const provider =
+    dto.whatsapp_provider_status ??
+    dto.whatsapp_provider ??
+    statusDto.whatsapp_provider_status ??
+    statusDto.whatsapp_provider;
+  const activeNightAlerts =
+    dto.active_night_watch_alerts_count ?? dto.active_night_alerts_count;
+
+  return {
+    status: mapNightWatchStatusFromApi(statusDto),
+    activeSchedulesCount: finiteNumber(dto.active_schedules_count),
+    monitoredZonesCount: finiteNumber(dto.monitored_zones_count),
+    activeNightAlertsCount: finiteNumber(activeNightAlerts),
+    criticalNightAlertsCount: finiteNumber(dto.critical_night_alerts_count),
+    unacknowledgedNightAlertsCount: finiteNumber(
+      dto.unacknowledged_night_alerts_count ?? dto.unacknowledged_alerts_count
+    ),
+    escalatedNightAlertsCount: finiteNumber(
+      dto.escalated_night_alerts_count ?? dto.escalated_alerts_count
+    ),
+    failedDeliveriesCount: finiteNumber(dto.failed_deliveries_count),
+    sentWhatsappCount: finiteNumber(dto.sent_whatsapp_count),
+    last24hEventsCount: finiteNumber(dto.total_events ?? dto.last_24h_events_count),
+    whatsappProvider: provider
+      ? mapNotificationChannelStatusFromApi(provider)
+      : {
+          channel: 'whatsapp',
+          enabled: false,
+          configured: false,
+          status: 'disabled',
+          providerName: 'unconfigured',
+          detail: 'WhatsApp provider disabled.',
+        },
+    recentAlerts: (dto.recent_alerts ?? []).map(mapAlertFromApi),
+    recentEvents: (dto.recent_events ?? []).map(mapNightWatchEventFromApi),
   };
 }
 
