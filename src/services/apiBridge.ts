@@ -3841,6 +3841,8 @@ export const apiBridge = {
         isHeuristicScore: Boolean(ev.is_heuristic_score ?? true),
         scoringVersion: String(ev.scoring_version || 'nw-heuristic-v1'),
         scoringBreakdown: ev.scoring_breakdown ?? null,
+        evidenceRef: ev.evidence_ref ?? null,
+        evidenceJson: ev.evidence_json ?? null,
       })),
     };
   },

@@ -18,7 +18,10 @@ import {
   canManageNightWatchSchedules,
   canRetryDeliveryRecord,
   canRetryNightWatchNotifications,
+  extractNightWatchEventMediaMeta,
+  extractNightWatchMediaMeta,
   filterNightWatchAlerts,
+  formatConfidencePercent,
   formatDeliveryStatus,
   formatEscalationLevel,
   summarizePolicyScope,
@@ -26,10 +29,12 @@ import {
   validateEscalationPolicyInput,
   validateScheduleInput,
 } from '../utils/nightWatchHelpers';
+import { AuthImage } from './AuthImage';
 import { NightWatchAlertDetailDrawer } from './NightWatchAlertDetailDrawer';
 import {
   AlertTriangle,
   BellRing,
+  Camera,
   CheckCircle2,
   Clock,
   MessageSquare,
@@ -701,42 +706,79 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
                 <div className="divide-y divide-slate-800">
                   {(dashboard?.recentAlerts.length ? dashboard.recentAlerts : alerts)
                     .slice(0, 6)
-                    .map((alert) => (
-                      <button
-                        key={alert.id}
-                        type="button"
-                        onClick={() => openAlertDrawer(alert.id)}
-                        className="w-full text-left px-4 py-3 hover:bg-slate-800/50 transition flex items-start justify-between gap-3"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                                SEVERITY_BADGE[alert.severity] || SEVERITY_BADGE.Low
-                              }`}
-                            >
-                              {alert.severity}
-                            </span>
-                            <span className="text-xs font-semibold text-white truncate">
-                              {alert.species} · {alert.affectedVillage}
-                            </span>
+                    .map((alert) => {
+                      const media = extractNightWatchMediaMeta(alert, apiBridge.getApiBaseUrl());
+                      return (
+                        <button
+                          key={alert.id}
+                          type="button"
+                          onClick={() => openAlertDrawer(alert.id)}
+                          className="w-full text-left px-4 py-3 hover:bg-slate-800/50 transition flex items-start justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            {media.preferredImageUrl ? (
+                              <div className="w-14 h-14 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 shrink-0">
+                                <AuthImage
+                                  src={media.preferredImageUrl}
+                                  alt={`${media.commonName || alert.species} capture`}
+                                  className="w-full h-full object-cover"
+                                />
+                              </div>
+                            ) : (
+                              <div
+                                className="w-14 h-14 rounded-lg bg-slate-950 border border-dashed border-slate-800 shrink-0 flex items-center justify-center text-slate-600"
+                                title="No captured image"
+                              >
+                                <Camera className="w-4 h-4" />
+                              </div>
+                            )}
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span
+                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                    SEVERITY_BADGE[alert.severity] || SEVERITY_BADGE.Low
+                                  }`}
+                                >
+                                  {alert.severity}
+                                </span>
+                                <span className="text-xs font-semibold text-white truncate">
+                                  {media.commonName || alert.species} · {alert.affectedVillage}
+                                </span>
+                                {media.needsReview && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/60">
+                                    Review
+                                  </span>
+                                )}
+                              </div>
+                              {media.scientificName && (
+                                <div className="text-[11px] italic text-slate-400 truncate">
+                                  {media.scientificName}
+                                  {(media.classificationConfidence ?? media.speciesConfidence) !== null
+                                    ? ` · ${formatConfidencePercent(
+                                        media.classificationConfidence ?? media.speciesConfidence
+                                      )}`
+                                    : ''}
+                                </div>
+                              )}
+                              <div className="text-[11px] text-slate-400 truncate">
+                                {media.cameraCode ? `${media.cameraCode} · ` : ''}
+                                {alert.forestRange || alert.district} · Officer:{' '}
+                                {alert.assignedOfficer || 'Unassigned'} ·{' '}
+                                {alert.acknowledged ? 'Acknowledged' : 'Pending Ack'}
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-[11px] text-slate-400 truncate">
-                            {alert.forestRange || alert.district} · Officer:{' '}
-                            {alert.assignedOfficer || 'Unassigned'} ·{' '}
-                            {alert.acknowledged ? 'Acknowledged' : 'Pending Ack'}
+                          <div className="text-right shrink-0">
+                            <div className="text-[11px] font-mono text-slate-300">
+                              {alert.lifecycleStatus || 'New'}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              {formatTimestamp(alert.triggeredAt || alert.alertTime)}
+                            </div>
                           </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-[11px] font-mono text-slate-300">
-                            {alert.lifecycleStatus || 'New'}
-                          </div>
-                          <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                            {formatTimestamp(alert.triggeredAt || alert.alertTime)}
-                          </div>
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                 </div>
               )}
             </section>
@@ -754,33 +796,64 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-slate-800">
-                  {dashboard.recentEvents.slice(0, 6).map((ev) => (
-                    <div
-                      key={ev.id}
-                      className="px-4 py-3 flex items-start justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white">
-                          {ev.species}{' '}
-                          <span className="text-slate-400 font-normal">
-                            via {ev.sourceType} ({Math.round(ev.confidence * 100)}%)
-                          </span>
+                  {dashboard.recentEvents.slice(0, 6).map((ev) => {
+                    const media = extractNightWatchEventMediaMeta(ev, apiBridge.getApiBaseUrl());
+                    return (
+                      <div
+                        key={ev.id}
+                        className="px-4 py-3 flex items-start justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-start gap-3 min-w-0">
+                          {media.preferredImageUrl ? (
+                            <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 shrink-0">
+                              <AuthImage
+                                src={media.preferredImageUrl}
+                                alt={`${ev.species} capture`}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                          ) : (
+                            <div
+                              className="w-12 h-12 rounded-lg bg-slate-950 border border-dashed border-slate-800 shrink-0 flex items-center justify-center text-slate-600"
+                              title="No captured image"
+                            >
+                              <Camera className="w-4 h-4" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white flex items-center gap-1.5 flex-wrap">
+                              <span>{ev.species}</span>
+                              <span className="text-slate-400 font-normal">
+                                via {media.cameraCode || ev.sourceType} ({Math.round(ev.confidence * 100)}%)
+                              </span>
+                              {media.needsReview && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/60">
+                                  Review
+                                </span>
+                              )}
+                            </div>
+                            {media.scientificName && (
+                              <div className="text-[11px] italic text-slate-400 truncate">
+                                {media.scientificName}
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                              {ev.zoneName || ev.forestRange || 'Monitored Sector'} ·{' '}
+                              {ev.decisionReason}
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                          {ev.zoneName || ev.forestRange || 'Monitored Sector'} ·{' '}
-                          {ev.decisionReason}
+                        <div className="text-right shrink-0">
+                          <div className="font-mono text-slate-200 tabular-nums">
+                            Score {Math.round(ev.riskScore)}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {ev.processingStatus}
+                          </div>
                         </div>
                       </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-mono text-slate-200 tabular-nums">
-                          Score {Math.round(ev.riskScore)}
-                        </div>
-                        <div className="text-[10px] font-mono text-slate-500">
-                          {ev.processingStatus}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -867,57 +940,100 @@ export const NightWatchView: React.FC<NightWatchViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredAlerts.map((alert) => (
-                    <tr
-                      key={alert.id}
-                      className="hover:bg-slate-800/40 transition cursor-pointer"
-                      onClick={() => openAlertDrawer(alert.id)}
-                      data-testid={`nw-alert-row-${alert.id}`}
-                    >
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <span
-                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                            SEVERITY_BADGE[alert.severity] || SEVERITY_BADGE.Low
-                          }`}
-                        >
-                          {alert.severity}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-white">{alert.species}</div>
-                        <div className="text-[11px] text-slate-400">{alert.affectedVillage}</div>
-                      </td>
-                      <td className="py-3 px-4 text-slate-300">
-                        {alert.forestRange || alert.district}
-                      </td>
-                      <td className="py-3 px-4 text-slate-200">
-                        {alert.assignedOfficer || 'Unassigned'}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-medium text-slate-100">
-                          {alert.lifecycleStatus || 'New'}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {alert.acknowledged ? 'Ack received' : 'Awaiting ack'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                        {formatTimestamp(alert.triggeredAt || alert.alertTime)}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openAlertDrawer(alert.id);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold transition"
-                        >
-                          Open
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  filteredAlerts.map((alert) => {
+                    const media = extractNightWatchMediaMeta(alert, apiBridge.getApiBaseUrl());
+                    return (
+                      <tr
+                        key={alert.id}
+                        className="hover:bg-slate-800/40 transition cursor-pointer"
+                        onClick={() => openAlertDrawer(alert.id)}
+                        data-testid={`nw-alert-row-${alert.id}`}
+                      >
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                              SEVERITY_BADGE[alert.severity] || SEVERITY_BADGE.Low
+                            }`}
+                          >
+                            {alert.severity}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2.5">
+                            {media.preferredImageUrl ? (
+                              <div className="w-11 h-11 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 shrink-0">
+                                <AuthImage
+                                  src={media.preferredImageUrl}
+                                  alt={`${media.commonName || alert.species} capture`}
+                                  className="w-full h-full object-cover"
+                                />
+                              </div>
+                            ) : (
+                              <div
+                                className="w-11 h-11 rounded-lg bg-slate-950 border border-dashed border-slate-800 shrink-0 flex items-center justify-center text-slate-600"
+                                title="No capture"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-semibold text-white flex items-center gap-1.5 flex-wrap">
+                                <span>{media.commonName || alert.species}</span>
+                                {(media.classificationConfidence ?? media.speciesConfidence) !== null && (
+                                  <span className="font-mono text-[10px] text-emerald-300">
+                                    {formatConfidencePercent(
+                                      media.classificationConfidence ?? media.speciesConfidence
+                                    )}
+                                  </span>
+                                )}
+                                {media.needsReview && (
+                                  <span className="text-[10px] font-semibold px-1 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/60">
+                                    Review
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate">
+                                {media.scientificName ? (
+                                  <span className="italic mr-1">{media.scientificName} ·</span>
+                                ) : null}
+                                {alert.affectedVillage}
+                                {media.cameraCode ? ` · ${media.cameraCode}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-slate-300">
+                          {alert.forestRange || alert.district}
+                        </td>
+                        <td className="py-3 px-4 text-slate-200">
+                          {alert.assignedOfficer || 'Unassigned'}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-100">
+                            {alert.lifecycleStatus || 'New'}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {alert.acknowledged ? 'Ack received' : 'Awaiting ack'}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                          {formatTimestamp(alert.triggeredAt || alert.alertTime)}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openAlertDrawer(alert.id);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold transition"
+                          >
+                            Open
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

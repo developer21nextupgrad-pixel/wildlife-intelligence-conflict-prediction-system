@@ -6,9 +6,13 @@ import {
   canPerformOfficerActions,
   canRetryDeliveryRecord,
   canRetryNightWatchNotifications,
+  extractNightWatchEventMediaMeta,
+  extractNightWatchMediaMeta,
   filterNightWatchAlerts,
+  formatConfidencePercent,
   formatDeliveryStatus,
   formatEscalationLevel,
+  resolveSafeNightWatchMediaUrl,
   validateEscalationPolicyInput,
   validateScheduleInput,
 } from './nightWatchHelpers';
@@ -183,4 +187,82 @@ test('policy and schedule validators reject invalid inputs and accept valid conf
   assert.equal(formatEscalationLevel(0), 'L0 · Primary');
   assert.equal(formatEscalationLevel(1), 'L1 · Backup');
   assert.equal(formatEscalationLevel(2), 'L2 · Supervisor');
+});
+
+test('resolveSafeNightWatchMediaUrl rejects unsafe schemes and raw storage keys', () => {
+  assert.equal(
+    resolveSafeNightWatchMediaUrl('/api/v1/cctv/events/ev-1/crop', 'http://localhost:8000/api/v1'),
+    'http://localhost:8000/api/v1/cctv/events/ev-1/crop'
+  );
+  assert.equal(
+    resolveSafeNightWatchMediaUrl('/api/v1/cctv/events/ev-1/snapshot', '/api/v1'),
+    '/api/v1/cctv/events/ev-1/snapshot'
+  );
+  assert.equal(
+    resolveSafeNightWatchMediaUrl('https://media.example.org/crop.jpg', 'http://localhost:8000/api/v1'),
+    'https://media.example.org/crop.jpg'
+  );
+  assert.equal(resolveSafeNightWatchMediaUrl('javascript:alert(1)', '/api/v1'), null);
+  assert.equal(resolveSafeNightWatchMediaUrl('data:image/svg+xml;base64,abc', '/api/v1'), null);
+  assert.equal(
+    resolveSafeNightWatchMediaUrl('cctv-snapshots/CAM-1/2026-12-06/ev-1.jpg', '/api/v1'),
+    null
+  );
+});
+
+test('extractNightWatchMediaMeta prioritizes crop image and preserves species/camera/review fields', () => {
+  const meta = extractNightWatchMediaMeta(
+    {
+      species: 'Bengal Tiger',
+      affectedVillage: 'Maddur Border',
+      alertTime: '2026-12-06T23:30:00Z',
+      imageUrl: '/api/v1/cctv/events/ev-1/snapshot',
+      supportingEvidence: {
+        crop_image_url: '/api/v1/cctv/events/ev-1/crop',
+        snapshot_url: '/api/v1/cctv/events/ev-1/snapshot',
+        common_name: 'Red Fox',
+        scientific_name: 'Vulpes vulpes',
+        taxonomy_id: 'tax-vulpes-vulpes',
+        taxonomic_rank: 'species',
+        detector_confidence: 0.94,
+        species_confidence: 0.88,
+        classification_confidence: 0.88,
+        classification_status: 'species_confirmed',
+        needs_review: true,
+        uncertainty_reason: 'low_light',
+        camera_code: 'CAM-NW-01',
+        camera_name: 'North Gate Thermal',
+        location_name: 'North Corridor',
+        animal_code: 'FOX-004',
+      },
+    },
+    'http://localhost:8000/api/v1'
+  );
+
+  assert.equal(meta.cropImageUrl, 'http://localhost:8000/api/v1/cctv/events/ev-1/crop');
+  assert.equal(meta.snapshotUrl, 'http://localhost:8000/api/v1/cctv/events/ev-1/snapshot');
+  assert.equal(meta.preferredImageUrl, meta.cropImageUrl);
+  assert.equal(meta.scientificName, 'Vulpes vulpes');
+  assert.equal(meta.cameraCode, 'CAM-NW-01');
+  assert.equal(meta.needsReview, true);
+  assert.equal(meta.uncertaintyReason, 'low_light');
+  assert.equal(formatConfidencePercent(meta.speciesConfidence), '88%');
+  assert.equal(formatConfidencePercent(meta.detectorConfidence), '94%');
+  assert.equal(formatConfidencePercent(null), '—');
+
+  const evMeta = extractNightWatchEventMediaMeta(
+    {
+      evidenceRef: 'cctv-snapshots/CAM-NW-01/2026-12-06/raw.jpg',
+      evidenceJson: {
+        snapshot_url: '/api/v1/cctv/events/ev-2/snapshot',
+        camera_code: 'CAM-NW-02',
+        scientific_name: 'Panthera tigris',
+        needs_review: false,
+      },
+    },
+    '/api/v1'
+  );
+  assert.equal(evMeta.preferredImageUrl, '/api/v1/cctv/events/ev-2/snapshot');
+  assert.equal(evMeta.cameraCode, 'CAM-NW-02');
+  assert.equal(evMeta.scientificName, 'Panthera tigris');
 });

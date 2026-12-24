@@ -136,6 +136,7 @@ class CctvDetectionEventResponse(BaseModel):
     forest_range: str
     village_id: uuid.UUID | None = None
     snapshot_url: str | None = None
+    crop_image_url: str | None = None
     generated_sighting_id: uuid.UUID | None = None
     generated_alert_ids: list[str] = Field(default_factory=list)
     alert_triggered: bool = False

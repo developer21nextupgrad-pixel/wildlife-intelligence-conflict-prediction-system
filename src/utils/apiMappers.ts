@@ -227,6 +227,7 @@ export interface ApiAlertDto {
   resolved_by?: string | null;
   resolution_notes?: string | null;
   updated_by?: string | null;
+  image_url?: string | null;
   risk_reason?: string | null;
   is_demo: boolean;
   created_at?: string;
@@ -710,6 +711,11 @@ export function mapAlertFromApi(dto: ApiAlertDto): AlertNotification {
     resolvedBy: dto.resolved_by ?? undefined,
     resolutionNotes: dto.resolution_notes ?? undefined,
     updatedBy: dto.updated_by ?? undefined,
+    imageUrl:
+      typeof dto.image_url === 'string' &&
+      (dto.image_url.trim().startsWith('/') || /^https?:\/\//i.test(dto.image_url.trim()))
+        ? dto.image_url.trim()
+        : undefined,
     riskReason: dto.risk_reason ?? undefined,
     isDemo: dto.is_demo,
     createdAt: dto.created_at,

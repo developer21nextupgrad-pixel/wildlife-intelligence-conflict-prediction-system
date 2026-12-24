@@ -73,6 +73,7 @@ export interface ApiCctvDetectionEventDto {
   forest_range: string;
   village_id?: string | null;
   snapshot_url?: string | null;
+  crop_image_url?: string | null;
   generated_sighting_id?: string | null;
   generated_alert_ids?: string[];
   alert_triggered?: boolean;
@@ -295,6 +296,7 @@ export function mapCctvEventFromApi(
     forestRange: dto.forest_range,
     villageId: dto.village_id ?? null,
     snapshotUrl: resolveVideoApiMediaUrl(dto.snapshot_url, apiBaseUrl),
+    cropImageUrl: resolveVideoApiMediaUrl(dto.crop_image_url, apiBaseUrl),
     generatedSightingId: dto.generated_sighting_id ?? null,
     generatedAlertIds: Array.isArray(dto.generated_alert_ids) ? dto.generated_alert_ids : [],
     alertTriggered: Boolean(dto.alert_triggered),

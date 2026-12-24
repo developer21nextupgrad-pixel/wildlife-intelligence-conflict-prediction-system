@@ -373,3 +373,37 @@ test('mapVillageFromApi and mapRiskZoneFromGeoJson convert API DTOs and [lng, la
   assert.equal(riskZone.isDemo, true);
 });
 
+test('mapAlertFromApi maps safe image_url values and drops unsafe schemes or raw storage keys', () => {
+  const baseAlert = {
+    id: 'a-img-1',
+    title: 'Night Watch Alert',
+    message: 'Bengal Tiger detected',
+    severity: 'High' as const,
+    species: 'Bengal Tiger' as const,
+    affected_village: 'Maddur',
+    district: 'Bandipur',
+    latitude: 11.66,
+    longitude: 76.62,
+    alert_time: '2026-12-06 23:15 UTC',
+    acknowledged: false,
+    response_status: 'Pending Dispatch' as const,
+    is_demo: false,
+  };
+
+  assert.equal(
+    mapAlertFromApi({ ...baseAlert, image_url: '/api/v1/cctv/events/ev-1/snapshot' }).imageUrl,
+    '/api/v1/cctv/events/ev-1/snapshot'
+  );
+  assert.equal(
+    mapAlertFromApi({ ...baseAlert, image_url: 'https://media.example.org/snap.jpg' }).imageUrl,
+    'https://media.example.org/snap.jpg'
+  );
+  assert.equal(
+    mapAlertFromApi({ ...baseAlert, image_url: 'cctv-snapshots/CAM-1/ev-1.jpg' }).imageUrl,
+    undefined
+  );
+  assert.equal(
+    mapAlertFromApi({ ...baseAlert, image_url: 'javascript:alert(1)' }).imageUrl,
+    undefined
+  );
+});
