@@ -253,3 +253,130 @@ export function summarizePolicyScope(policy: Pick<NightWatchEscalationPolicy, 'f
   if (policy.forestRange) return `Range: ${policy.forestRange}`;
   return 'Division-wide Default';
 }
+
+export function resolveSafeNightWatchMediaUrl(
+  rawUrl: unknown,
+  apiBaseUrl: string
+): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  // Strictly reject dangerous schemes and raw object-storage keys (no leading '/' and not http(s))
+  if (/^(javascript|data|vbscript|blob|file):/i.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (!trimmed.startsWith('/')) return null;
+  const base = apiBaseUrl.replace(/\/+$/, '');
+  if (trimmed.startsWith('/api/v1/')) {
+    return `${base}${trimmed.slice('/api/v1'.length)}`;
+  }
+  return `${base}${trimmed}`;
+}
+
+export interface NightWatchMediaMeta {
+  cropImageUrl: string | null;
+  snapshotUrl: string | null;
+  preferredImageUrl: string | null;
+  commonName: string | null;
+  scientificName: string | null;
+  taxonomyId: string | null;
+  taxonomicRank: string | null;
+  detectorConfidence: number | null;
+  speciesConfidence: number | null;
+  classificationConfidence: number | null;
+  classificationStatus: string | null;
+  needsReview: boolean;
+  uncertaintyReason: string | null;
+  cameraCode: string | null;
+  cameraName: string | null;
+  locationName: string | null;
+  animalCode: string | null;
+  timestamp: string | null;
+}
+
+function asOptionalString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asOptionalNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function extractNightWatchMediaMeta(
+  alert: Pick<
+    AlertNotification,
+    'species' | 'imageUrl' | 'supportingEvidence' | 'triggeredAt' | 'alertTime' | 'affectedVillage'
+  >,
+  apiBaseUrl: string
+): NightWatchMediaMeta {
+  const ev =
+    alert.supportingEvidence && typeof alert.supportingEvidence === 'object'
+      ? alert.supportingEvidence
+      : {};
+  const cropImageUrl = resolveSafeNightWatchMediaUrl(ev.crop_image_url, apiBaseUrl);
+  const snapshotUrl =
+    resolveSafeNightWatchMediaUrl(ev.snapshot_url, apiBaseUrl) ||
+    resolveSafeNightWatchMediaUrl(alert.imageUrl, apiBaseUrl);
+  return {
+    cropImageUrl,
+    snapshotUrl,
+    preferredImageUrl: cropImageUrl || snapshotUrl,
+    commonName: asOptionalString(ev.common_name) || asOptionalString(alert.species),
+    scientificName: asOptionalString(ev.scientific_name),
+    taxonomyId: asOptionalString(ev.taxonomy_id),
+    taxonomicRank: asOptionalString(ev.taxonomic_rank),
+    detectorConfidence: asOptionalNumber(ev.detector_confidence),
+    speciesConfidence: asOptionalNumber(ev.species_confidence),
+    classificationConfidence: asOptionalNumber(ev.classification_confidence),
+    classificationStatus: asOptionalString(ev.classification_status),
+    needsReview: Boolean(ev.needs_review),
+    uncertaintyReason: asOptionalString(ev.uncertainty_reason),
+    cameraCode: asOptionalString(ev.camera_code),
+    cameraName: asOptionalString(ev.camera_name),
+    locationName: asOptionalString(ev.location_name) || asOptionalString(alert.affectedVillage),
+    animalCode: asOptionalString(ev.animal_code),
+    timestamp: asOptionalString(alert.triggeredAt) || asOptionalString(alert.alertTime),
+  };
+}
+
+export function extractNightWatchEventMediaMeta(
+  event: {
+    evidenceRef?: string | null;
+    evidenceJson?: Record<string, unknown> | null;
+  },
+  apiBaseUrl: string
+): {
+  cropImageUrl: string | null;
+  snapshotUrl: string | null;
+  preferredImageUrl: string | null;
+  scientificName: string | null;
+  cameraCode: string | null;
+  cameraName: string | null;
+  classificationStatus: string | null;
+  needsReview: boolean;
+} {
+  const ev = event.evidenceJson && typeof event.evidenceJson === 'object' ? event.evidenceJson : {};
+  const cropImageUrl = resolveSafeNightWatchMediaUrl(ev.crop_image_url, apiBaseUrl);
+  const snapshotUrl =
+    resolveSafeNightWatchMediaUrl(ev.snapshot_url, apiBaseUrl) ||
+    resolveSafeNightWatchMediaUrl(event.evidenceRef, apiBaseUrl);
+  return {
+    cropImageUrl,
+    snapshotUrl,
+    preferredImageUrl: cropImageUrl || snapshotUrl,
+    scientificName: asOptionalString(ev.scientific_name),
+    cameraCode: asOptionalString(ev.camera_code),
+    cameraName: asOptionalString(ev.camera_name),
+    classificationStatus: asOptionalString(ev.classification_status),
+    needsReview: Boolean(ev.needs_review),
+  };
+}
+
+export function formatConfidencePercent(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const pct = value <= 1 ? value * 100 : value;
+  return `${Math.round(pct)}%`;
+}

@@ -462,6 +462,9 @@ def _load_recent_night_watch_alerts(
 def build_event_dict_from_cctv(
     event: CctvDetectionEvent,
     camera: CctvCamera,
+    *,
+    crop_object_key: str | None = None,
+    api_prefix: str = "/api/v1",
 ) -> dict[str, Any]:
     """Adapt a live ``CctvDetectionEvent`` into a canonical Night Watch ingestion payload."""
     category = normalize_event_category(
@@ -469,6 +472,16 @@ def build_event_dict_from_cctv(
         detector_category=event.category,
     )
     confidence = float(event.species_confidence or event.detector_confidence or 0.0)
+    prefix = (api_prefix or "/api/v1").rstrip("/")
+    snapshot_url = (
+        f"{prefix}/cctv/events/{event.id}/snapshot" if event.snapshot_object_key else None
+    )
+    if crop_object_key:
+        crop_image_url: str | None = f"{prefix}/cctv/events/{event.id}/crop"
+    elif event.embedding_id:
+        crop_image_url = f"{prefix}/animal-intelligence/crops/{event.embedding_id}/image"
+    else:
+        crop_image_url = None
     return {
         "source_type": "live_cctv",
         "source_id": str(camera.id),
@@ -485,16 +498,32 @@ def build_event_dict_from_cctv(
         "confidence_score": confidence,
         "track_id": int(event.track_id),
         "is_verified_source": False,
-        "evidence_ref": event.snapshot_object_key,
+        "evidence_ref": snapshot_url,
         "evidence_json": {
+            "event_id": str(event.id),
             "camera_code": camera.camera_code,
             "camera_name": camera.name,
             "location_name": event.location_name,
             "track_id": event.track_id,
             "detector_confidence": event.detector_confidence,
             "species_confidence": event.species_confidence,
+            "classification_confidence": getattr(event, "classification_confidence", None),
+            "common_name": event.common_name,
+            "scientific_name": event.scientific_name,
+            "taxonomic_rank": getattr(event, "taxonomic_rank", None),
+            "classification_status": getattr(event, "classification_status", None),
+            "taxonomy_id": getattr(event, "taxonomy_id", None),
+            "original_prediction": getattr(event, "original_prediction", None),
+            "uncertainty_reason": getattr(event, "uncertainty_reason", None),
+            "needs_review": bool(getattr(event, "needs_review", False)),
+            "bbox": event.bbox or {},
             "reid_decision": event.reid_decision,
             "animal_code": event.animal_code,
+            "embedding_id": str(event.embedding_id) if event.embedding_id else None,
+            "snapshot_object_key": event.snapshot_object_key,
+            "snapshot_url": snapshot_url,
+            "crop_object_key": crop_object_key,
+            "crop_image_url": crop_image_url,
         },
         "idempotency_key": f"live_cctv:{event.id}",
     }
@@ -1085,6 +1114,8 @@ def process_night_watch_event_record(
         except ValueError:
             animal_det_uuid = None
 
+    merged_supporting_evidence = {**ev_json, **(risk_res.supporting_evidence or {})}
+
     try:
         with db.begin_nested():
             alert, created_new, notification_payload = create_night_watch_alert(
@@ -1109,7 +1140,7 @@ def process_night_watch_event_record(
                 evidence_ref=record.evidence_ref,
                 event_fingerprint=fingerprint,
                 decision_explanation=risk_res.decision_explanation,
-                supporting_evidence=risk_res.supporting_evidence,
+                supporting_evidence=merged_supporting_evidence,
                 risk_factors=risk_res.risk_factors,
                 schedule_context=schedule_context,
                 assigned_officer_ids=(

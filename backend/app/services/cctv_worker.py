@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
 import logging
+import math
 import os
 import queue
 import threading
@@ -50,6 +51,52 @@ from app.services.video_detection import draw_detections_on_frame
 from app.services.video_tracker import ByteTrackWildlifeTracker
 
 logger = logging.getLogger("wicps.cctv.worker")
+
+MIN_ANIMAL_CROP_PX = 16
+
+
+def extract_validated_animal_crop(
+    pil_image: Image.Image,
+    bbox: dict[str, Any] | None,
+    *,
+    min_crop_px: int = MIN_ANIMAL_CROP_PX,
+) -> Image.Image | None:
+    """Extract a validated animal crop from a normalized bbox (xmin, ymin, width, height).
+
+    Returns ``None`` instead of silently falling back to the full frame when the bbox is
+    missing, non-numeric, non-positive, out of bounds, or smaller than ``min_crop_px``.
+    """
+    if not isinstance(bbox, dict):
+        return None
+    img_w, img_h = pil_image.size
+    if img_w <= 0 or img_h <= 0:
+        return None
+    try:
+        xmin = float(bbox["xmin"])
+        ymin = float(bbox["ymin"])
+        width = float(bbox["width"])
+        height = float(bbox["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (xmin, ymin, width, height)):
+        return None
+    if width <= 0.0 or height <= 0.0:
+        return None
+    if xmin >= 1.0 or ymin >= 1.0 or (xmin + width) <= 0.0 or (ymin + height) <= 0.0:
+        return None
+
+    clamped_x0 = max(0.0, min(1.0, xmin))
+    clamped_y0 = max(0.0, min(1.0, ymin))
+    clamped_x1 = max(0.0, min(1.0, xmin + width))
+    clamped_y1 = max(0.0, min(1.0, ymin + height))
+    cx0 = int(round(clamped_x0 * img_w))
+    cy0 = int(round(clamped_y0 * img_h))
+    cx1 = int(round(clamped_x1 * img_w))
+    cy1 = int(round(clamped_y1 * img_h))
+    min_px = max(1, int(min_crop_px))
+    if (cx1 - cx0) < min_px or (cy1 - cy0) < min_px:
+        return None
+    return pil_image.crop((cx0, cy0, cx1, cy1))
 
 
 class CctvFrameSource(Protocol):
@@ -578,15 +625,7 @@ class CctvCameraWorker:
                         continue
 
                     bbox_dict = item.bbox or {}
-                    cx0 = max(0, int(round(float(bbox_dict.get("xmin", 0.0)) * img_w)))
-                    cy0 = max(0, int(round(float(bbox_dict.get("ymin", 0.0)) * img_h)))
-                    cbw = max(1, int(round(float(bbox_dict.get("width", 1.0)) * img_w)))
-                    cbh = max(1, int(round(float(bbox_dict.get("height", 1.0)) * img_h)))
-                    cx1 = min(img_w, cx0 + cbw)
-                    cy1 = min(img_h, cy0 + cbh)
-                    animal_crop = (
-                        pil_rgb.crop((cx0, cy0, cx1, cy1)) if (cx1 > cx0 and cy1 > cy0) else pil_rgb
-                    )
+                    animal_crop = extract_validated_animal_crop(pil_rgb, bbox_dict)
 
                     detected_at = datetime.now(timezone.utc)
                     with self.session_factory() as db:

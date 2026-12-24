@@ -235,6 +235,7 @@ export interface AlertNotification {
   resolvedBy?: string;
   resolutionNotes?: string;
   updatedBy?: string;
+  imageUrl?: string;
   riskReason?: string;
   isDemo?: boolean;
   createdAt?: string;
@@ -1328,6 +1329,7 @@ export interface CctvDetectionEventRecord {
   forestRange: string;
   villageId?: string | null;
   snapshotUrl?: string | null;
+  cropImageUrl?: string | null;
   generatedSightingId?: string | null;
   generatedAlertIds: string[];
   alertTriggered: boolean;
@@ -1985,6 +1987,8 @@ export interface NightWatchEventSummary {
   isHeuristicScore: boolean;
   scoringVersion: string;
   scoringBreakdown?: Record<string, unknown> | null;
+  evidenceRef?: string | null;
+  evidenceJson?: Record<string, unknown> | null;
 }
 
 export interface NightWatchDashboard {

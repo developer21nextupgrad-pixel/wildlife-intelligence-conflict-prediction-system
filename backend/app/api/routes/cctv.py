@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.database import get_db, is_postgres_backend
 from app.core.security import AuthenticatedPrincipal, require_roles
-from app.models import CctvCamera, CctvDetectionEvent, Village
+from app.models import AnimalEmbedding, CctvCamera, CctvDetectionEvent, Village
 from app.schemas.cctv import (
     CctvCameraCreate,
     CctvCameraListResponse,
@@ -34,6 +34,7 @@ from app.schemas.cctv import (
     CctvDetectionEventResponse,
     CctvWorkerHealthResponse,
 )
+from app.services.cctv_integration import build_cctv_crop_object_key
 from app.services.cctv_security import (
     build_safe_stream_hint,
     decrypt_cctv_secret,
@@ -47,7 +48,7 @@ from app.services.cctv_worker import (
 )
 from app.services.filters import paginate_select
 from app.services.spatial import make_point_geom, resolve_village_id
-from app.services.storage import ObjectStorageBackend, get_storage_backend
+from app.services.storage import ObjectStorageBackend, ObjectStorageError, get_storage_backend
 
 logger = logging.getLogger("wicps.cctv.routes")
 
@@ -149,6 +150,11 @@ def _event_to_response(
         village_id=ev.village_id,
         snapshot_url=(
             f"{api_prefix}/cctv/events/{ev.id}/snapshot" if ev.snapshot_object_key else None
+        ),
+        crop_image_url=(
+            f"{api_prefix}/cctv/events/{ev.id}/crop"
+            if (ev.category == "animal" or ev.embedding_id is not None)
+            else None
         ),
         generated_sighting_id=ev.generated_sighting_id,
         generated_alert_ids=list(ev.generated_alert_ids or []),
@@ -705,11 +711,86 @@ def get_cctv_event_snapshot(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event snapshot not found.")
     try:
         data = storage.get_bytes(ev.snapshot_object_key)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Stored event snapshot file not found.",
         )
+    except ObjectStorageError:
+        logger.exception("Storage error reading CCTV snapshot for event=%s", event_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Object storage is temporarily unavailable.",
+        )
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get(
+    "/events/{event_id}/crop",
+    dependencies=[Depends(require_roles("operator"))],
+)
+def get_cctv_event_crop(
+    event_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    storage: ObjectStorageBackend = Depends(get_storage_backend),
+) -> Response:
+    ev = db.get(CctvDetectionEvent, event_id)
+    if ev is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Detection event not found.")
+
+    candidate_keys: list[str] = []
+    if ev.embedding_id is not None:
+        emb = db.get(AnimalEmbedding, ev.embedding_id)
+        if emb is not None and emb.crop_object_key:
+            candidate_keys.append(emb.crop_object_key)
+
+    cam = db.get(CctvCamera, ev.cctv_camera_id)
+    if cam is not None and ev.detected_at is not None:
+        det_at = ev.detected_at
+        if det_at.tzinfo is None:
+            det_at = det_at.replace(tzinfo=timezone.utc)
+        date_prefix = det_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        deterministic_key = build_cctv_crop_object_key(cam.camera_code, date_prefix, ev.id)
+        if deterministic_key not in candidate_keys:
+            candidate_keys.append(deterministic_key)
+
+    if not candidate_keys:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Animal crop image not available for this event.",
+        )
+
+    data: bytes | None = None
+    storage_failed = False
+    for key in candidate_keys:
+        try:
+            data = storage.get_bytes(key)
+            break
+        except (FileNotFoundError, ValueError):
+            continue
+        except ObjectStorageError:
+            storage_failed = True
+            logger.exception("Storage error reading CCTV crop for event=%s", event_id)
+            break
+
+    if storage_failed:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Object storage is temporarily unavailable.",
+        )
+    if data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored animal crop image not found.",
+        )
+
     return Response(
         content=data,
         media_type="image/jpeg",

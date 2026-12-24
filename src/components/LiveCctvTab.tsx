@@ -1013,13 +1013,31 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
               </div>
             </div>
             <div className="p-4 space-y-3">
-              {selectedEvent.snapshotUrl && (
-                <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
-                  <AuthImage
-                    src={selectedEvent.snapshotUrl}
-                    alt={`Annotated detection snapshot of ${selectedEvent.speciesLabel}`}
-                    className="w-full h-full object-contain"
-                  />
+              {(selectedEvent.snapshotUrl || selectedEvent.cropImageUrl) && (
+                <div className="grid grid-cols-1 md:grid-cols-[1fr_200px] gap-3">
+                  {selectedEvent.snapshotUrl && (
+                    <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+                      <AuthImage
+                        src={selectedEvent.snapshotUrl}
+                        alt={`Annotated detection snapshot of ${selectedEvent.speciesLabel}`}
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  )}
+                  {selectedEvent.cropImageUrl && (
+                    <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex flex-col">
+                      <div className="px-2.5 py-1.5 border-b border-slate-800 text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                        Animal Crop
+                      </div>
+                      <div className="flex-1 min-h-[140px] flex items-center justify-center p-1">
+                        <AuthImage
+                          src={selectedEvent.cropImageUrl}
+                          alt={`Individual animal crop of ${selectedEvent.speciesLabel}`}
+                          className="w-full h-full max-h-48 object-contain rounded"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               <div className="space-y-1.5">

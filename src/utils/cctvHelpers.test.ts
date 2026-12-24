@@ -123,6 +123,7 @@ test('mapCctvCameraFromApi and mapCctvEventFromApi map snake_case DTOs cleanly',
       location_name: 'Mangala East',
       forest_range: 'Bandipur',
       snapshot_url: '/api/v1/cctv/events/ev-1/snapshot',
+      crop_image_url: '/api/v1/cctv/events/ev-1/crop',
       generated_sighting_id: 'sight-1',
       generated_alert_ids: ['alert-1'],
       alert_triggered: true,
@@ -133,4 +134,5 @@ test('mapCctvCameraFromApi and mapCctvEventFromApi map snake_case DTOs cleanly',
   assert.equal(ev.trackId, 3);
   assert.equal(ev.alertTriggered, true);
   assert.equal(ev.snapshotUrl, '/api/v1/cctv/events/ev-1/snapshot');
+  assert.equal(ev.cropImageUrl, '/api/v1/cctv/events/ev-1/crop');
 });

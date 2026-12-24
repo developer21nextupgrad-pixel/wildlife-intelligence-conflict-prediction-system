@@ -1291,16 +1291,26 @@ def get_animal_crop_image(
         )
     try:
         data = storage.get_bytes(emb.crop_object_key)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Stored animal crop JPEG could not be located.",
         ) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "ObjectStorageError":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Object storage is temporarily unavailable.",
+            ) from exc
+        raise
 
     return Response(
         content=data,
         media_type="image/jpeg",
-        headers={"Cache-Control": "private, no-cache"},
+        headers={
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

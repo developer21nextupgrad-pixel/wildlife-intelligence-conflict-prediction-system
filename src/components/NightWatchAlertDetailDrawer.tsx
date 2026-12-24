@@ -6,21 +6,27 @@ import {
   ForestOfficerRecord,
   NightWatchEscalationEvent,
 } from '../types';
+import { apiBridge } from '../services/apiBridge';
 import { AuthenticatedUserProfile } from '../utils/authStorage';
 import {
   canPerformOfficerActions,
   canRetryDeliveryRecord,
   canRetryNightWatchNotifications,
+  extractNightWatchMediaMeta,
+  formatConfidencePercent,
   formatDeliveryStatus,
   formatEscalationLevel,
   formatTriggerType,
 } from '../utils/nightWatchHelpers';
+import { AuthImage } from './AuthImage';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Camera,
   CheckCircle2,
   Clock,
   MapPin,
+  Maximize2,
   MessageSquare,
   RefreshCw,
   ShieldAlert,
@@ -92,10 +98,13 @@ export const NightWatchAlertDetailDrawer: React.FC<NightWatchAlertDetailDrawerPr
   const [remarks, setRemarks] = useState('');
   const [escalateTargetId, setEscalateTargetId] = useState('');
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [activeMediaView, setActiveMediaView] = useState<'crop' | 'snapshot'>('crop');
+  const [enlargedMedia, setEnlargedMedia] = useState<{ url: string; label: string } | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
 
   const alert = bundle?.alert || null;
+  const mediaMeta = alert ? extractNightWatchMediaMeta(alert, apiBridge.getApiBaseUrl()) : null;
   const canAct = canPerformOfficerActions(currentUser);
   const canRetry = canRetryNightWatchNotifications(currentUser);
 
@@ -103,8 +112,19 @@ export const NightWatchAlertDetailDrawer: React.FC<NightWatchAlertDetailDrawerPr
     if (!isOpen) {
       setRemarks('');
       setEscalateTargetId('');
+      setEnlargedMedia(null);
     }
-  }, [isOpen, alert?.id]);
+    setActiveMediaView(mediaMeta?.cropImageUrl ? 'crop' : 'snapshot');
+  }, [isOpen, alert?.id, mediaMeta?.cropImageUrl]);
+
+  useEffect(() => {
+    if (!enlargedMedia) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEnlargedMedia(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [enlargedMedia]);
 
   // Mount clean Leaflet mini-map for alert coordinates
   useEffect(() => {
@@ -243,8 +263,176 @@ export const NightWatchAlertDetailDrawer: React.FC<NightWatchAlertDetailDrawerPr
             </div>
           )}
 
-          {alert && (
+          {alert && mediaMeta && (
             <>
+              {/* Captured Animal Evidence */}
+              <div
+                className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3"
+                data-testid="nw-captured-evidence"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                    Captured Animal Evidence
+                  </div>
+                  {(mediaMeta.cropImageUrl || mediaMeta.snapshotUrl) && (
+                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-[11px]">
+                      {mediaMeta.cropImageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveMediaView('crop')}
+                          className={`px-2 py-0.5 rounded-md font-medium transition ${
+                            activeMediaView === 'crop'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Animal Crop
+                        </button>
+                      )}
+                      {mediaMeta.snapshotUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveMediaView('snapshot')}
+                          className={`px-2 py-0.5 rounded-md font-medium transition ${
+                            activeMediaView === 'snapshot' || !mediaMeta.cropImageUrl
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Annotated Frame
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {(() => {
+                  const selectedUrl =
+                    activeMediaView === 'crop'
+                      ? mediaMeta.cropImageUrl || mediaMeta.snapshotUrl
+                      : mediaMeta.snapshotUrl || mediaMeta.cropImageUrl;
+                  const isShowingCrop =
+                    Boolean(selectedUrl) && selectedUrl === mediaMeta.cropImageUrl;
+                  const imageAlt = `${
+                    isShowingCrop ? 'Individual animal crop' : 'Annotated CCTV snapshot'
+                  } of ${mediaMeta.commonName || alert.species}`;
+
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-3 items-start">
+                      {selectedUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEnlargedMedia({
+                              url: selectedUrl,
+                              label: `${mediaMeta.commonName || alert.species} · ${
+                                isShowingCrop ? 'Animal Crop' : 'Annotated CCTV Snapshot'
+                              }`,
+                            })
+                          }
+                          className="group relative w-full h-40 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 hover:border-emerald-500/70 transition focus:outline-none focus:border-emerald-500"
+                          title="Click to enlarge image"
+                        >
+                          <AuthImage
+                            src={selectedUrl}
+                            alt={imageAlt}
+                            className="w-full h-full object-contain"
+                          />
+                          <span className="absolute bottom-1.5 right-1.5 p-1 rounded bg-slate-950/80 text-slate-200 opacity-80 group-hover:opacity-100">
+                            <Maximize2 className="w-3 h-3" />
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="w-full h-36 rounded-lg bg-slate-950 border border-dashed border-slate-700 flex flex-col items-center justify-center gap-1.5 text-slate-500 text-xs px-3 text-center">
+                          <Camera className="w-5 h-5" />
+                          <span>No captured image attached</span>
+                        </div>
+                      )}
+
+                      <div className="space-y-2 text-xs min-w-0">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-white">
+                              {mediaMeta.commonName || 'Unknown species'}
+                            </span>
+                            {mediaMeta.needsReview && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-700/70 inline-flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" />
+                                Needs Review
+                              </span>
+                            )}
+                            {mediaMeta.animalCode && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/80 text-sky-300 border border-sky-700/70">
+                                {mediaMeta.animalCode}
+                              </span>
+                            )}
+                          </div>
+                          {mediaMeta.scientificName && (
+                            <div className="text-[11px] italic text-slate-300 mt-0.5">
+                              {mediaMeta.scientificName}
+                              {mediaMeta.taxonomicRank ? ` (${mediaMeta.taxonomicRank})` : ''}
+                              {mediaMeta.taxonomyId ? ` · ID: ${mediaMeta.taxonomyId}` : ''}
+                            </div>
+                          )}
+                        </div>
+
+                        <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+                          <div>
+                            <dt className="text-slate-400">Species Confidence</dt>
+                            <dd className="text-emerald-300 font-mono font-semibold tabular-nums">
+                              {formatConfidencePercent(
+                                mediaMeta.classificationConfidence ?? mediaMeta.speciesConfidence
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Detector Confidence</dt>
+                            <dd className="text-sky-300 font-mono font-semibold tabular-nums">
+                              {formatConfidencePercent(mediaMeta.detectorConfidence)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Camera</dt>
+                            <dd className="text-slate-200 truncate">
+                              {mediaMeta.cameraName || mediaMeta.cameraCode
+                                ? `${mediaMeta.cameraName || ''}${
+                                    mediaMeta.cameraCode ? ` (${mediaMeta.cameraCode})` : ''
+                                  }`.trim()
+                                : '—'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Classification</dt>
+                            <dd className="text-slate-200 font-mono truncate">
+                              {mediaMeta.classificationStatus || 'unclassified'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Location</dt>
+                            <dd className="text-slate-200 truncate">
+                              {mediaMeta.locationName || alert.affectedVillage}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Captured At</dt>
+                            <dd className="text-slate-200 font-mono">
+                              {formatDateTime(mediaMeta.timestamp)}
+                            </dd>
+                          </div>
+                        </dl>
+
+                        {mediaMeta.uncertaintyReason && (
+                          <div className="bg-amber-950/35 border border-amber-800/50 rounded-lg px-2.5 py-1.5 text-[11px] text-amber-200">
+                            Uncertainty: {mediaMeta.uncertaintyReason}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
               {/* Summary + Map Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
@@ -602,6 +790,42 @@ export const NightWatchAlertDetailDrawer: React.FC<NightWatchAlertDetailDrawerPr
           )}
         </div>
       </aside>
+
+      {enlargedMedia && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/90 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enlarged animal evidence preview"
+          onClick={() => setEnlargedMedia(null)}
+        >
+          <div
+            className="relative max-w-4xl w-full bg-slate-900 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold text-white truncate">
+                {enlargedMedia.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setEnlargedMedia(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                aria-label="Close enlarged preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-950 p-3 flex items-center justify-center max-h-[80vh]">
+              <AuthImage
+                src={enlargedMedia.url}
+                alt={enlargedMedia.label}
+                className="max-h-[74vh] w-auto max-w-full object-contain rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

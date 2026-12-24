@@ -66,15 +66,35 @@ function fetchProtectedBlob(url: string, token: string | null): Promise<Blob> {
   return promise;
 }
 
+function mapAuthImageFailureLabel(statusCode: number | null): string {
+  switch (statusCode) {
+    case 401:
+    case 403:
+      return 'Sign-in required';
+    case 404:
+      return 'Image not found';
+    case 429:
+      return 'Rate limited';
+    case 502:
+    case 503:
+    case 504:
+      return 'Storage unavailable';
+    default:
+      return 'Image unavailable';
+  }
+}
+
 export const AuthImage: React.FC<AuthImageProps> = ({ src, alt = '', className = '', onError, ...rest }) => {
   const needsAuth = isProtectedApiUrl(src);
   const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
     needsAuth ? undefined : src
   );
   const [failed, setFailed] = useState(false);
+  const [failureStatus, setFailureStatus] = useState<number | null>(null);
 
   useEffect(() => {
     setFailed(false);
+    setFailureStatus(null);
     if (!src) {
       setResolvedSrc(undefined);
       return;
@@ -94,8 +114,11 @@ export const AuthImage: React.FC<AuthImageProps> = ({ src, alt = '', className =
         if (cancelled) return;
         objectUrl = URL.createObjectURL(blob);
         setResolvedSrc(objectUrl);
-      } catch {
+      } catch (err) {
         if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '';
+          const match = /^HTTP\s+(\d{3})/.exec(msg);
+          setFailureStatus(match ? Number(match[1]) : null);
           setFailed(true);
           setResolvedSrc(undefined);
         }
@@ -113,13 +136,14 @@ export const AuthImage: React.FC<AuthImageProps> = ({ src, alt = '', className =
   }, [src]);
 
   if (failed || (needsAuth && !resolvedSrc)) {
+    const label = failed ? mapAuthImageFailureLabel(failureStatus) : 'Loading secure image...';
     return (
       <div
         role="img"
-        aria-label={alt}
-        className={`flex items-center justify-center bg-slate-950/90 text-slate-500 text-[11px] font-mono ${className}`}
+        aria-label={alt ? `${alt} (${label})` : label}
+        className={`flex items-center justify-center text-center px-2 bg-slate-950/90 text-slate-500 text-[11px] font-mono ${className}`}
       >
-        {failed ? 'Image unavailable' : 'Loading secure image...'}
+        {label}
       </div>
     );
   }

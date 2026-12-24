@@ -1541,6 +1541,24 @@ def create_night_watch_alert(
         supporting_evidence=evidence_payload,
     )
 
+    candidate_image_url = evidence_ref
+    if not (
+        candidate_image_url
+        and (
+            candidate_image_url.startswith("/")
+            or candidate_image_url.lower().startswith(("http://", "https://"))
+        )
+    ):
+        fallback_snap = supporting_evidence.get("snapshot_url")
+        if isinstance(fallback_snap, str) and (
+            fallback_snap.startswith("/")
+            or fallback_snap.lower().startswith(("http://", "https://"))
+        ):
+            candidate_image_url = fallback_snap
+        else:
+            candidate_image_url = None
+    resolved_image_url = candidate_image_url[:512] if candidate_image_url else None
+
     use_postgis = is_postgres_backend(db)
     alert = Alert(
         title=title,
@@ -1563,7 +1581,7 @@ def create_night_watch_alert(
         risk_zone_id=risk_zone_id,
         animal_identity_id=animal_identity_id,
         animal_detection_id=animal_detection_id,
-        image_url=evidence_ref[:512] if evidence_ref and evidence_ref.startswith(("/", "http")) else None,
+        image_url=resolved_image_url,
         risk_score=round(float(risk_score), 2),
         is_heuristic_score=True,
         scoring_version=scoring_version,

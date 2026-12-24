@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import logging
 from typing import Any
 import uuid
@@ -33,7 +34,7 @@ from app.models import (
 from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
 from app.services.reid_service import canonical_species_display, resolve_animal_identity
 from app.services.spatial import haversine_km, make_point_geom
-from app.services.storage import ObjectStorageBackend
+from app.services.storage import ObjectStorageBackend, ObjectStorageError
 from app.services.taxonomy_service import resolve_taxonomy
 from app.services.wildlife_intelligence import (
     ResolvedLocationContext,
@@ -44,6 +45,33 @@ from app.services.wildlife_intelligence import (
 )
 
 logger = logging.getLogger("wicps.cctv.integration")
+
+
+def build_cctv_crop_object_key(
+    camera_code: str, date_prefix: str, event_id: uuid.UUID
+) -> str:
+    """Deterministic object-storage key for an individual CCTV animal crop."""
+    return f"animal-crops/{date_prefix}/cctv_{camera_code}_{event_id}.jpg"
+
+
+def _persist_animal_crop_jpeg(
+    storage: ObjectStorageBackend,
+    key: str,
+    crop_image: Image.Image,
+    jpeg_quality: int = 82,
+) -> str | None:
+    """Encode and store an individual animal crop JPEG via ObjectStorageBackend."""
+    try:
+        width, height = crop_image.size
+        if width < 1 or height < 1:
+            return None
+        quality = max(50, min(95, int(jpeg_quality or 82)))
+        buf = io.BytesIO()
+        crop_image.convert("RGB").save(buf, format="JPEG", quality=quality)
+        return storage.put_bytes(key, buf.getvalue(), content_type="image/jpeg")
+    except (ObjectStorageError, ValueError, OSError) as exc:
+        logger.warning("Failed to persist CCTV animal crop key=%s: %s", key, exc)
+        return None
 
 
 def _resolve_cctv_location_context(db: Session, camera: CctvCamera) -> ResolvedLocationContext:
@@ -197,6 +225,12 @@ def record_cctv_detection_event(
     # 0. Shared Unified Animal Identity & Re-Identification (never creates parallel registry)
     resolved_identity_id: uuid.UUID | None = None
     resolved_animal_code: str | None = None
+    crop_key: str | None = (
+        build_cctv_crop_object_key(camera.camera_code, date_prefix, event_id)
+        if (category == "animal" and animal_crop is not None)
+        else None
+    )
+    saved_crop_key: str | None = None
 
     if category == "animal" and settings.megadescriptor_enabled:
         cached_id_raw = (cached_track_identity or {}).get("animal_identity_id")
@@ -221,7 +255,7 @@ def record_cctv_detection_event(
             event.animal_code = cached_identity.animal_code
             event.reid_decision = "matched_existing"
             event.reid_similarity_score = (cached_track_identity or {}).get("reid_similarity_score")
-        elif animal_crop is not None:
+        elif animal_crop is not None and crop_key is not None:
             extractor = reid_extractor
             if extractor is None:
                 try:
@@ -246,9 +280,7 @@ def record_cctv_detection_event(
                         storage=storage,
                         extractor=extractor,
                         settings=settings,
-                        crop_storage_key=(
-                            f"animal-crops/{date_prefix}/cctv_{camera.camera_code}_{event.id}.jpg"
-                        ),
+                        crop_storage_key=crop_key,
                         source_dedup_key=f"cctv:{camera.id}:{effective_dedup_key}",
                         cctv_camera_id=camera.id,
                         cctv_event_id=event.id,
@@ -265,6 +297,8 @@ def record_cctv_detection_event(
                     event.embedding_id = outcome.embedding_id
                     event.reid_decision = outcome.decision
                     event.reid_similarity_score = outcome.similarity_score
+                    if outcome.embedding_id is not None:
+                        saved_crop_key = crop_key
                 except Exception as exc:
                     logger.warning(
                         "Unified Re-ID error for CCTV event=%s camera=%s: %s",
@@ -272,6 +306,20 @@ def record_cctv_detection_event(
                         camera.camera_code,
                         exc,
                     )
+
+    # Ensure individual animal crop JPEG is persisted even when Re-ID is disabled, cached, or fails
+    if (
+        category == "animal"
+        and animal_crop is not None
+        and crop_key is not None
+        and saved_crop_key is None
+    ):
+        saved_crop_key = _persist_animal_crop_jpeg(
+            storage,
+            crop_key,
+            animal_crop,
+            jpeg_quality=int(getattr(settings, "cctv_preview_jpeg_quality", 82) or 82),
+        )
 
     api_prefix = settings.api_v1_prefix.rstrip("/")
     snapshot_url = f"{api_prefix}/cctv/events/{event.id}/snapshot" if snapshot_key else None
@@ -442,7 +490,12 @@ def record_cctv_detection_event(
             from app.services.night_watch_service import build_event_dict_from_cctv
             from app.services.night_watch_tasks import get_night_watch_worker_manager
 
-            nw_payload = build_event_dict_from_cctv(event, camera)
+            nw_payload = build_event_dict_from_cctv(
+                event,
+                camera,
+                crop_object_key=saved_crop_key,
+                api_prefix=api_prefix,
+            )
             get_night_watch_worker_manager(settings).submit_payload_nonblocking(
                 nw_payload,
                 settings=settings,
