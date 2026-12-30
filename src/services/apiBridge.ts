@@ -23,6 +23,32 @@ import {
   NightWatchStatus,
   NightWatchZoneConfig,
   NotificationChannelStatus,
+  AlertRetrySweepResult,
+  AvailableCctvCamera,
+  CaptureBaselineResult,
+  EvidenceRetentionCleanupResult,
+  ObjectDetectorCatalogItem,
+  OfficeNotificationChannelStatus,
+  OfficeSecurityAlertItem,
+  OfficeSecurityCamera,
+  OfficeSecurityCameraInput,
+  OfficeSecurityConnectionTestResult,
+  OfficeSecurityDashboard,
+  OfficeSecurityEventDetail,
+  OfficeSecurityEventSummary,
+  OfficeSecurityEvidenceItem,
+  OfficeSecurityModuleStatus,
+  OfficeSecurityMonitoringActionResult,
+  OfficeSecurityObjectConfig,
+  OfficeSecurityObjectConfigInput,
+  OfficeSecurityOverrideMode,
+  OfficeSecurityReviewAction,
+  OfficeSecuritySchedule,
+  OfficeSecurityScheduleInput,
+  OfficeSecuritySettings,
+  OfficeSecurityWorkerHealth,
+  OfficeSecurityZone,
+  OfficeSecurityZoneInput,
   AnimalHistoryClearResult,
   AnimalHistoryDeleteResult,
   AnimalIdentityDeleteResult,
@@ -4286,6 +4312,1149 @@ export const apiBridge = {
       skippedCount: Number(dto.skipped_count ?? 0),
     };
   },
+
+  async getOfficeSecurityStatus(): Promise<OfficeSecurityModuleStatus> {
+    const dto = await apiRequest<Record<string, any>>('/office-security/status');
+    const rawCaps = (dto.capabilities || {}) as Record<string, Record<string, any>>;
+    const capabilities: OfficeSecurityModuleStatus['capabilities'] = {};
+    for (const [k, v] of Object.entries(rawCaps)) {
+      capabilities[k] = {
+        status: String(v.status ?? 'unknown'),
+        availableInCodebase: Boolean(v.available_in_codebase),
+        model: String(v.model ?? ''),
+        notes: String(v.notes ?? ''),
+      };
+    }
+    const mode = (dto.mode || {}) as Record<string, any>;
+    return {
+      module: String(dto.module ?? 'office_security'),
+      disclaimer: String(dto.disclaimer ?? ''),
+      scheduleConfigured: Boolean(dto.schedule_configured),
+      mode: {
+        effectiveMode: String(mode.effective_mode ?? 'unknown'),
+        monitoringActive: Boolean(mode.monitoring_active),
+        isRestrictedHours: Boolean(mode.is_restricted_hours),
+        isOfficeOpen: Boolean(mode.is_office_open),
+        isHoliday: Boolean(mode.is_holiday),
+        isWorkingDay: Boolean(mode.is_working_day),
+        overrideSource: mode.override_source ?? null,
+        timezoneName: String(mode.timezone_name ?? 'Asia/Kolkata'),
+        localTimestampIso: String(mode.local_timestamp_iso ?? ''),
+        reason: String(mode.reason ?? ''),
+      },
+      capabilities,
+    };
+  },
+
+  async getOfficeSecurityDashboard(): Promise<OfficeSecurityDashboard> {
+    const dto = await apiRequest<Record<string, any>>('/office-security/dashboard');
+    const rawCaps = (dto.capabilities || {}) as Record<string, Record<string, any>>;
+    const capabilities: OfficeSecurityDashboard['capabilities'] = {};
+    for (const [k, v] of Object.entries(rawCaps)) {
+      capabilities[k] = {
+        status: String(v.status ?? 'unknown'),
+        availableInCodebase: Boolean(v.available_in_codebase),
+        model: String(v.model ?? ''),
+        notes: String(v.notes ?? ''),
+      };
+    }
+    const mode = (dto.mode || {}) as Record<string, any>;
+    const sched = dto.schedule_summary as Record<string, any> | null | undefined;
+    return {
+      totalCameras: Number(dto.total_cameras ?? 0),
+      onlineCameras: Number(dto.online_cameras ?? 0),
+      offlineCameras: Number(dto.offline_cameras ?? 0),
+      activeWorkers: Number(dto.active_workers ?? 0),
+      activeIncidents: Number(dto.active_incidents ?? 0),
+      todayEvents: Number(dto.today_events ?? 0),
+      highRiskEvents: Number(dto.high_risk_events ?? 0),
+      alertDeliverySummary: (dto.alert_delivery_summary || {}) as Record<string, number>,
+      cameraActivity: Array.isArray(dto.camera_activity)
+        ? dto.camera_activity.map((c: Record<string, any>) => ({
+            cameraId: String(c.camera_id ?? ''),
+            cameraCode: String(c.camera_code ?? ''),
+            name: String(c.name ?? ''),
+            officeLocation: String(c.office_location ?? ''),
+            connectionStatus: String(c.connection_status ?? 'offline'),
+            eventCount: Number(c.event_count ?? 0),
+            lastDetectionAt: c.last_detection_at ?? null,
+          }))
+        : [],
+      recentEvents: Array.isArray(dto.recent_events)
+        ? dto.recent_events.map((ev: Record<string, any>) => ({
+            id: String(ev.id ?? ''),
+            cameraId: ev.camera_id ?? null,
+            zoneId: ev.zone_id ?? null,
+            objectConfigId: ev.object_config_id ?? null,
+            eventType: ev.event_type,
+            severity: ev.severity,
+            confidence: ev.confidence ?? null,
+            eventTimestamp: String(ev.event_timestamp ?? ''),
+            trackId: ev.track_id ?? null,
+            durationSeconds: ev.duration_seconds ?? null,
+            summary: String(ev.summary ?? ''),
+            status: ev.status,
+            assignedReviewerName: ev.assigned_reviewer_name ?? null,
+            reviewNotes: ev.review_notes ?? null,
+          }))
+        : [],
+      mode: {
+        effectiveMode: String(mode.effective_mode ?? 'unknown'),
+        monitoringActive: Boolean(mode.monitoring_active),
+        isRestrictedHours: Boolean(mode.is_restricted_hours),
+        isOfficeOpen: Boolean(mode.is_office_open),
+        isHoliday: Boolean(mode.is_holiday),
+        isWorkingDay: Boolean(mode.is_working_day),
+        overrideSource: mode.override_source ?? null,
+        timezoneName: String(mode.timezone_name ?? 'Asia/Kolkata'),
+        localTimestampIso: String(mode.local_timestamp_iso ?? ''),
+        reason: String(mode.reason ?? ''),
+      },
+      scheduleSummary: sched
+        ? {
+            id: sched.id ?? null,
+            name: String(sched.name ?? ''),
+            openingTime: String(sched.opening_time ?? '10:00'),
+            closingTime: String(sched.closing_time ?? '22:00'),
+            restrictedStartTime: String(sched.restricted_start_time ?? '22:00'),
+            restrictedEndTime: String(sched.restricted_end_time ?? '06:00'),
+            timezoneName: String(sched.timezone_name ?? 'Asia/Kolkata'),
+            manualOverrideMode: String(sched.manual_override_mode ?? 'auto'),
+            enabled: Boolean(sched.enabled),
+            configured: Boolean(sched.configured),
+          }
+        : null,
+      capabilities,
+    };
+  },
+
+  // ---------------------------------------------------------------------------
+  // Office Security Phase 2–7 Full API Methods
+  // ---------------------------------------------------------------------------
+
+  getOfficeSecurityCameraPreviewUrl(cameraId: string, cacheBust?: number | string): string {
+    const base = getConfiguredApiBaseUrl().replace(/\/+$/, '');
+    const qs = cacheBust !== undefined ? `?t=${encodeURIComponent(String(cacheBust))}` : '';
+    return `${base}/office-security/cameras/${encodeURIComponent(cameraId)}/preview.jpg${qs}`;
+  },
+
+  getOfficeSecurityEvidenceFileUrl(evidenceId: string): string {
+    const base = getConfiguredApiBaseUrl().replace(/\/+$/, '');
+    return `${base}/office-security/evidence/${encodeURIComponent(evidenceId)}/file`;
+  },
+
+  async downloadOfficeSecurityEvidence(evidenceId: string, fallbackName?: string): Promise<void> {
+    const base = getConfiguredApiBaseUrl().replace(/\/+$/, '');
+    const url = `${base}/office-security/evidence/${encodeURIComponent(evidenceId)}/download`;
+    const token = getStoredAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    if (!res.ok) {
+      let detail = `Failed to download evidence (HTTP ${res.status}).`;
+      try {
+        const body = await res.json();
+        if (body && typeof body.detail === 'string') detail = body.detail;
+      } catch {
+        // Ignore non-JSON error bodies
+      }
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') || '';
+    const nameMatch = /filename="?([^"]+)"?/i.exec(disp);
+    const filename = nameMatch?.[1] || fallbackName || `wicps-evidence-${evidenceId.slice(0, 8)}`;
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+  },
+
+  async listAvailableCctvCamerasForOffice(): Promise<AvailableCctvCamera[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/office-security/available-cctv-cameras'
+    );
+    return (dto.items || []).map((c) => ({
+      id: String(c.id),
+      cameraCode: String(c.camera_code ?? ''),
+      name: String(c.name ?? ''),
+      zoneName: c.zone_name ?? null,
+      maskedStreamHint: String(c.masked_stream_hint ?? ''),
+      streamProtocol: String(c.stream_protocol ?? 'rtsp'),
+      connectionStatus: String(c.connection_status ?? 'offline'),
+      nightWatchWorkerRunning: Boolean(c.night_watch_worker_running),
+      alreadyLinkedOfficeCameraId: c.already_linked_office_camera_id ?? null,
+      duplicateStreamWarning: Boolean(c.duplicate_stream_warning),
+    }));
+  },
+
+  async listOfficeSecurityCameras(): Promise<OfficeSecurityCamera[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/office-security/cameras'
+    );
+    return (dto.items || []).map((c) => ({
+      id: String(c.id),
+      cameraCode: String(c.camera_code ?? ''),
+      name: String(c.name ?? ''),
+      officeLocation: String(c.office_location ?? ''),
+      building: c.building ?? null,
+      floorLabel: c.floor_label ?? null,
+      areaLabel: c.area_label ?? null,
+      linkedCctvCameraId: c.linked_cctv_camera_id ?? null,
+      duplicateStreamWarning: Boolean(c.duplicate_stream_warning),
+      workerRunning: Boolean(c.worker_running),
+      streamProtocol: String(c.stream_protocol ?? 'rtsp'),
+      maskedStreamHint: String(c.masked_stream_hint ?? ''),
+      hasCredentials: Boolean(c.has_credentials),
+      hasPreview: Boolean(c.has_preview),
+      enabled: Boolean(c.enabled),
+      monitoringDesired: Boolean(c.monitoring_desired),
+      connectionStatus: String(c.connection_status ?? 'offline'),
+      workerStatus: String(c.worker_status ?? 'stopped'),
+      confidenceThreshold: Number(c.confidence_threshold ?? 0.45),
+      frameIntervalSeconds: Number(c.frame_interval_seconds ?? 1.0),
+      inputWidth: Number(c.input_width ?? 640),
+      detectionCooldownSeconds: Number(c.detection_cooldown_seconds ?? 90),
+      reconnectIntervalSeconds: Number(c.reconnect_interval_seconds ?? 10),
+      lastConnectedAt: c.last_connected_at ?? null,
+      lastHeartbeatAt: c.last_heartbeat_at ?? null,
+      lastDetectionAt: c.last_detection_at ?? null,
+      lastError: c.last_error ?? null,
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    }));
+  },
+
+  async createOfficeSecurityCamera(input: OfficeSecurityCameraInput): Promise<OfficeSecurityCamera> {
+    const c = await apiRequest<Record<string, any>>('/office-security/cameras', {
+      method: 'POST',
+      body: JSON.stringify({
+        camera_code: input.cameraCode,
+        name: input.name,
+        office_location: input.officeLocation,
+        building: input.building || null,
+        floor_label: input.floorLabel || null,
+        area_label: input.areaLabel || null,
+        stream_url: input.streamUrl || '',
+        username: input.username ?? null,
+        password: input.password ?? null,
+        enabled: input.enabled ?? true,
+        confidence_threshold: input.confidenceThreshold ?? 0.45,
+        frame_interval_seconds: input.frameIntervalSeconds ?? 1.0,
+        input_width: input.inputWidth ?? 640,
+        detection_cooldown_seconds: input.detectionCooldownSeconds ?? 90,
+        reconnect_interval_seconds: input.reconnectIntervalSeconds ?? 10,
+      }),
+    });
+    return {
+      id: String(c.id),
+      cameraCode: String(c.camera_code ?? ''),
+      name: String(c.name ?? ''),
+      officeLocation: String(c.office_location ?? ''),
+      building: c.building ?? null,
+      floorLabel: c.floor_label ?? null,
+      areaLabel: c.area_label ?? null,
+      linkedCctvCameraId: c.linked_cctv_camera_id ?? null,
+      duplicateStreamWarning: Boolean(c.duplicate_stream_warning),
+      workerRunning: Boolean(c.worker_running),
+      streamProtocol: String(c.stream_protocol ?? 'rtsp'),
+      maskedStreamHint: String(c.masked_stream_hint ?? ''),
+      hasCredentials: Boolean(c.has_credentials),
+      hasPreview: Boolean(c.has_preview),
+      enabled: Boolean(c.enabled),
+      monitoringDesired: Boolean(c.monitoring_desired),
+      connectionStatus: String(c.connection_status ?? 'offline'),
+      workerStatus: String(c.worker_status ?? 'stopped'),
+      confidenceThreshold: Number(c.confidence_threshold ?? 0.45),
+      frameIntervalSeconds: Number(c.frame_interval_seconds ?? 1.0),
+      inputWidth: Number(c.input_width ?? 640),
+      detectionCooldownSeconds: Number(c.detection_cooldown_seconds ?? 90),
+      reconnectIntervalSeconds: Number(c.reconnect_interval_seconds ?? 10),
+      lastConnectedAt: c.last_connected_at ?? null,
+      lastHeartbeatAt: c.last_heartbeat_at ?? null,
+      lastDetectionAt: c.last_detection_at ?? null,
+      lastError: c.last_error ?? null,
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    };
+  },
+
+  async linkCctvCameraToOfficeSecurity(input: {
+    cctvCameraId: string;
+    cameraCode?: string;
+    name?: string;
+    officeLocation: string;
+    building?: string;
+    floorLabel?: string;
+    areaLabel?: string;
+  }): Promise<OfficeSecurityCamera> {
+    const c = await apiRequest<Record<string, any>>('/office-security/cameras/link-cctv', {
+      method: 'POST',
+      body: JSON.stringify({
+        cctv_camera_id: input.cctvCameraId,
+        camera_code: input.cameraCode || null,
+        name: input.name || null,
+        office_location: input.officeLocation,
+        building: input.building || null,
+        floor_label: input.floorLabel || null,
+        area_label: input.areaLabel || null,
+      }),
+    });
+    return {
+      id: String(c.id),
+      cameraCode: String(c.camera_code ?? ''),
+      name: String(c.name ?? ''),
+      officeLocation: String(c.office_location ?? ''),
+      building: c.building ?? null,
+      floorLabel: c.floor_label ?? null,
+      areaLabel: c.area_label ?? null,
+      linkedCctvCameraId: c.linked_cctv_camera_id ?? null,
+      duplicateStreamWarning: Boolean(c.duplicate_stream_warning),
+      workerRunning: Boolean(c.worker_running),
+      streamProtocol: String(c.stream_protocol ?? 'rtsp'),
+      maskedStreamHint: String(c.masked_stream_hint ?? ''),
+      hasCredentials: Boolean(c.has_credentials),
+      hasPreview: Boolean(c.has_preview),
+      enabled: Boolean(c.enabled),
+      monitoringDesired: Boolean(c.monitoring_desired),
+      connectionStatus: String(c.connection_status ?? 'offline'),
+      workerStatus: String(c.worker_status ?? 'stopped'),
+      confidenceThreshold: Number(c.confidence_threshold ?? 0.45),
+      frameIntervalSeconds: Number(c.frame_interval_seconds ?? 1.0),
+      inputWidth: Number(c.input_width ?? 640),
+      detectionCooldownSeconds: Number(c.detection_cooldown_seconds ?? 90),
+      reconnectIntervalSeconds: Number(c.reconnect_interval_seconds ?? 10),
+      lastConnectedAt: c.last_connected_at ?? null,
+      lastHeartbeatAt: c.last_heartbeat_at ?? null,
+      lastDetectionAt: c.last_detection_at ?? null,
+      lastError: c.last_error ?? null,
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    };
+  },
+
+  async updateOfficeSecurityCamera(
+    cameraId: string,
+    input: Partial<OfficeSecurityCameraInput>
+  ): Promise<OfficeSecurityCamera> {
+    const body: Record<string, any> = {};
+    if (input.cameraCode !== undefined) body.camera_code = input.cameraCode;
+    if (input.name !== undefined) body.name = input.name;
+    if (input.officeLocation !== undefined) body.office_location = input.officeLocation;
+    if (input.building !== undefined) body.building = input.building;
+    if (input.floorLabel !== undefined) body.floor_label = input.floorLabel;
+    if (input.areaLabel !== undefined) body.area_label = input.areaLabel;
+    if (input.streamUrl) body.stream_url = input.streamUrl;
+    if (input.username !== undefined) body.username = input.username;
+    if (input.password !== undefined) body.password = input.password;
+    if (input.clearCredentials !== undefined) body.clear_credentials = input.clearCredentials;
+    if (input.enabled !== undefined) body.enabled = input.enabled;
+    if (input.confidenceThreshold !== undefined) body.confidence_threshold = input.confidenceThreshold;
+    if (input.frameIntervalSeconds !== undefined) body.frame_interval_seconds = input.frameIntervalSeconds;
+    if (input.inputWidth !== undefined) body.input_width = input.inputWidth;
+    if (input.detectionCooldownSeconds !== undefined) {
+      body.detection_cooldown_seconds = input.detectionCooldownSeconds;
+    }
+    if (input.reconnectIntervalSeconds !== undefined) {
+      body.reconnect_interval_seconds = input.reconnectIntervalSeconds;
+    }
+    const c = await apiRequest<Record<string, any>>(
+      `/office-security/cameras/${encodeURIComponent(cameraId)}`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    );
+    return {
+      id: String(c.id),
+      cameraCode: String(c.camera_code ?? ''),
+      name: String(c.name ?? ''),
+      officeLocation: String(c.office_location ?? ''),
+      building: c.building ?? null,
+      floorLabel: c.floor_label ?? null,
+      areaLabel: c.area_label ?? null,
+      linkedCctvCameraId: c.linked_cctv_camera_id ?? null,
+      duplicateStreamWarning: Boolean(c.duplicate_stream_warning),
+      workerRunning: Boolean(c.worker_running),
+      streamProtocol: String(c.stream_protocol ?? 'rtsp'),
+      maskedStreamHint: String(c.masked_stream_hint ?? ''),
+      hasCredentials: Boolean(c.has_credentials),
+      hasPreview: Boolean(c.has_preview),
+      enabled: Boolean(c.enabled),
+      monitoringDesired: Boolean(c.monitoring_desired),
+      connectionStatus: String(c.connection_status ?? 'offline'),
+      workerStatus: String(c.worker_status ?? 'stopped'),
+      confidenceThreshold: Number(c.confidence_threshold ?? 0.45),
+      frameIntervalSeconds: Number(c.frame_interval_seconds ?? 1.0),
+      inputWidth: Number(c.input_width ?? 640),
+      detectionCooldownSeconds: Number(c.detection_cooldown_seconds ?? 90),
+      reconnectIntervalSeconds: Number(c.reconnect_interval_seconds ?? 10),
+      lastConnectedAt: c.last_connected_at ?? null,
+      lastHeartbeatAt: c.last_heartbeat_at ?? null,
+      lastDetectionAt: c.last_detection_at ?? null,
+      lastError: c.last_error ?? null,
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    };
+  },
+
+  async deleteOfficeSecurityCamera(cameraId: string): Promise<void> {
+    await apiRequest<void>(`/office-security/cameras/${encodeURIComponent(cameraId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async testOfficeSecurityCameraConnection(
+    cameraId: string
+  ): Promise<OfficeSecurityConnectionTestResult> {
+    const res = await apiRequest<Record<string, any>>(
+      `/office-security/cameras/${encodeURIComponent(cameraId)}/test-connection`,
+      { method: 'POST' }
+    );
+    return {
+      reachable: Boolean(res.reachable),
+      latencyMs: Number(res.latency_ms ?? 0),
+      width: res.width ?? null,
+      height: res.height ?? null,
+      message: String(res.message ?? ''),
+    };
+  },
+
+  async startOfficeSecurityCameraMonitoring(
+    cameraId: string
+  ): Promise<OfficeSecurityMonitoringActionResult> {
+    const res = await apiRequest<Record<string, any>>(
+      `/office-security/cameras/${encodeURIComponent(cameraId)}/start`,
+      { method: 'POST' }
+    );
+    return {
+      cameraId: String(res.camera_id ?? cameraId),
+      action: 'start',
+      workerRunning: Boolean(res.worker_running),
+      duplicateStreamWarning: Boolean(res.duplicate_stream_warning),
+      connectionStatus: String(res.connection_status ?? 'connecting'),
+      workerStatus: String(res.worker_status ?? 'starting'),
+      message: String(res.message ?? ''),
+    };
+  },
+
+  async stopOfficeSecurityCameraMonitoring(
+    cameraId: string
+  ): Promise<OfficeSecurityMonitoringActionResult> {
+    const res = await apiRequest<Record<string, any>>(
+      `/office-security/cameras/${encodeURIComponent(cameraId)}/stop`,
+      { method: 'POST' }
+    );
+    return {
+      cameraId: String(res.camera_id ?? cameraId),
+      action: 'stop',
+      workerRunning: Boolean(res.worker_running),
+      duplicateStreamWarning: Boolean(res.duplicate_stream_warning),
+      connectionStatus: String(res.connection_status ?? 'offline'),
+      workerStatus: String(res.worker_status ?? 'stopped'),
+      message: String(res.message ?? ''),
+    };
+  },
+
+  async getOfficeSecurityWorkersHealth(): Promise<OfficeSecurityWorkerHealth> {
+    const res = await apiRequest<Record<string, any>>('/office-security/workers/health');
+    return {
+      activeWorkers: Number(res.active_workers ?? 0),
+      maxActiveCameras: Number(res.max_active_cameras ?? 4),
+      workers: Array.isArray(res.workers) ? res.workers : [],
+    };
+  },
+
+  async listOfficeSecuritySchedules(): Promise<OfficeSecuritySchedule[]> {
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      '/office-security/schedules'
+    );
+    return (dto.items || []).map((s) => ({
+      id: String(s.id),
+      name: String(s.name ?? ''),
+      officeLocation: s.office_location ?? null,
+      openingTime: String(s.opening_time ?? '10:00'),
+      closingTime: String(s.closing_time ?? '22:00'),
+      restrictedStartTime: String(s.restricted_start_time ?? '22:00'),
+      restrictedEndTime: String(s.restricted_end_time ?? '06:00'),
+      timezoneName: String(s.timezone_name ?? 'Asia/Kolkata'),
+      workingDays: Array.isArray(s.working_days_json) ? s.working_days_json.map(Number) : [],
+      holidays: Array.isArray(s.holidays_json) ? s.holidays_json.map(String) : [],
+      temporaryExceptions: Array.isArray(s.temporary_exceptions_json)
+        ? s.temporary_exceptions_json
+        : [],
+      manualOverrideMode: (s.manual_override_mode || 'auto') as OfficeSecurityOverrideMode,
+      manualOverrideUntil: s.manual_override_until ?? null,
+      enabled: Boolean(s.enabled),
+      isDefault: Boolean(s.is_default),
+      notes: s.notes ?? null,
+      createdAt: String(s.created_at ?? ''),
+      updatedAt: String(s.updated_at ?? ''),
+    }));
+  },
+
+  async createOfficeSecuritySchedule(
+    input: OfficeSecurityScheduleInput
+  ): Promise<OfficeSecuritySchedule> {
+    const s = await apiRequest<Record<string, any>>('/office-security/schedules', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name,
+        office_location: input.officeLocation || null,
+        opening_time: input.openingTime,
+        closing_time: input.closingTime,
+        restricted_start_time: input.restrictedStartTime,
+        restricted_end_time: input.restrictedEndTime,
+        timezone_name: input.timezoneName,
+        working_days_json: input.workingDays,
+        holidays_json: input.holidays,
+        temporary_exceptions_json: input.temporaryExceptions,
+        enabled: input.enabled,
+        is_default: input.isDefault,
+        notes: input.notes || null,
+      }),
+    });
+    return {
+      id: String(s.id),
+      name: String(s.name ?? ''),
+      officeLocation: s.office_location ?? null,
+      openingTime: String(s.opening_time ?? '10:00'),
+      closingTime: String(s.closing_time ?? '22:00'),
+      restrictedStartTime: String(s.restricted_start_time ?? '22:00'),
+      restrictedEndTime: String(s.restricted_end_time ?? '06:00'),
+      timezoneName: String(s.timezone_name ?? 'Asia/Kolkata'),
+      workingDays: Array.isArray(s.working_days_json) ? s.working_days_json.map(Number) : [],
+      holidays: Array.isArray(s.holidays_json) ? s.holidays_json.map(String) : [],
+      temporaryExceptions: Array.isArray(s.temporary_exceptions_json)
+        ? s.temporary_exceptions_json
+        : [],
+      manualOverrideMode: (s.manual_override_mode || 'auto') as OfficeSecurityOverrideMode,
+      manualOverrideUntil: s.manual_override_until ?? null,
+      enabled: Boolean(s.enabled),
+      isDefault: Boolean(s.is_default),
+      notes: s.notes ?? null,
+      createdAt: String(s.created_at ?? ''),
+      updatedAt: String(s.updated_at ?? ''),
+    };
+  },
+
+  async updateOfficeSecuritySchedule(
+    scheduleId: string,
+    input: OfficeSecurityScheduleInput
+  ): Promise<OfficeSecuritySchedule> {
+    const s = await apiRequest<Record<string, any>>(
+      `/office-security/schedules/${encodeURIComponent(scheduleId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: input.name,
+          office_location: input.officeLocation || null,
+          opening_time: input.openingTime,
+          closing_time: input.closingTime,
+          restricted_start_time: input.restrictedStartTime,
+          restricted_end_time: input.restrictedEndTime,
+          timezone_name: input.timezoneName,
+          working_days_json: input.workingDays,
+          holidays_json: input.holidays,
+          temporary_exceptions_json: input.temporaryExceptions,
+          enabled: input.enabled,
+          is_default: input.isDefault,
+          notes: input.notes || null,
+        }),
+      }
+    );
+    return {
+      id: String(s.id),
+      name: String(s.name ?? ''),
+      officeLocation: s.office_location ?? null,
+      openingTime: String(s.opening_time ?? '10:00'),
+      closingTime: String(s.closing_time ?? '22:00'),
+      restrictedStartTime: String(s.restricted_start_time ?? '22:00'),
+      restrictedEndTime: String(s.restricted_end_time ?? '06:00'),
+      timezoneName: String(s.timezone_name ?? 'Asia/Kolkata'),
+      workingDays: Array.isArray(s.working_days_json) ? s.working_days_json.map(Number) : [],
+      holidays: Array.isArray(s.holidays_json) ? s.holidays_json.map(String) : [],
+      temporaryExceptions: Array.isArray(s.temporary_exceptions_json)
+        ? s.temporary_exceptions_json
+        : [],
+      manualOverrideMode: (s.manual_override_mode || 'auto') as OfficeSecurityOverrideMode,
+      manualOverrideUntil: s.manual_override_until ?? null,
+      enabled: Boolean(s.enabled),
+      isDefault: Boolean(s.is_default),
+      notes: s.notes ?? null,
+      createdAt: String(s.created_at ?? ''),
+      updatedAt: String(s.updated_at ?? ''),
+    };
+  },
+
+  async deleteOfficeSecuritySchedule(scheduleId: string): Promise<void> {
+    await apiRequest<void>(`/office-security/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async setOfficeSecurityScheduleOverride(
+    scheduleId: string,
+    mode: OfficeSecurityOverrideMode,
+    until?: string | null,
+    notes?: string | null
+  ): Promise<OfficeSecuritySchedule> {
+    const s = await apiRequest<Record<string, any>>(
+      `/office-security/schedules/${encodeURIComponent(scheduleId)}/override`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          until: until || null,
+          notes: notes || null,
+        }),
+      }
+    );
+    return {
+      id: String(s.id),
+      name: String(s.name ?? ''),
+      officeLocation: s.office_location ?? null,
+      openingTime: String(s.opening_time ?? '10:00'),
+      closingTime: String(s.closing_time ?? '22:00'),
+      restrictedStartTime: String(s.restricted_start_time ?? '22:00'),
+      restrictedEndTime: String(s.restricted_end_time ?? '06:00'),
+      timezoneName: String(s.timezone_name ?? 'Asia/Kolkata'),
+      workingDays: Array.isArray(s.working_days_json) ? s.working_days_json.map(Number) : [],
+      holidays: Array.isArray(s.holidays_json) ? s.holidays_json.map(String) : [],
+      temporaryExceptions: Array.isArray(s.temporary_exceptions_json)
+        ? s.temporary_exceptions_json
+        : [],
+      manualOverrideMode: (s.manual_override_mode || 'auto') as OfficeSecurityOverrideMode,
+      manualOverrideUntil: s.manual_override_until ?? null,
+      enabled: Boolean(s.enabled),
+      isDefault: Boolean(s.is_default),
+      notes: s.notes ?? null,
+      createdAt: String(s.created_at ?? ''),
+      updatedAt: String(s.updated_at ?? ''),
+    };
+  },
+
+  async evaluateOfficeSecuritySchedule(input: {
+    scheduleId?: string | null;
+    timestampIso?: string | null;
+  }): Promise<OfficeSecurityModuleStatus['mode']> {
+    const mode = await apiRequest<Record<string, any>>('/office-security/schedules/evaluate', {
+      method: 'POST',
+      body: JSON.stringify({
+        schedule_id: input.scheduleId || null,
+        timestamp_iso: input.timestampIso || null,
+      }),
+    });
+    return {
+      effectiveMode: String(mode.effective_mode ?? 'unknown'),
+      monitoringActive: Boolean(mode.monitoring_active),
+      isRestrictedHours: Boolean(mode.is_restricted_hours),
+      isOfficeOpen: Boolean(mode.is_office_open),
+      isHoliday: Boolean(mode.is_holiday),
+      isWorkingDay: Boolean(mode.is_working_day),
+      overrideSource: mode.override_source ?? null,
+      timezoneName: String(mode.timezone_name ?? 'Asia/Kolkata'),
+      localTimestampIso: String(mode.local_timestamp_iso ?? ''),
+      reason: String(mode.reason ?? ''),
+    };
+  },
+
+  async listOfficeSecurityZones(cameraId?: string): Promise<OfficeSecurityZone[]> {
+    const qs = cameraId ? `?camera_id=${encodeURIComponent(cameraId)}` : '';
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      `/office-security/zones${qs}`
+    );
+    return (dto.items || []).map((z) => ({
+      id: String(z.id),
+      cameraId: String(z.camera_id),
+      name: String(z.name ?? ''),
+      zoneType: z.zone_type,
+      polygon: Array.isArray(z.polygon_json) ? z.polygon_json : [],
+      severity: z.severity,
+      loiteringThresholdSeconds: Number(z.loitering_threshold_seconds ?? 60),
+      detectEntry: Boolean(z.detect_entry),
+      detectExit: Boolean(z.detect_exit),
+      restrictedHoursOnly: Boolean(z.restricted_hours_only),
+      alertRules: (z.alert_rules_json || {}) as Record<string, any>,
+      enabled: Boolean(z.enabled),
+      createdAt: String(z.created_at ?? ''),
+      updatedAt: String(z.updated_at ?? ''),
+    }));
+  },
+
+  async createOfficeSecurityZone(input: OfficeSecurityZoneInput): Promise<OfficeSecurityZone> {
+    const z = await apiRequest<Record<string, any>>('/office-security/zones', {
+      method: 'POST',
+      body: JSON.stringify({
+        camera_id: input.cameraId,
+        name: input.name,
+        zone_type: input.zoneType,
+        polygon_json: input.polygon,
+        severity: input.severity,
+        loitering_threshold_seconds: input.loiteringThresholdSeconds,
+        detect_entry: input.detectEntry,
+        detect_exit: input.detectExit,
+        restricted_hours_only: input.restrictedHoursOnly,
+        enabled: input.enabled,
+      }),
+    });
+    return {
+      id: String(z.id),
+      cameraId: String(z.camera_id),
+      name: String(z.name ?? ''),
+      zoneType: z.zone_type,
+      polygon: Array.isArray(z.polygon_json) ? z.polygon_json : [],
+      severity: z.severity,
+      loiteringThresholdSeconds: Number(z.loitering_threshold_seconds ?? 60),
+      detectEntry: Boolean(z.detect_entry),
+      detectExit: Boolean(z.detect_exit),
+      restrictedHoursOnly: Boolean(z.restricted_hours_only),
+      alertRules: (z.alert_rules_json || {}) as Record<string, any>,
+      enabled: Boolean(z.enabled),
+      createdAt: String(z.created_at ?? ''),
+      updatedAt: String(z.updated_at ?? ''),
+    };
+  },
+
+  async updateOfficeSecurityZone(
+    zoneId: string,
+    input: Partial<OfficeSecurityZoneInput>
+  ): Promise<OfficeSecurityZone> {
+    const body: Record<string, any> = {};
+    if (input.name !== undefined) body.name = input.name;
+    if (input.zoneType !== undefined) body.zone_type = input.zoneType;
+    if (input.polygon !== undefined) body.polygon_json = input.polygon;
+    if (input.severity !== undefined) body.severity = input.severity;
+    if (input.loiteringThresholdSeconds !== undefined) {
+      body.loitering_threshold_seconds = input.loiteringThresholdSeconds;
+    }
+    if (input.detectEntry !== undefined) body.detect_entry = input.detectEntry;
+    if (input.detectExit !== undefined) body.detect_exit = input.detectExit;
+    if (input.restrictedHoursOnly !== undefined) {
+      body.restricted_hours_only = input.restrictedHoursOnly;
+    }
+    if (input.enabled !== undefined) body.enabled = input.enabled;
+
+    const z = await apiRequest<Record<string, any>>(
+      `/office-security/zones/${encodeURIComponent(zoneId)}`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    );
+    return {
+      id: String(z.id),
+      cameraId: String(z.camera_id),
+      name: String(z.name ?? ''),
+      zoneType: z.zone_type,
+      polygon: Array.isArray(z.polygon_json) ? z.polygon_json : [],
+      severity: z.severity,
+      loiteringThresholdSeconds: Number(z.loitering_threshold_seconds ?? 60),
+      detectEntry: Boolean(z.detect_entry),
+      detectExit: Boolean(z.detect_exit),
+      restrictedHoursOnly: Boolean(z.restricted_hours_only),
+      alertRules: (z.alert_rules_json || {}) as Record<string, any>,
+      enabled: Boolean(z.enabled),
+      createdAt: String(z.created_at ?? ''),
+      updatedAt: String(z.updated_at ?? ''),
+    };
+  },
+
+  async deleteOfficeSecurityZone(zoneId: string): Promise<void> {
+    await apiRequest<void>(`/office-security/zones/${encodeURIComponent(zoneId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listOfficeObjectDetectors(): Promise<ObjectDetectorCatalogItem[]> {
+    const items = await apiRequest<Record<string, any>[]>('/office-security/object-detectors');
+    return (items || []).map((d) => ({
+      backend: String(d.backend ?? ''),
+      classVerified: Boolean(d.class_verified),
+      available: Boolean(d.available),
+      description: String(d.description ?? ''),
+    }));
+  },
+
+  async listOfficeObjectConfigs(cameraId?: string): Promise<OfficeSecurityObjectConfig[]> {
+    const qs = cameraId ? `?camera_id=${encodeURIComponent(cameraId)}` : '';
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      `/office-security/object-configs${qs}`
+    );
+    return (dto.items || []).map((c) => ({
+      id: String(c.id),
+      cameraId: String(c.camera_id),
+      zoneId: String(c.zone_id),
+      label: String(c.label ?? ''),
+      objectType: String(c.object_type ?? 'laptop'),
+      expectedCount: Number(c.expected_count ?? 1),
+      detectorBackend: String(c.detector_backend ?? 'baseline_diff_heuristic'),
+      baselineSnapshotKey: c.baseline_snapshot_key ?? null,
+      baselineCapturedAt: c.baseline_captured_at ?? null,
+      baselinePresentThreshold: Number(c.baseline_present_threshold ?? 0.72),
+      minBrightness: Number(c.min_brightness ?? 25),
+      minBlurScore: Number(c.min_blur_score ?? 15),
+      confirmationFrames: Number(c.confirmation_frames ?? 3),
+      confirmationSeconds: Number(c.confirmation_seconds ?? 15),
+      currentStatus: String(c.current_status ?? 'uninitialized'),
+      lastObservedCount: c.last_observed_count ?? null,
+      lastEvaluatedAt: c.last_evaluated_at ?? null,
+      lastTransitionReason: c.last_transition_reason ?? null,
+      enabled: Boolean(c.enabled),
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    }));
+  },
+
+  async createOfficeObjectConfig(
+    input: OfficeSecurityObjectConfigInput
+  ): Promise<OfficeSecurityObjectConfig> {
+    const c = await apiRequest<Record<string, any>>('/office-security/object-configs', {
+      method: 'POST',
+      body: JSON.stringify({
+        camera_id: input.cameraId,
+        zone_id: input.zoneId,
+        label: input.label,
+        object_type: input.objectType,
+        expected_count: input.expectedCount,
+        detector_backend: input.detectorBackend,
+        baseline_present_threshold: input.baselinePresentThreshold,
+        min_brightness: input.minBrightness,
+        min_blur_score: input.minBlurScore,
+        confirmation_frames: input.confirmationFrames,
+        confirmation_seconds: input.confirmationSeconds,
+        enabled: input.enabled,
+      }),
+    });
+    return {
+      id: String(c.id),
+      cameraId: String(c.camera_id),
+      zoneId: String(c.zone_id),
+      label: String(c.label ?? ''),
+      objectType: String(c.object_type ?? 'laptop'),
+      expectedCount: Number(c.expected_count ?? 1),
+      detectorBackend: String(c.detector_backend ?? 'baseline_diff_heuristic'),
+      baselineSnapshotKey: c.baseline_snapshot_key ?? null,
+      baselineCapturedAt: c.baseline_captured_at ?? null,
+      baselinePresentThreshold: Number(c.baseline_present_threshold ?? 0.72),
+      minBrightness: Number(c.min_brightness ?? 25),
+      minBlurScore: Number(c.min_blur_score ?? 15),
+      confirmationFrames: Number(c.confirmation_frames ?? 3),
+      confirmationSeconds: Number(c.confirmation_seconds ?? 15),
+      currentStatus: String(c.current_status ?? 'uninitialized'),
+      lastObservedCount: c.last_observed_count ?? null,
+      lastEvaluatedAt: c.last_evaluated_at ?? null,
+      lastTransitionReason: c.last_transition_reason ?? null,
+      enabled: Boolean(c.enabled),
+      createdAt: String(c.created_at ?? ''),
+      updatedAt: String(c.updated_at ?? ''),
+    };
+  },
+
+  async deleteOfficeObjectConfig(configId: string): Promise<void> {
+    await apiRequest<void>(`/office-security/object-configs/${encodeURIComponent(configId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async captureOfficeObjectBaseline(configId: string): Promise<CaptureBaselineResult> {
+    const r = await apiRequest<Record<string, any>>(
+      `/office-security/object-configs/${encodeURIComponent(configId)}/capture-baseline`,
+      { method: 'POST' }
+    );
+    return {
+      configId: String(r.config_id ?? configId),
+      captured: Boolean(r.captured),
+      baselineSnapshotKey: r.baseline_snapshot_key ?? null,
+      baselineCapturedAt: r.baseline_captured_at ?? null,
+      extractor: String(r.extractor ?? 'unavailable'),
+      classVerified: Boolean(r.class_verified),
+      brightness: r.brightness ?? null,
+      blurScore: r.blur_score ?? null,
+      message: String(r.message ?? ''),
+    };
+  },
+
+  async listOfficeSecurityEvents(filters?: {
+    cameraId?: string;
+    eventType?: string;
+    severity?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ total: number; items: OfficeSecurityEventSummary[] }> {
+    const params = new URLSearchParams();
+    if (filters?.cameraId) params.set('camera_id', filters.cameraId);
+    if (filters?.eventType) params.set('event_type', filters.eventType);
+    if (filters?.severity) params.set('severity', filters.severity);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      `/office-security/events${qs}`
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map((ev) => ({
+        id: String(ev.id),
+        cameraId: ev.camera_id ?? null,
+        zoneId: ev.zone_id ?? null,
+        objectConfigId: ev.object_config_id ?? null,
+        eventType: ev.event_type,
+        severity: ev.severity,
+        confidence: ev.confidence ?? null,
+        eventTimestamp: String(ev.event_timestamp ?? ''),
+        trackId: ev.track_id ?? null,
+        entryTime: ev.entry_time ?? null,
+        durationSeconds: ev.duration_seconds ?? null,
+        summary: String(ev.summary ?? ''),
+        metadata: (ev.metadata_json || {}) as Record<string, any>,
+        snapshotObjectKey: ev.snapshot_object_key ?? null,
+        videoClipObjectKey: ev.video_clip_object_key ?? null,
+        status: ev.status,
+        assignedReviewerUserId: ev.assigned_reviewer_user_id ?? null,
+        assignedReviewerName: ev.assigned_reviewer_name ?? null,
+        reviewNotes: ev.review_notes ?? null,
+        acknowledgedAt: ev.acknowledged_at ?? null,
+        resolvedAt: ev.resolved_at ?? null,
+        updatedByName: ev.updated_by_name ?? null,
+        createdAt: ev.created_at ?? undefined,
+        updatedAt: ev.updated_at ?? undefined,
+      })),
+    };
+  },
+
+  async getOfficeSecurityEventDetail(eventId: string): Promise<OfficeSecurityEventDetail> {
+    const ev = await apiRequest<Record<string, any>>(
+      `/office-security/events/${encodeURIComponent(eventId)}`
+    );
+    return {
+      id: String(ev.id),
+      cameraId: ev.camera_id ?? null,
+      zoneId: ev.zone_id ?? null,
+      objectConfigId: ev.object_config_id ?? null,
+      eventType: ev.event_type,
+      severity: ev.severity,
+      confidence: ev.confidence ?? null,
+      eventTimestamp: String(ev.event_timestamp ?? ''),
+      trackId: ev.track_id ?? null,
+      entryTime: ev.entry_time ?? null,
+      durationSeconds: ev.duration_seconds ?? null,
+      summary: String(ev.summary ?? ''),
+      metadata: (ev.metadata_json || {}) as Record<string, any>,
+      snapshotObjectKey: ev.snapshot_object_key ?? null,
+      videoClipObjectKey: ev.video_clip_object_key ?? null,
+      status: ev.status,
+      assignedReviewerUserId: ev.assigned_reviewer_user_id ?? null,
+      assignedReviewerName: ev.assigned_reviewer_name ?? null,
+      reviewNotes: ev.review_notes ?? null,
+      acknowledgedAt: ev.acknowledged_at ?? null,
+      resolvedAt: ev.resolved_at ?? null,
+      updatedByName: ev.updated_by_name ?? null,
+      alerts: Array.isArray(ev.alerts)
+        ? ev.alerts.map((a: Record<string, any>) => ({
+            id: String(a.id),
+            eventId: String(a.event_id),
+            channel: a.channel,
+            recipientMasked: String(a.recipient_masked ?? ''),
+            deliveryStatus: String(a.delivery_status ?? ''),
+            retryCount: Number(a.retry_count ?? 0),
+            maxRetries: Number(a.max_retries ?? 3),
+            nextRetryAt: a.next_retry_at ?? null,
+            sentAt: a.sent_at ?? null,
+            providerMessageId: a.provider_message_id ?? null,
+            errorCode: a.error_code ?? null,
+            errorDetail: a.error_detail ?? null,
+            createdAt: String(a.created_at ?? ''),
+            updatedAt: String(a.updated_at ?? ''),
+          }))
+        : [],
+      evidence: Array.isArray(ev.evidence)
+        ? ev.evidence.map((e: Record<string, any>) => ({
+            id: String(e.id),
+            eventId: e.event_id ?? null,
+            cameraId: e.camera_id ?? null,
+            evidenceType: e.evidence_type,
+            contentType: String(e.content_type ?? ''),
+            sizeBytes: Number(e.size_bytes ?? 0),
+            durationSeconds: e.duration_seconds ?? null,
+            sha256Checksum: e.sha256_checksum ?? null,
+            retentionExpiresAt: e.retention_expires_at ?? null,
+            capturedAt: String(e.captured_at ?? ''),
+            downloadCount: Number(e.download_count ?? 0),
+            lastDownloadedBy: e.last_downloaded_by ?? null,
+            lastDownloadedAt: e.last_downloaded_at ?? null,
+          }))
+        : [],
+    };
+  },
+
+  async reviewOfficeSecurityEvent(
+    eventId: string,
+    action: OfficeSecurityReviewAction,
+    reviewNotes?: string
+  ): Promise<OfficeSecurityEventSummary> {
+    const ev = await apiRequest<Record<string, any>>(
+      `/office-security/events/${encodeURIComponent(eventId)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action, review_notes: reviewNotes ?? null }),
+      }
+    );
+    return {
+      id: String(ev.id),
+      cameraId: ev.camera_id ?? null,
+      zoneId: ev.zone_id ?? null,
+      objectConfigId: ev.object_config_id ?? null,
+      eventType: ev.event_type,
+      severity: ev.severity,
+      confidence: ev.confidence ?? null,
+      eventTimestamp: String(ev.event_timestamp ?? ''),
+      trackId: ev.track_id ?? null,
+      entryTime: ev.entry_time ?? null,
+      durationSeconds: ev.duration_seconds ?? null,
+      summary: String(ev.summary ?? ''),
+      status: ev.status,
+      assignedReviewerName: ev.assigned_reviewer_name ?? null,
+      reviewNotes: ev.review_notes ?? null,
+      acknowledgedAt: ev.acknowledged_at ?? null,
+      resolvedAt: ev.resolved_at ?? null,
+      updatedByName: ev.updated_by_name ?? null,
+    };
+  },
+
+  async getOfficeSecurityNotificationStatus(): Promise<
+    Record<string, OfficeNotificationChannelStatus>
+  > {
+    return apiRequest<Record<string, OfficeNotificationChannelStatus>>(
+      '/office-security/notifications/status'
+    );
+  },
+
+  async retryOfficeSecurityAlert(alertId: string): Promise<OfficeSecurityAlertItem> {
+    const a = await apiRequest<Record<string, any>>(
+      `/office-security/alerts/${encodeURIComponent(alertId)}/retry`,
+      { method: 'POST' }
+    );
+    return {
+      id: String(a.id),
+      eventId: String(a.event_id),
+      channel: a.channel,
+      recipientMasked: String(a.recipient_masked ?? ''),
+      deliveryStatus: String(a.delivery_status ?? ''),
+      retryCount: Number(a.retry_count ?? 0),
+      maxRetries: Number(a.max_retries ?? 3),
+      nextRetryAt: a.next_retry_at ?? null,
+      sentAt: a.sent_at ?? null,
+      providerMessageId: a.provider_message_id ?? null,
+      errorCode: a.error_code ?? null,
+      errorDetail: a.error_detail ?? null,
+      createdAt: String(a.created_at ?? ''),
+      updatedAt: String(a.updated_at ?? ''),
+    };
+  },
+
+  async processOfficeSecurityAlertRetries(): Promise<AlertRetrySweepResult> {
+    return apiRequest<AlertRetrySweepResult>('/office-security/alerts/process-retries', {
+      method: 'POST',
+    });
+  },
+
+  async listOfficeSecurityEvidence(filters?: {
+    cameraId?: string;
+    eventId?: string;
+    evidenceType?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ total: number; items: OfficeSecurityEvidenceItem[] }> {
+    const params = new URLSearchParams();
+    if (filters?.cameraId) params.set('camera_id', filters.cameraId);
+    if (filters?.eventId) params.set('event_id', filters.eventId);
+    if (filters?.evidenceType) params.set('evidence_type', filters.evidenceType);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const dto = await apiRequest<{ total: number; items: Record<string, any>[] }>(
+      `/office-security/evidence${qs}`
+    );
+    return {
+      total: Number(dto.total ?? 0),
+      items: (dto.items || []).map((e) => ({
+        id: String(e.id),
+        eventId: e.event_id ?? null,
+        cameraId: e.camera_id ?? null,
+        evidenceType: e.evidence_type,
+        contentType: String(e.content_type ?? ''),
+        sizeBytes: Number(e.size_bytes ?? 0),
+        durationSeconds: e.duration_seconds ?? null,
+        sha256Checksum: e.sha256_checksum ?? null,
+        retentionExpiresAt: e.retention_expires_at ?? null,
+        capturedAt: String(e.captured_at ?? ''),
+        downloadCount: Number(e.download_count ?? 0),
+        lastDownloadedBy: e.last_downloaded_by ?? null,
+        lastDownloadedAt: e.last_downloaded_at ?? null,
+      })),
+    };
+  },
+
+  async cleanupExpiredOfficeSecurityEvidence(): Promise<EvidenceRetentionCleanupResult> {
+    const r = await apiRequest<Record<string, any>>(
+      '/office-security/evidence/retention-cleanup',
+      { method: 'POST' }
+    );
+    return {
+      deletedRecords: Number(r.deleted_records ?? 0),
+      deletedBlobs: Number(r.deleted_blobs ?? 0),
+      storageErrors: Number(r.storage_errors ?? 0),
+    };
+  },
+
+  async getOfficeSecuritySettings(): Promise<OfficeSecuritySettings> {
+    const s = await apiRequest<Record<string, any>>('/office-security/settings');
+    return {
+      retentionDays: Number(s.retention_days ?? 30),
+      enabledChannels: Array.isArray(s.enabled_channels) ? s.enabled_channels : ['in_app'],
+      emailRecipients: Array.isArray(s.email_recipients) ? s.email_recipients : [],
+      defaultPersonConfidence: Number(s.default_person_confidence ?? 0.45),
+      defaultLoiteringSeconds: Number(s.default_loitering_seconds ?? 60),
+      defaultCooldownSeconds: Number(s.default_cooldown_seconds ?? 90),
+      objectDetectorBackend: String(s.object_detector_backend ?? 'baseline_diff_heuristic'),
+      updatedAt: s.updated_at ?? null,
+    };
+  },
+
+  async updateOfficeSecuritySettings(input: {
+    retentionDays: number;
+    enabledChannels: string[];
+    emailRecipients: string[];
+    defaultPersonConfidence: number;
+    defaultLoiteringSeconds: number;
+    defaultCooldownSeconds: number;
+  }): Promise<OfficeSecuritySettings> {
+    const s = await apiRequest<Record<string, any>>('/office-security/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        retention_days: input.retentionDays,
+        enabled_channels: input.enabledChannels,
+        email_recipients: input.emailRecipients,
+        default_person_confidence: input.defaultPersonConfidence,
+        default_loitering_seconds: input.defaultLoiteringSeconds,
+        default_cooldown_seconds: input.defaultCooldownSeconds,
+      }),
+    });
+    return {
+      retentionDays: Number(s.retention_days ?? 30),
+      enabledChannels: Array.isArray(s.enabled_channels) ? s.enabled_channels : ['in_app'],
+      emailRecipients: Array.isArray(s.email_recipients) ? s.email_recipients : [],
+      defaultPersonConfidence: Number(s.default_person_confidence ?? 0.45),
+      defaultLoiteringSeconds: Number(s.default_loitering_seconds ?? 60),
+      defaultCooldownSeconds: Number(s.default_cooldown_seconds ?? 90),
+      objectDetectorBackend: String(s.object_detector_backend ?? 'baseline_diff_heuristic'),
+      updatedAt: s.updated_at ?? null,
+    };
+  },
+
 
   invalidateCache(): void {
     apiRequestCoordinator.invalidateAll();

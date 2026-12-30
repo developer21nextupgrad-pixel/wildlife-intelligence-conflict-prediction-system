@@ -31,6 +31,16 @@ from app.models.night_watch import (
     NightWatchZoneConfig,
     WhatsAppWebhookEvent,
 )
+from app.models.office_security import (
+    ObjectMonitoringConfiguration,
+    OfficeSecurityCamera,
+    OfficeSecuritySchedule,
+    OfficeSecuritySetting,
+    SecurityAlert,
+    SecurityEvent,
+    SecurityEvidence,
+    SecurityZone,
+)
 from app.models.patrol import Patrol
 from app.models.risk_zone import RiskZone
 from app.models.sighting import Sighting
@@ -81,6 +91,14 @@ __all__ = [
     "NightWatchEscalationPolicy",
     "NightWatchEscalationEvent",
     "WhatsAppWebhookEvent",
+    "OfficeSecurityCamera",
+    "OfficeSecuritySchedule",
+    "SecurityZone",
+    "ObjectMonitoringConfiguration",
+    "SecurityEvent",
+    "SecurityAlert",
+    "SecurityEvidence",
+    "OfficeSecuritySetting",
 ]
 
 

@@ -177,6 +177,17 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
             get_night_watch_worker_manager(settings).shutdown(wait=False)
         except Exception as exc:
             logger.warning("Error during Night Watch worker shutdown cleanup: %s", exc)
+        try:
+            from app.services.office_security_worker import get_office_security_worker_manager
+
+            stopped_offsec = get_office_security_worker_manager().stop_all(timeout=5.0)
+            if stopped_offsec:
+                logger.info(
+                    "Gracefully stopped %d Office Security worker(s) on shutdown.",
+                    stopped_offsec,
+                )
+        except Exception as exc:
+            logger.warning("Error during Office Security worker shutdown cleanup: %s", exc)
 
     application = FastAPI(
         title=settings.app_name,

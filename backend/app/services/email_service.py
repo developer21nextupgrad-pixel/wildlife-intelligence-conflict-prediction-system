@@ -402,6 +402,72 @@ class SmtpEmailService:
         except Exception as exc:
             return self._handle_smtp_exception(exc)
 
+    def send_security_alert_email(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        plain_text: str,
+        html_body: str | None = None,
+    ) -> EmailDispatchResult:
+        """Send a generic security alert email reusing configured SMTP/TLS and secret-safe logging."""
+        clean_recipient = (to_email or "").strip()
+        if not _is_valid_email(clean_recipient):
+            return EmailDispatchResult(
+                sent=False,
+                provider="smtp_error",
+                reason="Invalid recipient email address",
+                error_code="invalid_recipient",
+            )
+
+        config_error = self.get_configuration_error()
+        if config_error is not None:
+            return EmailDispatchResult(
+                sent=False,
+                provider="smtp_unconfigured",
+                reason=config_error,
+                error_code="smtp_unconfigured",
+            )
+
+        from_email = (self.settings.smtp_from_email or "").strip()
+        sender_domain = from_email.split("@", 1)[1] if "@" in from_email else "localhost"
+
+        msg = EmailMessage()
+        msg["Subject"] = (subject or "WICPS Security Alert").replace("\r", " ").replace("\n", " ")[:200]
+        msg["From"] = f"WICPS Office Security <{from_email}>"
+        msg["To"] = clean_recipient
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid(domain=sender_domain)
+        msg["Auto-Submitted"] = "auto-generated"
+        msg.set_content(plain_text or "")
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
+
+        try:
+            with self._open_authenticated_client() as server:
+                refused = server.send_message(
+                    msg,
+                    from_addr=from_email,
+                    to_addrs=[clean_recipient],
+                )
+                if refused:
+                    return EmailDispatchResult(
+                        sent=False,
+                        provider="smtp_error",
+                        reason="SMTP server refused recipient",
+                        error_code="smtp_recipient_refused",
+                    )
+
+            logger.info(
+                "Security alert email accepted by SMTP server host=%s port=%s",
+                self.settings.smtp_host,
+                self.settings.smtp_port,
+            )
+            return EmailDispatchResult(sent=True, provider="smtp")
+        except Exception as exc:
+            return self._handle_smtp_exception(exc)
+
 
 def get_email_service(settings: Settings | None = None) -> SmtpEmailService:
     return SmtpEmailService(settings or get_settings())
+

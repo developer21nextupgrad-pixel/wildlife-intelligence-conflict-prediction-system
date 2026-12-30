@@ -48,6 +48,7 @@ import { ThermalIngestionView } from './components/ThermalIngestionView';
 import { AnimalDetectionView } from './components/AnimalDetectionView';
 import { DataReadinessView, DataReadinessSubTab } from './components/DataReadinessView';
 import { NightWatchView } from './components/NightWatchView';
+import { OfficeSecurityView } from './components/officeSecurity/OfficeSecurityView';
 import { WildlifeAiAssistant } from './components/WildlifeAiAssistant';
 import { AssistantMapLocation } from './utils/assistantHelpers';
 import { Menu, X, TreePine, Users, Server, AlertTriangle, RefreshCw } from 'lucide-react';
@@ -627,6 +628,13 @@ export default function App() {
     if (activeTab === 'nightwatch' || activeTab === 'night_watch' || activeTab === 'night-watch') {
       return 'night-watch';
     }
+    if (
+      activeTab === 'office-security' ||
+      activeTab === 'office_security' ||
+      activeTab === 'officesecurity'
+    ) {
+      return 'office-security';
+    }
     if (activeTab === 'detection' || activeTab === 'detections' || activeTab === 'species-id') {
       return 'animal-detection';
     }
@@ -989,6 +997,11 @@ export default function App() {
               selectedDistrict={selectedDistrict}
               onAlertsMutated={() => void refreshAllData({ forceRefresh: true })}
             />
+          )}
+
+          {/* 7.6. Office Security & Intrusion Detection */}
+          {resolvedTab === 'office-security' && (
+            <OfficeSecurityView currentUser={currentUser} />
           )}
 
           {/* 8. Patrol Operations */}
