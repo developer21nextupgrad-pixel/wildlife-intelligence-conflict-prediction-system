@@ -51,6 +51,31 @@ test('role hierarchy enforces operator < reviewer < admin', () => {
   assert.equal(hasMinimumRole(adm, 'operator'), true);
   assert.equal(canReviewReid(adm), true);
   assert.equal(canManageAdmin(adm), true);
+
+  const effectiveAdmin: AuthenticatedUserProfile = {
+    ...op,
+    role: 'operator',
+    roles: ['operator'],
+    effectiveRoles: ['ADMIN', 'reviewer', 'operator'],
+  };
+  assert.equal(canManageAdmin(effectiveAdmin), true);
+
+  const fallbackRolesAdmin: AuthenticatedUserProfile = {
+    ...op,
+    role: 'operator',
+    roles: ['admin'],
+    effectiveRoles: [],
+  };
+  assert.equal(canManageAdmin(fallbackRolesAdmin), true);
+
+  const nonAdminEmptyEffective: AuthenticatedUserProfile = {
+    ...op,
+    role: 'operator',
+    roles: ['reviewer'],
+    effectiveRoles: [],
+  };
+  assert.equal(canReviewReid(nonAdminEmptyEffective), true);
+  assert.equal(canManageAdmin(nonAdminEmptyEffective), false);
 });
 
 test('session state stores, clears, and triggers unauthorized listeners', () => {
