@@ -290,6 +290,7 @@ export interface NightWatchMediaMeta {
   cameraName: string | null;
   locationName: string | null;
   animalCode: string | null;
+  trackId: number | null;
   timestamp: string | null;
 }
 
@@ -338,6 +339,7 @@ export function extractNightWatchMediaMeta(
     cameraName: asOptionalString(ev.camera_name),
     locationName: asOptionalString(ev.location_name) || asOptionalString(alert.affectedVillage),
     animalCode: asOptionalString(ev.animal_code),
+    trackId: asOptionalNumber(ev.track_id),
     timestamp: asOptionalString(alert.triggeredAt) || asOptionalString(alert.alertTime),
   };
 }

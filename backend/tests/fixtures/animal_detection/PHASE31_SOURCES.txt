@@ -1,0 +1,17 @@
+Phase 3.1 clean test image sources
+
+fox_phase31.jpg
+- Wikimedia Commons: https://commons.wikimedia.org/wiki/Special:Redirect/file/Vulpes_vulpes_laying_in_snow.jpg
+- Downloaded as an unannotated source image. No WICPS boxes or species labels were burned into it.
+
+deer_phase31.jpg
+- iNaturalist observation photo source: https://inaturalist-open-data.s3.amazonaws.com/photos/779011814/original.jpg
+- Taxon: Odocoileus virginianus
+- Source photo license: CC-BY-NC
+- Downloaded as an unannotated source image.
+
+bobcat_phase31.jpg
+- iNaturalist observation photo source: https://inaturalist-open-data.s3.amazonaws.com/photos/779029908/original.jpg
+- Taxon: Lynx rufus
+- Source photo license: CC-BY-NC
+- Downloaded as an unannotated source image.

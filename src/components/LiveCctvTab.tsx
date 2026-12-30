@@ -640,6 +640,21 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                         <span>Test</span>
                       </button>
                     )}
+
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingCamera(cam);
+                          setIsModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-bold text-white transition"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit Camera</span>
+                      </button>
+                    )}
                   </div>
 
                   {isAdmin && (
@@ -657,19 +672,6 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                         }`}
                       >
                         <Power className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          setEditingCamera(cam);
-                          setIsModalOpen(true);
-                        }}
-                        title="Edit camera configuration"
-                        aria-label={`Edit ${cam.name}`}
-                        className="p-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"

@@ -604,6 +604,12 @@ class CctvCameraWorker:
 
                 # Persist deduplicated wildlife detection events + shared Animal Re-ID + WICPS integration
                 img_w, img_h = pil_rgb.size
+                active_track_ids = {int(item.track_id) for item in tracked_items}
+                self._track_identity_cache = {
+                    tid: info
+                    for tid, info in self._track_identity_cache.items()
+                    if tid in active_track_ids
+                }
                 for item in tracked_items:
                     tid = int(item.track_id)
                     sp_label = str(item.species_label or "Unknown / Needs Review")
@@ -616,6 +622,13 @@ class CctvCameraWorker:
                     det_conf = float(item.detector_confidence or 0.0)
                     if det_conf < self.config.confidence_threshold:
                         continue
+
+                    species_family, _ = normalize_species_family(sp_label)
+                    cached_identity = self._track_identity_cache.get(tid)
+                    if cached_identity and cached_identity.get("species_family") not in {None, species_family}:
+                        # The track has changed species identity: never reuse Re-ID identity state.
+                        self._track_identity_cache.pop(tid, None)
+                        cached_identity = None
                     eligible, species_key = self._is_event_eligible(
                         track_id=tid,
                         species_label=sp_label,
@@ -657,13 +670,14 @@ class CctvCameraWorker:
                             detected_at=detected_at,
                             dedup_key=f"{self.config.camera_id}:t{tid}:{int(now_mono)}",
                             animal_crop=animal_crop,
-                            cached_track_identity=self._track_identity_cache.get(tid),
+                            cached_track_identity=cached_identity,
                         )
                         if recorded_ev.animal_identity_id and recorded_ev.animal_code:
                             self._track_identity_cache[tid] = {
                                 "animal_identity_id": str(recorded_ev.animal_identity_id),
                                 "animal_code": recorded_ev.animal_code,
                                 "reid_similarity_score": recorded_ev.reid_similarity_score,
+                                "species_family": species_family,
                             }
                         db.commit()
 

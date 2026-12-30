@@ -57,7 +57,7 @@ services:
       NIGHT_WATCH_SWEEPER_ENABLED: "false"
       WHATSAPP_PROVIDER_ENABLED: "false"
       SMS_PROVIDER_ENABLED: "false"
-      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173,http://localhost:3011
     volumes:
       - wicps_rtsp_test_storage:/app/storage_dev
     ports:

@@ -746,6 +746,8 @@ def get_cctv_event_crop(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Detection event not found.")
 
     candidate_keys: list[str] = []
+    if getattr(ev, "crop_object_key", None):
+        candidate_keys.append(str(ev.crop_object_key))
     if ev.embedding_id is not None:
         emb = db.get(AnimalEmbedding, ev.embedding_id)
         if emb is not None and emb.crop_object_key:

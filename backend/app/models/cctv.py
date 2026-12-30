@@ -142,8 +142,9 @@ class CctvDetectionEvent(TimestampMixin, Base):
         GUID(), ForeignKey("villages.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
-    # Annotated snapshot stored in ObjectStorageBackend (never binary blobs in PostgreSQL)
+    # Annotated snapshot and independently extracted animal crop stored in ObjectStorageBackend.
     snapshot_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    crop_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     # Unified Animal Identity & Re-Identification links (shared Animal Registry)
     animal_identity_id: Mapped[uuid.UUID | None] = mapped_column(

@@ -615,6 +615,33 @@ def test_alembic_migration_0009_upgrade_and_downgrade_on_sqlite(
         get_settings.cache_clear()
 
 
+def test_alembic_migration_0019_direct_crop_key_upgrade_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "alembic_0019_test.db"
+    backend_dir = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+    get_settings.cache_clear()
+
+    alembic_cfg = AlembicConfig(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    try:
+        alembic_command.upgrade(alembic_cfg, "0019_cctv_crop_key")
+        engine = create_engine(f"sqlite:///{db_path}", future=True)
+        columns_up = {c["name"] for c in inspect(engine).get_columns("cctv_detection_events")}
+        assert "crop_object_key" in columns_up
+        engine.dispose()
+
+        alembic_command.downgrade(alembic_cfg, "0018_fine_grained_taxonomy")
+        engine = create_engine(f"sqlite:///{db_path}", future=True)
+        columns_down = {c["name"] for c in inspect(engine).get_columns("cctv_detection_events")}
+        assert "crop_object_key" not in columns_down
+        engine.dispose()
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        get_settings.cache_clear()
+
+
 def test_alert_rule_species_filter_coarse_clade_and_strict_boundaries() -> None:
     from app.services.wildlife_intelligence import rule_matches_species_filter
 

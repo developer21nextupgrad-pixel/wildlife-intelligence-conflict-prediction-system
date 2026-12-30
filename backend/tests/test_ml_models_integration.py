@@ -48,6 +48,43 @@ def test_real_speciesnet_pipeline_detects_elephant_and_tiger() -> None:
     assert tig_result["primary_scientific_name"] == "Panthera tigris"
 
 
+def test_real_speciesnet_deer_fox_and_bobcat_phase31() -> None:
+    pipeline = AnimalDetectionPipeline(
+        model_name="kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
+        geofence_enabled=True,
+        min_detection_confidence=0.20,
+        min_species_confidence=0.50,
+        max_detections_per_image=25,
+    )
+    pipeline.ensure_loaded()
+
+    expected = {
+        "deer_phase31.jpg": ("White-tailed Deer", "Odocoileus virginianus"),
+        "fox_phase31.jpg": ("Red Fox", "Vulpes vulpes"),
+        "bobcat_phase31.jpg": ("Bobcat", "Lynx rufus"),
+    }
+
+    for filename, (common_name, scientific_name) in expected.items():
+        with Image.open(FIXTURES_DIR / filename) as img:
+            result = pipeline.analyze_image(
+                img.convert("RGB"),
+                image_key=filename,
+                country_code="USA",
+            )
+
+        animal_detections = [d for d in result["detections"] if d.get("category") == "animal"]
+        assert animal_detections
+        matching = [
+            d for d in animal_detections
+            if d.get("common_name") == common_name
+            and d.get("scientific_name") == scientific_name
+        ]
+        assert matching, (filename, result)
+        assert matching[0]["classification_status"] == "species_confirmed"
+        assert matching[0]["taxonomic_rank"] == "species"
+        assert matching[0].get("top_candidates")
+
+
 def test_real_megadescriptor_extractor_produces_unit_768_embedding() -> None:
     extractor = MegaDescriptorExtractor()
     extractor.ensure_loaded()

@@ -32,7 +32,7 @@ from app.models import (
     Village,
 )
 from app.services.megadescriptor import MegaDescriptorExtractor, get_megadescriptor_extractor
-from app.services.reid_service import canonical_species_display, resolve_animal_identity
+from app.services.reid_service import canonical_species_display, normalize_species_family, resolve_animal_identity
 from app.services.spatial import haversine_km, make_point_geom
 from app.services.storage import ObjectStorageBackend, ObjectStorageError
 from app.services.taxonomy_service import resolve_taxonomy
@@ -234,11 +234,21 @@ def record_cctv_detection_event(
 
     if category == "animal" and settings.megadescriptor_enabled:
         cached_id_raw = (cached_track_identity or {}).get("animal_identity_id")
+        cached_species_family = (cached_track_identity or {}).get("species_family")
+        current_species_family, _ = normalize_species_family(common_name or species_label)
         cached_identity: AnimalIdentity | None = None
         if cached_id_raw:
             try:
                 cached_identity = _resolve_active_identity(db, uuid.UUID(str(cached_id_raw)))
             except ValueError:
+                cached_identity = None
+
+        if cached_identity is not None:
+            cached_identity_family, _ = normalize_species_family(cached_identity.species)
+            if (
+                cached_species_family not in {None, current_species_family}
+                or cached_identity_family != current_species_family
+            ):
                 cached_identity = None
 
         if cached_identity is not None:
@@ -320,6 +330,8 @@ def record_cctv_detection_event(
             animal_crop,
             jpeg_quality=int(getattr(settings, "cctv_preview_jpeg_quality", 82) or 82),
         )
+
+    event.crop_object_key = saved_crop_key
 
     api_prefix = settings.api_v1_prefix.rstrip("/")
     snapshot_url = f"{api_prefix}/cctv/events/{event.id}/snapshot" if snapshot_key else None

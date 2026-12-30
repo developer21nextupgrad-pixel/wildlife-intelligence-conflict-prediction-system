@@ -341,6 +341,37 @@ def test_frame_sampling_and_bytetrack_deduplication_unit() -> None:
     assert by_species["Indian Leopard"]["total_appearances"] == 3
 
 
+def test_bytetrack_rejects_species_conflict_for_same_bbox() -> None:
+    tracker = ByteTrackWildlifeTracker(
+        high_conf_threshold=0.45,
+        low_conf_threshold=0.20,
+        iou_threshold=0.25,
+        max_lost_seconds=2.5,
+    )
+    bbox = {"xmin": 0.2, "ymin": 0.2, "width": 0.3, "height": 0.4,
+             "pixel_xmin": 64, "pixel_ymin": 48, "pixel_width": 96, "pixel_height": 128}
+
+    first = tracker.update(
+        frame_index=1,
+        timestamp_seconds=0.1,
+        detections=[{"category": "animal", "detector_confidence": 0.95,
+                     "species_confidence": 0.99, "species_label": "Red Fox",
+                     "common_name": "Red Fox", "scientific_name": "Vulpes vulpes",
+                     "needs_review": False, "bbox": bbox}],
+    )
+    second = tracker.update(
+        frame_index=2,
+        timestamp_seconds=0.2,
+        detections=[{"category": "animal", "detector_confidence": 0.95,
+                     "species_confidence": 0.99, "species_label": "Red Deer",
+                     "common_name": "Red Deer", "scientific_name": "Cervus elaphus",
+                     "needs_review": False, "bbox": bbox}],
+    )
+
+    assert first[0].track_id == 1
+    assert second[0].track_id == 2
+
+
 def test_video_endpoints_require_authentication(video_test_env) -> None:
     app = video_test_env["app"]
     fake_id = uuid.uuid4()

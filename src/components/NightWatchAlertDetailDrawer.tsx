@@ -409,6 +409,12 @@ export const NightWatchAlertDetailDrawer: React.FC<NightWatchAlertDetailDrawerPr
                             </dd>
                           </div>
                           <div>
+                            <dt className="text-slate-400">Track ID</dt>
+                            <dd className="text-slate-200 font-mono">
+                              {mediaMeta.trackId != null ? `#${mediaMeta.trackId}` : '—'}
+                            </dd>
+                          </div>
+                          <div>
                             <dt className="text-slate-400">Location</dt>
                             <dd className="text-slate-200 truncate">
                               {mediaMeta.locationName || alert.affectedVillage}

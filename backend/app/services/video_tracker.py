@@ -25,6 +25,7 @@ from app.services.classification_confidence import (
     TrackConsensusResult,
     aggregate_track_taxonomy,
 )
+from app.services.taxonomy_service import normalize_species_family_universal
 
 
 def compute_iou_xywh(box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]) -> float:
@@ -475,6 +476,24 @@ class ByteTrackWildlifeTracker:
         det_cat = str(det.get("category") or "animal").lower()
         if det_cat != track.category:
             return 1.0
+
+        track_consensus = track.consensus_result()
+        track_label = (
+            track_consensus.scientific_name
+            or track_consensus.common_name
+            or track_consensus.species_label
+        )
+        det_label = str(
+            det.get("scientific_name")
+            or det.get("common_name")
+            or det.get("species_label")
+            or ""
+        )
+        if track_label and det_label:
+            track_family, _ = normalize_species_family_universal(track_label)
+            det_family, _ = normalize_species_family_universal(det_label)
+            if track_family not in {"unknown", det_family} and det_family != "unknown":
+                return 1.0
 
         pred_box = track.predict_bbox(timestamp_seconds)
         det_box = self._extract_xywh(det)

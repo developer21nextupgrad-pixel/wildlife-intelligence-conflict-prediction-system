@@ -17,7 +17,7 @@ from PIL import Image
 from app.api.routes import cctv as cctv_routes
 from app.core.config import Settings
 from app.core.database import get_db
-from app.core.security import AuthenticatedPrincipal
+from app.core.security import AuthenticatedPrincipal, get_current_principal
 from app.models import AnimalEmbedding, CctvCamera, CctvDetectionEvent
 from app.services.cctv_integration import build_cctv_crop_object_key, record_cctv_detection_event
 from app.services.cctv_worker import extract_validated_animal_crop
@@ -110,7 +110,7 @@ def test_record_cctv_detection_event_persists_crop_when_reid_disabled(monkeypatc
         latitude=11.664,
         longitude=76.629,
         stream_protocol="rtsp",
-        rtsp_url_encrypted="enc",
+        stream_url_encrypted="enc",
         masked_stream_hint="rtsp://[protected]/stream1",
     )
     settings = Settings(
@@ -211,11 +211,14 @@ def _build_crop_test_app(
     app.dependency_overrides[get_storage_backend] = lambda: storage
     if allow_auth:
         principal = AuthenticatedPrincipal(
+            subject="operator-test",
+            email="operator-test@forest.gov.in",
+            display_name="Operator Test",
+            roles=frozenset({"operator"}),
+            auth_method="jwt_hs256",
             user_id=uuid.uuid4(),
-            username="operator-test",
-            roles={"operator"},
-            permissions=set(),
         )
+        app.dependency_overrides[get_current_principal] = lambda: principal
         for route in app.routes:
             if getattr(route, "path", "") == "/api/v1/cctv/events/{event_id}/crop":
                 for dep in route.dependant.dependencies:
@@ -230,18 +233,21 @@ def test_get_cctv_event_crop_authenticated_success_404_and_503():
     emb_id = uuid.uuid4()
     det_at = datetime(2026, 12, 6, 23, 15, tzinfo=timezone.utc)
     cam = SimpleNamespace(id=cam_id, camera_code="CAM-NW-01")
+    direct_crop_key = f"animal-crops/2026-12-06/cctv_CAM-NW-01_{ev_id}.jpg"
     ev = SimpleNamespace(
         id=ev_id,
         cctv_camera_id=cam_id,
         embedding_id=emb_id,
+        crop_object_key=direct_crop_key,
         detected_at=det_at,
     )
-    emb_key = f"animal-crops/2026-12-06/cctv_CAM-NW-01_{ev_id}.jpg"
+    emb_key = f"animal-crops/legacy/cctv_CAM-NW-01_{ev_id}.jpg"
     emb = SimpleNamespace(id=emb_id, crop_object_key=emb_key)
     crop_bytes = _sample_jpeg_bytes((180, 70, 20))
 
     storage = _MemoryStorage()
-    storage.put_bytes(emb_key, crop_bytes, content_type="image/jpeg")
+    storage.put_bytes(direct_crop_key, crop_bytes, content_type="image/jpeg")
+    storage.put_bytes(emb_key, _sample_jpeg_bytes((1, 2, 3)), content_type="image/jpeg")
 
     db_map = {
         (CctvDetectionEvent, ev_id): ev,
