@@ -864,6 +864,58 @@ def test_gmail_app_password_spaces_normalized() -> None:
     assert service._effective_password() == "abcdefghijklmnop"
 
 
+def test_smtp_connection_failure_returns_503_invalidates_token_and_redacts_secrets(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_pwd = "unreachable-smtp-secret-must-never-leak-777"
+    settings = make_test_settings(
+        smtp_host="127.0.0.1",
+        smtp_port=1,  # Closed local port forces connection failure
+        smtp_username="mailer@example.org",
+        smtp_password=secret_pwd,
+        smtp_from_email="mailer@example.org",
+        smtp_use_tls=False,
+        smtp_timeout_seconds=1,
+    )
+    email_service = SmtpEmailService(settings)
+    app = create_application(settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[auth_routes._get_email_service_dep] = lambda: email_service
+
+    user = UserAccount(
+        email="connfail.officer@forest.gov.in",
+        username="connfail.officer",
+        display_name="Conn Fail Officer",
+        role="operator",
+        password_hash=hash_password("InitialSecret#123"),
+        is_active=True,
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    with caplog.at_level(logging.WARNING):
+        with TestClient(app) as tc:
+            resp = tc.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "connfail.officer@forest.gov.in"},
+            )
+
+    assert resp.status_code == 503
+    body_text = resp.text
+    assert secret_pwd not in body_text
+    assert "reset-password?token=" not in body_text
+
+    token_row = db_session.execute(
+        select(PasswordResetToken).where(PasswordResetToken.user_id == user.id)
+    ).scalar_one()
+    assert token_row.used_at is not None
+
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_pwd not in combined_logs
+    assert "reset-password?token=" not in combined_logs
+
+
 # ---------------------------------------------------------------------------
 # PHASE 3 TESTS: Animal Detection History Delete, Clear All, RBAC & Integrity
 # ---------------------------------------------------------------------------

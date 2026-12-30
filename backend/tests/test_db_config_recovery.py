@@ -115,6 +115,46 @@ def test_settings_config_uses_absolute_root_and_backend_env_paths() -> None:
     assert Path(env_files[1]).is_absolute()
 
 
+def test_settings_loads_smtp_and_reset_url_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.org")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_USERNAME", "mailer@example.org")
+    monkeypatch.setenv("SMTP_PASSWORD", "test-app-password")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@example.org")
+    monkeypatch.setenv("SMTP_USE_TLS", "true")
+    monkeypatch.setenv("FRONTEND_BASE_URL", "http://localhost:3011/")
+    monkeypatch.setenv("PASSWORD_RESET_TOKEN_EXPIRE_MINUTES", "25")
+
+    settings = Settings(_env_file=None)
+    assert settings.smtp_host == "smtp.example.org"
+    assert settings.smtp_port == 587
+    assert settings.smtp_username == "mailer@example.org"
+    assert settings.smtp_password == "test-app-password"
+    assert settings.smtp_from_email == "noreply@example.org"
+    assert settings.smtp_use_tls is True
+    assert settings.effective_frontend_url == "http://localhost:3011"
+    assert settings.password_reset_token_expire_minutes == 25
+
+
+def test_docker_compose_forwards_smtp_env_vars_without_secrets() -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    compose_text = compose_path.read_text(encoding="utf-8")
+
+    for var in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM_EMAIL",
+        "SMTP_USE_TLS",
+        "FRONTEND_URL",
+        "FRONTEND_BASE_URL",
+        "PASSWORD_RESET_TOKEN_EXPIRE_MINUTES",
+    ):
+        assert f"{var}:" in compose_text, f"Missing {var} passthrough in docker-compose.yml"
+        assert f"${{{var}:" in compose_text, f"{var} should be forwarded via env interpolation"
+
+
 def test_alembic_resolves_same_database_url_as_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic import command as alembic_command
     from alembic.config import Config as AlembicConfig
