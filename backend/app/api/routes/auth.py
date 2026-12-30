@@ -502,6 +502,7 @@ def request_password_reset(
     ).scalar_one_or_none()
 
     if user is None or not user.is_active:
+        logger.info("Password reset request processed outcome=skipped_no_active_account")
         return ForgotPasswordResponse(
             status="accepted",
             message=_GENERIC_FORGOT_PASSWORD_MESSAGE,
@@ -583,6 +584,11 @@ def request_password_reset(
             ),
         )
 
+    logger.info(
+        "Password reset request processed outcome=dispatched user_id=%s provider=%s",
+        user.id,
+        dispatch_result.provider,
+    )
     return ForgotPasswordResponse(
         status="accepted",
         message=_GENERIC_FORGOT_PASSWORD_MESSAGE,

@@ -70,9 +70,25 @@ def _open_startup_db_session(app_instance: FastAPI, settings: Settings):
         scoped_engine.dispose()
 
 
+def _ensure_app_logging(settings: Settings) -> None:
+    """Ensure wicps.* INFO logs (email dispatch, bootstrap admin) are visible under Uvicorn."""
+    wicps_logger = logging.getLogger("wicps")
+    if wicps_logger.level == logging.NOTSET:
+        wicps_logger.setLevel(logging.INFO)
+    if (
+        (settings.environment or "").strip().lower() != "test"
+        and not wicps_logger.handlers
+        and not logging.getLogger().handlers
+    ):
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        wicps_logger.addHandler(handler)
+
+
 def create_application(custom_settings: Settings | None = None) -> FastAPI:
     settings = custom_settings or get_settings()
     settings.validate_production_requirements()
+    _ensure_app_logging(settings)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):

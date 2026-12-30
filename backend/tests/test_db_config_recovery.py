@@ -155,6 +155,20 @@ def test_docker_compose_forwards_smtp_env_vars_without_secrets() -> None:
         assert f"${{{var}:" in compose_text, f"{var} should be forwarded via env interpolation"
 
 
+def test_docker_compose_forwards_bootstrap_admin_env_vars_without_secrets() -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    compose_text = compose_path.read_text(encoding="utf-8")
+
+    for var in (
+        "AUTH_BOOTSTRAP_ADMIN_EMAIL",
+        "AUTH_BOOTSTRAP_ADMIN_NAME",
+        "AUTH_BOOTSTRAP_ADMIN_PASSWORD",
+    ):
+        assert f"{var}:" in compose_text, f"Missing {var} passthrough in docker-compose.yml"
+        assert f'"{var}:' not in compose_text
+        assert f"${{{var}:-}}" in compose_text, f"{var} should default to empty via env interpolation"
+
+
 def test_alembic_resolves_same_database_url_as_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
     from alembic import command as alembic_command
     from alembic.config import Config as AlembicConfig

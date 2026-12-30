@@ -393,7 +393,7 @@ def require_non_production(settings: Settings = Depends(get_settings)) -> None:
 
 
 def bootstrap_admin_from_env(db: Session, settings: Settings) -> UserAccount | None:
-    """Creates or updates the configured bootstrap admin account from environment variables."""
+    """Idempotently creates the configured bootstrap admin account if missing, leaving any existing account untouched."""
     email = (settings.auth_bootstrap_admin_email or "").strip().lower()
     password = settings.auth_bootstrap_admin_password
     if not email or not password:
@@ -403,6 +403,18 @@ def bootstrap_admin_from_env(db: Session, settings: Settings) -> UserAccount | N
         select(UserAccount).where(func.lower(UserAccount.email) == email)
     ).scalar_one_or_none()
     if existing is not None:
+        if existing.role != "admin":
+            logger.warning(
+                "Bootstrap admin skipped: existing account for user_id=%s has role=%s (left unchanged)",
+                existing.id,
+                existing.role,
+            )
+        else:
+            logger.info(
+                "Bootstrap admin skipped: existing admin account preserved for user_id=%s active=%s",
+                existing.id,
+                existing.is_active,
+            )
         return existing
 
     username = email.split("@", 1)[0][:80] or "admin"

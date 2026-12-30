@@ -10,10 +10,13 @@ import hashlib
 import io
 import logging
 from pathlib import Path
+from contextlib import contextmanager
 import re
+import smtplib
 import socket
 import threading
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 import uuid
 
@@ -27,7 +30,7 @@ from app.api.routes import auth as auth_routes
 from app.api.routes import detections as detections_routes
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import hash_password, verify_password
+from app.core.security import bootstrap_admin_from_env, hash_password, verify_password
 from app.main import create_application
 from app.models.alert import Alert
 from app.models.animal_detection import AnimalDetection
@@ -914,6 +917,266 @@ def test_smtp_connection_failure_returns_503_invalidates_token_and_redacts_secre
     combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert secret_pwd not in combined_logs
     assert "reset-password?token=" not in combined_logs
+
+
+def test_forgot_password_active_admin_dispatches_and_preserves_admin_role(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = make_test_settings(
+        smtp_from_email="noreply@example.org",
+        frontend_base_url="http://localhost:3011",
+        password_reset_token_expire_minutes=20,
+    )
+    spy_mailer = RecordingEmailService(settings)
+    app = create_application(settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[auth_routes._get_email_service_dep] = lambda: spy_mailer
+
+    admin = UserAccount(
+        email="division.admin@example.org",
+        username="division.admin",
+        display_name="Division Administrator",
+        role="admin",
+        password_hash=hash_password("OldAdminPass#2026"),
+        is_active=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+
+    with caplog.at_level(logging.INFO, logger="wicps"):
+        with TestClient(app) as tc:
+            req_resp = tc.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "division.admin@example.org"},
+            )
+            assert req_resp.status_code == 200
+            assert len(spy_mailer.sent) == 1
+            sent = spy_mailer.sent[0]
+            assert sent["to_email"] == "division.admin@example.org"
+            assert sent["reset_url"].startswith("http://localhost:3011/reset-password?token=")
+
+            raw_token = _extract_reset_token(sent["reset_url"])
+            token_row = db_session.execute(
+                select(PasswordResetToken).where(PasswordResetToken.user_id == admin.id)
+            ).scalar_one()
+            assert token_row.token_hash == hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            assert token_row.token_hash != raw_token
+
+            reset_resp = tc.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "token": raw_token,
+                    "new_password": "NewAdminPassword#2026",
+                    "confirm_password": "NewAdminPassword#2026",
+                },
+            )
+            assert reset_resp.status_code == 200
+
+            old_login = tc.post(
+                "/api/v1/auth/login",
+                json={"identifier": "division.admin@example.org", "password": "OldAdminPass#2026"},
+            )
+            assert old_login.status_code == 401
+
+            new_login = tc.post(
+                "/api/v1/auth/login",
+                json={"identifier": "division.admin@example.org", "password": "NewAdminPassword#2026"},
+            )
+            assert new_login.status_code == 200
+            assert new_login.json()["user"]["role"] == "admin"
+
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "outcome=dispatched" in combined_logs
+    assert raw_token not in combined_logs
+    assert "NewAdminPassword#2026" not in combined_logs
+
+
+def test_forgot_password_inactive_account_returns_generic_200_without_email_or_token(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = make_test_settings(smtp_from_email="noreply@example.org")
+    spy_mailer = RecordingEmailService(settings)
+    app = create_application(settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[auth_routes._get_email_service_dep] = lambda: spy_mailer
+
+    inactive_admin = UserAccount(
+        email="inactive.admin@example.org",
+        username="inactive.admin",
+        display_name="Inactive Admin",
+        role="admin",
+        password_hash=hash_password("InactivePass#2026"),
+        is_active=False,
+    )
+    db_session.add(inactive_admin)
+    db_session.commit()
+
+    with caplog.at_level(logging.INFO, logger="wicps"):
+        with TestClient(app) as tc:
+            unknown_resp = tc.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "unknown.person@example.org"},
+            )
+            inactive_resp = tc.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "inactive.admin@example.org"},
+            )
+
+    assert unknown_resp.status_code == 200
+    assert inactive_resp.status_code == 200
+    assert inactive_resp.json() == unknown_resp.json()
+    assert len(spy_mailer.sent) == 0
+    tokens = db_session.execute(select(PasswordResetToken)).scalars().all()
+    assert len(tokens) == 0
+
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "outcome=skipped_no_active_account" in combined_logs
+    assert "inactive.admin@example.org" not in combined_logs
+    assert "unknown.person@example.org" not in combined_logs
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_error_code",
+    [
+        (
+            lambda: smtplib.SMTPSenderRefused(550, b"Sender rejected", "noreply@example.org"),
+            "smtp_sender_refused",
+        ),
+        (
+            lambda: smtplib.SMTPRecipientsRefused(
+                {"rejected@example.org": (550, b"Recipient rejected")}
+            ),
+            "smtp_recipient_refused",
+        ),
+    ],
+)
+def test_smtp_sender_and_recipient_refused_return_503_invalidate_token_and_redact_secrets(
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    exc_factory,
+    expected_error_code: str,
+) -> None:
+    secret_pwd = "smtp-refusal-secret-never-leak-888"
+    settings = make_test_settings(
+        smtp_host="smtp.example.org",
+        smtp_port=587,
+        smtp_username="mailer@example.org",
+        smtp_password=secret_pwd,
+        smtp_from_email="noreply@example.org",
+        smtp_use_tls=True,
+    )
+    email_service = SmtpEmailService(settings)
+
+    class _RefusingSmtpClient:
+        def send_message(self, *args, **kwargs):
+            raise exc_factory()
+
+    @contextmanager
+    def _fake_client():
+        yield _RefusingSmtpClient()
+
+    app = create_application(settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[auth_routes._get_email_service_dep] = lambda: email_service
+
+    user = UserAccount(
+        email="rejected@example.org",
+        username="rejected.user",
+        display_name="Rejected User",
+        role="admin",
+        password_hash=hash_password("AdminSecret#2026"),
+        is_active=True,
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    with patch.object(email_service, "_open_authenticated_client", _fake_client):
+        with caplog.at_level(logging.WARNING):
+            with TestClient(app) as tc:
+                resp = tc.post(
+                    "/api/v1/auth/forgot-password",
+                    json={"email": "rejected@example.org"},
+                )
+
+    assert resp.status_code == 503
+    assert secret_pwd not in resp.text
+    assert "reset-password?token=" not in resp.text
+
+    token_row = db_session.execute(
+        select(PasswordResetToken).where(PasswordResetToken.user_id == user.id)
+    ).scalar_one()
+    assert token_row.used_at is not None
+
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert expected_error_code in combined_logs
+    assert secret_pwd not in combined_logs
+    assert "reset-password?token=" not in combined_logs
+
+
+def test_bootstrap_admin_from_env_creates_once_and_is_idempotent(
+    db_session: Session,
+) -> None:
+    initial_password = "InitialBootstrapAdmin#2026"
+    settings_first = make_test_settings(
+        auth_bootstrap_admin_email="bootstrap.admin@example.org",
+        auth_bootstrap_admin_name="Division Admin",
+        auth_bootstrap_admin_password=initial_password,
+    )
+    created = bootstrap_admin_from_env(db_session, settings_first)
+    assert created is not None
+    assert created.email == "bootstrap.admin@example.org"
+    assert created.role == "admin"
+    assert created.is_active is True
+    assert created.password_hash != initial_password
+    assert created.password_hash.startswith("pbkdf2_sha256$")
+    assert verify_password(initial_password, created.password_hash)
+
+    # Simulate user rotating the admin password later, then restarting with old env value
+    rotated_password = "RotatedAdminPassword#2027"
+    created.password_hash = hash_password(rotated_password)
+    db_session.commit()
+
+    settings_repeat = make_test_settings(
+        auth_bootstrap_admin_email="BOOTSTRAP.ADMIN@EXAMPLE.ORG",
+        auth_bootstrap_admin_name="Renamed Admin",
+        auth_bootstrap_admin_password="DifferentEnvPassword#9999",
+    )
+    repeated = bootstrap_admin_from_env(db_session, settings_repeat)
+    assert repeated is not None
+    assert repeated.id == created.id
+    assert repeated.display_name == "Division Admin"
+    assert verify_password(rotated_password, repeated.password_hash)
+    assert not verify_password("DifferentEnvPassword#9999", repeated.password_hash)
+
+    all_matching = db_session.execute(
+        select(UserAccount).where(UserAccount.email == "bootstrap.admin@example.org")
+    ).scalars().all()
+    assert len(all_matching) == 1
+
+    # Existing non-admin account must not be silently promoted or overwritten
+    operator = UserAccount(
+        email="existing.operator@example.org",
+        username="existing.operator",
+        display_name="Existing Operator",
+        role="operator",
+        password_hash=hash_password("OperatorPass#2026"),
+        is_active=True,
+    )
+    db_session.add(operator)
+    db_session.commit()
+
+    settings_operator_email = make_test_settings(
+        auth_bootstrap_admin_email="existing.operator@example.org",
+        auth_bootstrap_admin_name="Should Not Promote",
+        auth_bootstrap_admin_password="OverrideAttempt#9999",
+    )
+    untouched = bootstrap_admin_from_env(db_session, settings_operator_email)
+    assert untouched is not None
+    assert untouched.id == operator.id
+    assert untouched.role == "operator"
+    assert verify_password("OperatorPass#2026", untouched.password_hash)
 
 
 # ---------------------------------------------------------------------------
