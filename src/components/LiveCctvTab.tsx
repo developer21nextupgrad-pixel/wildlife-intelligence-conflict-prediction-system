@@ -12,7 +12,11 @@ import {
   classifyApiError,
   computeRateLimitBackoffSeconds,
 } from '../utils/requestCoordinator';
-import { AuthenticatedUserProfile } from '../utils/authStorage';
+import {
+  AuthenticatedUserProfile,
+  canManageAdmin,
+  hasMinimumRole,
+} from '../utils/authStorage';
 import { getCctvConnectionBadge } from '../utils/cctvHelpers';
 import {
   formatSeparatedConfidences,
@@ -78,8 +82,8 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
   onDataIntegrated,
   onOpenAnimalProfile,
 }) => {
-  const isAdmin = currentUser?.role === 'admin';
-  const canOperate = currentUser?.role === 'admin' || currentUser?.role === 'operator';
+  const isAdmin = canManageAdmin(currentUser);
+  const canOperate = hasMinimumRole(currentUser, 'operator');
 
   const [cameras, setCameras] = useState<CctvCameraRecord[]>([]);
   const [activeWorkers, setActiveWorkers] = useState<number>(0);
@@ -667,9 +671,10 @@ export const LiveCctvTab: React.FC<LiveCctvTabProps> = ({
                         }}
                         title="Edit camera configuration"
                         aria-label={`Edit ${cam.name}`}
-                        className="p-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit Camera</span>
                       </button>
                       <button
                         type="button"

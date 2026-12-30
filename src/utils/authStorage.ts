@@ -158,11 +158,12 @@ export function hasMinimumRole(
   requiredRole: WicpsRole
 ): boolean {
   if (!user) return false;
-  const effective = new Set<string>(
-    (user.effectiveRoles && user.effectiveRoles.length > 0
+  const sourceRoles =
+    user.effectiveRoles && user.effectiveRoles.length > 0
       ? user.effectiveRoles
-      : [user.role]
-    ).map((r) => String(r || '').trim().toLowerCase())
+      : [user.role, ...(user.roles || [])];
+  const effective = new Set<string>(
+    sourceRoles.map((r) => String(r || '').trim().toLowerCase())
   );
   if (effective.has(requiredRole)) return true;
   const userLevel = ROLE_LEVEL[normalizeWicpsRole(user.role)] ?? 0;
