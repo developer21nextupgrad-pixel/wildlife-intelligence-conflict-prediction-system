@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Camera, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { apiBridge } from '../../services/apiBridge';
 import {
@@ -55,24 +55,27 @@ export const OfficeObjectMonitoringTab: React.FC<OfficeObjectMonitoringTabProps>
       setZones(allZones);
       setDetectors(dets);
       setConfigs(cfgs);
-      if (!cameraId && cams[0]) setCameraId(cams[0].id);
+      setCameraId((prev) => prev || (cams[0]?.id ?? ''));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load object monitoring settings.');
     } finally {
       setLoading(false);
     }
-  }, [cameraId]);
+  }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  const cameraZones = zones.filter((z) => z.cameraId === cameraId);
+  const cameraZones = useMemo(
+    () => zones.filter((z) => z.cameraId === cameraId),
+    [zones, cameraId]
+  );
   useEffect(() => {
     if (!cameraZones.some((z) => z.id === zoneId)) {
       setZoneId(cameraZones[0]?.id ?? '');
     }
-  }, [cameraId, cameraZones, zoneId]);
+  }, [cameraZones, zoneId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

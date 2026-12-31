@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Calendar, Check, Clock, Play, Plus, Shield, Trash2 } from 'lucide-react';
 import { apiBridge } from '../../services/apiBridge';
 import {
@@ -27,6 +27,8 @@ export const OfficeScheduleTab: React.FC<OfficeScheduleTabProps> = ({
   const isAdmin = canManageOfficeSecurityConfig(currentUser);
   const [schedules, setSchedules] = useState<OfficeSecuritySchedule[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -60,7 +62,7 @@ export const OfficeScheduleTab: React.FC<OfficeScheduleTabProps> = ({
   const [evalTs, setEvalTs] = useState('');
   const [evalResult, setEvalResult] = useState<OfficeSecurityModeStatus | null>(null);
 
-  const hydrateForm = (s: OfficeSecuritySchedule) => {
+  const hydrateForm = useCallback((s: OfficeSecuritySchedule) => {
     setSelectedId(s.id);
     setName(s.name);
     setOfficeLocation(s.officeLocation || '');
@@ -77,23 +79,26 @@ export const OfficeScheduleTab: React.FC<OfficeScheduleTabProps> = ({
     setNotes(s.notes || '');
     setOverrideMode(s.manualOverrideMode);
     setOverrideUntil(s.manualOverrideUntil ? s.manualOverrideUntil.slice(0, 16) : '');
-  };
+  }, []);
 
-  const loadSchedules = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await apiBridge.listOfficeSecuritySchedules();
-      setSchedules(list);
-      if (list.length > 0 && !selectedId) {
-        hydrateForm(list[0]);
+  const loadSchedules = useCallback(
+    async (forceSelectFirst = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const list = await apiBridge.listOfficeSecuritySchedules();
+        setSchedules(list);
+        if (list.length > 0 && (forceSelectFirst || !selectedIdRef.current)) {
+          hydrateForm(list[0]);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load office schedules.');
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load office schedules.');
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedId]);
+    },
+    [hydrateForm]
+  );
 
   useEffect(() => {
     void loadSchedules();
@@ -233,8 +238,12 @@ export const OfficeScheduleTab: React.FC<OfficeScheduleTabProps> = ({
     try {
       await apiBridge.deleteOfficeSecuritySchedule(id);
       setNotice('Schedule deleted.');
-      setSelectedId(null);
-      await loadSchedules();
+      const deletingSelected = selectedIdRef.current === id;
+      if (deletingSelected) {
+        setSelectedId(null);
+        selectedIdRef.current = null;
+      }
+      await loadSchedules(deletingSelected);
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete schedule.');

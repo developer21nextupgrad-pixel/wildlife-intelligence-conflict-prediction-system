@@ -272,3 +272,19 @@ def test_object_config_without_baseline_does_not_emit_false_alarm():
     )
     with sf() as db:
         assert list(db.execute(select(SecurityEvent)).scalars().all()) == []
+
+
+def test_worker_manager_health_and_shutdown_safety():
+    storage = _InMemoryStorage()
+    mgr = OfficeSecurityWorkerManager(
+        session_factory=_make_session_factory(),
+        storage_getter=lambda: storage,
+    )
+    snap = mgr.health_snapshot(Settings())
+    assert snap["active_workers"] == 0
+    assert snap["workers"] == []
+    assert mgr.get_preview_jpeg(uuid.uuid4()) == (None, None)
+    assert mgr.is_running(uuid.uuid4()) is False
+    # Calling stop_all on an idle manager must be a safe no-op
+    assert mgr.stop_all() == 0
+

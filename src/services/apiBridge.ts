@@ -490,8 +490,11 @@ async function apiRequest<T>(
         response.statusText || 'API request failed'
       );
       if (response.status === 404 && /not found/i.test(message)) {
+        const hint = normalizedPath.startsWith('/office-security')
+          ? 'Verify the backend container/service is rebuilt with the Office Security router registered under /api/v1 and Alembic migrations are up to date.'
+          : 'Verify VITE_API_BASE_URL points to the FastAPI /api/v1 service, the latest backend build is running, and Alembic migrations are up to date.';
         throw new ApiBridgeError(
-          `${message} (${method} ${url}). Verify VITE_API_BASE_URL points to the Render FastAPI /api/v1 service and Phase 1 routes + Alembic 0002 are deployed.`,
+          `${message} (${method} ${url}). ${hint}`,
           response.status
         );
       }
@@ -4453,6 +4456,10 @@ export const apiBridge = {
     }
     const res = await fetch(url, { headers, cache: 'no-store' });
     if (!res.ok) {
+      if (res.status === 401) {
+        apiRequestCoordinator.invalidateAll();
+        emitAuthUnauthorized();
+      }
       let detail = `Failed to download evidence (HTTP ${res.status}).`;
       try {
         const body = await res.json();
@@ -4460,7 +4467,10 @@ export const apiBridge = {
       } catch {
         // Ignore non-JSON error bodies
       }
-      throw new Error(detail);
+      if (res.status === 404 && /not found/i.test(detail)) {
+        detail = `${detail} (GET ${url}). Verify the backend container/service is rebuilt with the Office Security router registered under /api/v1 and the evidence file exists.`;
+      }
+      throw new ApiBridgeError(detail, res.status);
     }
     const blob = await res.blob();
     const disp = res.headers.get('content-disposition') || '';
@@ -5315,12 +5325,18 @@ export const apiBridge = {
       entryTime: ev.entry_time ?? null,
       durationSeconds: ev.duration_seconds ?? null,
       summary: String(ev.summary ?? ''),
+      metadata: (ev.metadata_json || {}) as Record<string, any>,
+      snapshotObjectKey: ev.snapshot_object_key ?? null,
+      videoClipObjectKey: ev.video_clip_object_key ?? null,
       status: ev.status,
+      assignedReviewerUserId: ev.assigned_reviewer_user_id ?? null,
       assignedReviewerName: ev.assigned_reviewer_name ?? null,
       reviewNotes: ev.review_notes ?? null,
       acknowledgedAt: ev.acknowledged_at ?? null,
       resolvedAt: ev.resolved_at ?? null,
       updatedByName: ev.updated_by_name ?? null,
+      createdAt: ev.created_at ?? undefined,
+      updatedAt: ev.updated_at ?? undefined,
     };
   },
 

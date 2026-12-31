@@ -261,7 +261,6 @@ def _get_event_or_404(db: Session, event_id: uuid.UUID) -> SecurityEvent:
 
 def _get_latest_camera_preview_bytes(
     camera: OfficeSecurityCamera,
-    settings: Settings,
 ) -> bytes | None:
     mgr = get_office_security_worker_manager()
     live_jpeg, _ = mgr.get_preview_jpeg(camera.id)
@@ -463,7 +462,11 @@ def list_available_cctv_cameras(
                 id=c.id,
                 camera_code=c.camera_code,
                 name=c.name,
-                zone_name=getattr(c, "zone_name", None),
+                zone_name=(
+                    getattr(c, "zone_name", None)
+                    or getattr(c, "location_name", None)
+                    or getattr(c, "forest_range", None)
+                ),
                 masked_stream_hint=c.masked_stream_hint,
                 stream_protocol=c.stream_protocol,
                 connection_status=c.connection_status,
@@ -803,11 +806,10 @@ def stop_office_camera_monitoring(
 def get_office_camera_preview(
     camera_id: uuid.UUID,
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
     _: AuthenticatedPrincipal = Depends(require_roles("operator")),
 ) -> Response:
     cam = _get_camera_or_404(db, camera_id)
-    data = _get_latest_camera_preview_bytes(cam, settings)
+    data = _get_latest_camera_preview_bytes(cam)
     if not data:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1284,7 +1286,7 @@ def capture_object_baseline(
     cam = _get_camera_or_404(db, row.camera_id)
     zone = _get_zone_or_404(db, row.zone_id)
 
-    frame_jpeg = _get_latest_camera_preview_bytes(cam, settings)
+    frame_jpeg = _get_latest_camera_preview_bytes(cam)
     if not frame_jpeg:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
