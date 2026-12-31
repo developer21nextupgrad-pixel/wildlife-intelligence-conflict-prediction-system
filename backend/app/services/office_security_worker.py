@@ -930,7 +930,7 @@ class OfficeSecurityWorkerManager:
         self,
         *,
         session_factory: sessionmaker[Session] = SessionLocal,
-        storage_getter: Callable[[Settings], ObjectStorageBackend] = get_storage_backend,
+        storage_getter: Callable[[], ObjectStorageBackend] = get_storage_backend,
         pipeline_getter: Callable[[Settings], Any] = _default_pipeline_getter,
         source_factory: Callable[[OfficeCameraRuntimeConfig, Settings], Any] = _default_source_factory,
     ) -> None:
@@ -989,7 +989,7 @@ class OfficeSecurityWorkerManager:
                 config=cfg,
                 settings=settings,
                 session_factory=self._session_factory,
-                storage=self._storage_getter(settings),
+                storage=self._storage_getter(),
                 pipeline_getter=self._pipeline_getter,
                 source_factory=self._source_factory,
             )

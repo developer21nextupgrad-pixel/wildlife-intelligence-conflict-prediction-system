@@ -19,22 +19,61 @@ pytest.importorskip("httpx")
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+import app.models  # noqa: F401  # register all ORM tables (incl. Office Security & FK targets) on Base.metadata
 from app.api.routes import office_security as offsec_routes
 from app.core.database import Base, get_db
 from app.core.security import AuthenticatedPrincipal, get_current_principal
 from app.models.office_security import SecurityEvent, SecurityEvidence
+from app.models.user import UserAccount
+
+
+def _make_session_factory():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def _ensure_test_user(session_factory, role: str) -> uuid.UUID:
+    email = f"{role}@example.com"
+    with session_factory() as db:
+        existing = db.execute(
+            select(UserAccount).where(UserAccount.email == email)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing.id
+        user = UserAccount(
+            id=uuid.uuid4(),
+            email=email,
+            username=f"{role}_tester",
+            display_name=f"{role.title()} Tester",
+            role=role,
+            password_hash="!test-only-disabled-password-hash",
+            is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        return user.id
 
 
 def _build_client(role: str, session_factory=None):
-    if session_factory is None:
-        engine = create_engine("sqlite:///:memory:", future=True)
-        Base.metadata.create_all(engine)
-        sf = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
-    else:
-        sf = session_factory
+    sf = _make_session_factory() if session_factory is None else session_factory
+    user_id = _ensure_test_user(sf, role)
 
     app = FastAPI()
     app.include_router(offsec_routes.router, prefix="/api/v1")
@@ -45,7 +84,7 @@ def _build_client(role: str, session_factory=None):
         display_name=f"{role.title()} Tester",
         roles=frozenset({role}),
         auth_method="local_jwt",
-        user_id=uuid.uuid4(),
+        user_id=user_id,
     )
 
     def _override_db():

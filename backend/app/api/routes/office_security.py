@@ -269,7 +269,7 @@ def _get_latest_camera_preview_bytes(
         return live_jpeg
     if camera.latest_preview_object_key:
         try:
-            return get_storage_backend(settings).get_bytes(camera.latest_preview_object_key)
+            return get_storage_backend().get_bytes(camera.latest_preview_object_key)
         except Exception:
             return None
     return None
@@ -1308,7 +1308,7 @@ def capture_object_baseline(
     retention_days = int(retention_setting.retention_days) if retention_setting else 30
 
     object_key = f"office-security/{cam.id}/baselines/{row.id}-{int(now.timestamp())}.jpg"
-    storage = get_storage_backend(settings)
+    storage = get_storage_backend()
     storage.put_bytes(object_key, frame_jpeg, content_type="image/jpeg")
 
     ev = SecurityEvidence(
@@ -1586,7 +1586,7 @@ def _fetch_evidence_blob(
     if ev is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence item not found.")
     try:
-        blob = get_storage_backend(settings).get_bytes(ev.object_key)
+        blob = get_storage_backend().get_bytes(ev.object_key)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1652,7 +1652,7 @@ def cleanup_expired_evidence(
         .scalars()
         .all()
     )
-    storage = get_storage_backend(settings)
+    storage = get_storage_backend()
     deleted_blobs = 0
     storage_errors = 0
     for ev in expired:
